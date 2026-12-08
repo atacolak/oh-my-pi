@@ -167,7 +167,6 @@ import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { createExtensionModelQuery } from "../extensibility/extensions/model-api";
 import type { CompactOptions, ContextUsage } from "../extensibility/extensions/types";
 import type { CustomCommandContext } from "../extensibility/custom-commands/types";
-import { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
 import {
 	type BuiltSkillPromptMessage,
 	loadSkillPrompt,
@@ -1304,9 +1303,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#getEvalPreludes: (() => readonly EvalPreludeDefinition[]) | undefined;
 	#reconcileBrowserMcpFilter: AgentSessionConfig["reconcileBrowserMcpFilter"];
 	#setMcpServerInstructionsSource: AgentSessionConfig["setMcpServerInstructionsSource"];
-	#skillDescriptions: SkillDescriptionCatalog;
-	#promptSkillsSource: readonly Skill[] | undefined;
-	#promptSkills: readonly Skill[] = [];
 	/**
 	 * Backs `ctx.setInterval`/`setTimeout`/`clearTimer` for the runner-less
 	 * command-context fallback (SDK embeddings with no extension runner). Lazily
@@ -2272,7 +2268,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#lspClientOwner = config.lspClientOwner;
 		this.#ownsCostGate = config.costGate === undefined;
 		this.#costGate = config.costGate ?? this.#createCostGate();
-		this.#skillDescriptions = config.skillDescriptions ?? new SkillDescriptionCatalog();
 		this.memoryEnabled = config.memoryEnabled ?? true;
 		this.#modelRegistry = config.modelRegistry;
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
@@ -11928,19 +11923,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	/** Descriptions frozen when this session's system prompt was built. */
+	/** The skill list frozen at the last base-prompt build, with its authored descriptions. */
 	get renderedSkills(): readonly Skill[] {
-		const skills = this.skills;
-		if (skills !== this.#promptSkillsSource) {
-			this.#promptSkillsSource = skills;
-			this.#promptSkills = this.#skillDescriptions.snapshot(skills);
-		}
-		return this.#promptSkills;
-	}
-
-	/** Start skill-description compression held by `deferSkillDescriptionCompression` (see `createAgentSession`). */
-	startSkillDescriptionCompression(): void {
-		this.#skillDescriptions.startCompression();
+		return this.promptSkills;
 	}
 
 	/** Frozen skill-URI hint visibility snapshot (see {@link SessionTools.skillHintVisible}). */
@@ -13362,9 +13347,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Enabled covers top-level and xd://-mounted tools: every path through
 			// which the model can still reach a reader.
 			const hasSkillReader = this.getEnabledToolNames().some(name => toolReadsSkillUris(this.getToolByName(name)));
-			const renderedSkills = this.#skillDescriptions.render(
-				hasSkillReader ? this.skills.filter(skill => skill.hide !== true) : [],
-			);
+			const skills = hasSkillReader ? this.skills.filter(skill => skill.hide !== true) : [];
 			// Hidden-only sessions have no catalog rows, but the notice template
 			// still carries the `skill://<name>` syntax the model needs: hidden
 			// skills stay reachable by URI even though they are never listed.
@@ -13376,7 +13359,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.sendCustomMessage(
 					{
 						customType: "skillful-notice",
-						content: prompt.render(skillfulNoticePrompt, { skills: renderedSkills }),
+						content: prompt.compile(skillfulNoticePrompt)({ skills }),
 						display: false,
 					},
 					{ deliverAs: "nextTurn" },

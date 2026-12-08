@@ -2347,7 +2347,7 @@ export class SessionTools {
 		return {
 			role: "custom",
 			customType: SKILL_NOTICE_MESSAGE_TYPE,
-			content: prompt.render(skillNoticePrompt, { added, updated, removed }),
+			content: prompt.compile(skillNoticePrompt)({ added, updated, removed }),
 			details: {
 				announced: [...added, ...updated].map(({ name, description }) => ({ name, description })),
 				removed,

@@ -109,6 +109,11 @@ describe("skillful setting and /skillful session toggle", () => {
 	});
 
 	it("appends one hidden notice instead of rewriting the prompt when enabled mid-session", async () => {
+		const description = "Keep the author's table and line ends:   \n| left | right |\n\n\nnext";
+		await Bun.write(
+			path.join(tempDir, ".omp", "skills", "test-skill", "SKILL.md"),
+			`---\nname: test-skill\ndescription: ${JSON.stringify(description)}\n---\n# Test Skill\n`,
+		);
 		const s = await createSession({ skillful: false });
 		s.agent.appendMessage(createUserMessage("earlier work"));
 		const promptBefore = s.agent.state.systemPrompt;
@@ -123,7 +128,7 @@ describe("skillful setting and /skillful session toggle", () => {
 		const notice = notices[0];
 		expect(notice.role === "custom" && notice.display).toBe(false);
 		const content = notice.role === "custom" ? notice.content : "";
-		expect(content).toContain("- test-skill:");
+		expect(content).toContain(`- test-skill: ${description}`);
 		expect(content).toContain("skill://<name>");
 
 		// First enable only: a later disable/enable cycle adds no second notice.

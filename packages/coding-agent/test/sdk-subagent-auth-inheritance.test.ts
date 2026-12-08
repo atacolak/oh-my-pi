@@ -542,7 +542,7 @@ describe("task subagent OAuth pin inheritance", () => {
 				disableExtensionDiscovery: true,
 			});
 			sessions.push(pooled);
-			// Side requests (title generation, skill compression) mint their own
+			// Side requests such as title generation mint their own
 			// provider session ids or pass none; both stay in the pool.
 			expect(await pooled.modelRegistry.getApiKey(model, "title-provider-session")).toBe("access-c");
 			expect(await pooled.modelRegistry.getApiKey(model)).toBe("access-c");

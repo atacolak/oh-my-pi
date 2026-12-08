@@ -65,6 +65,7 @@ Supported frontmatter fields on the skill type:
 Current runtime behavior:
 
 - `name` defaults to the skill directory name
+- For an authored skill, discovery shows the parsed `description` verbatim. YAML quoting, folding, and chomping determine that value; OMP does not shorten it, look up a cached summary, or ask a model to rewrite it. This does not change visibility or load the skill body.
 - `description` is required for:
    - native `.omp` provider skill discovery (`requireDescription: true`)
    - `omp-plugins` extension-package skills and the `github` provider (`.github/skills/`), which also pass `requireDescription: true`

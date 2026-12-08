@@ -14,6 +14,7 @@
 
 ### Fixed
 
+- Skill discovery now shows the full authored description, including whitespace, without making a background model call.
 - root agents with memory recall gears no longer fail to launch on legacy releases; `default` uses `mid`, while `deep` and `max` use the legacy `high` ceiling.
 
 ## [18.18.3] - 2026-11-09

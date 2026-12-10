@@ -2478,6 +2478,446 @@
 			],
 			"description": "Model descriptor: the client-relevant subset of the server's model record."
 		},
+		"ContextAssemblyBlock": {
+			"type": "object",
+			"properties": {
+				"index": {
+					"type": "integer"
+				},
+				"chars": {
+					"type": "integer"
+				},
+				"sha256": {
+					"type": "string"
+				},
+				"tokens": {
+					"anyOf": [
+						{
+							"type": "integer"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"index",
+				"chars",
+				"sha256",
+				"tokens"
+			],
+			"additionalProperties": false
+		},
+		"ContextAssemblySource": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"type": "string"
+				},
+				"kind": {
+					"enum": [
+						"prompt",
+						"context",
+						"rule",
+						"skill",
+						"tool",
+						"memory",
+						"append",
+						"prelude",
+						"workspace",
+						"repo"
+					],
+					"type": "string"
+				},
+				"mode": {
+					"enum": [
+						"eager",
+						"discoverable",
+						"discovered",
+						"explicit",
+						"generated",
+						"unknown"
+					],
+					"type": "string"
+				},
+				"scope": {
+					"enum": [
+						"emitted-block",
+						"source-text",
+						"source-schema",
+						"source-catalog"
+					],
+					"type": "string"
+				},
+				"revision": {
+					"type": "string"
+				},
+				"chars": {
+					"type": "integer"
+				},
+				"tokens": {
+					"anyOf": [
+						{
+							"type": "integer"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"blockIndex": {
+					"anyOf": [
+						{
+							"type": "integer"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"id",
+				"kind",
+				"mode",
+				"scope",
+				"revision",
+				"chars",
+				"tokens",
+				"blockIndex"
+			],
+			"additionalProperties": false
+		},
+		"ContextAssemblyPrompt": {
+			"type": "object",
+			"properties": {
+				"digest": {
+					"type": "string"
+				},
+				"chars": {
+					"type": "integer"
+				},
+				"overridden": {
+					"type": "boolean"
+				},
+				"attribution": {
+					"enum": [
+						"complete",
+						"partial",
+						"unavailable"
+					],
+					"type": "string"
+				},
+				"blocks": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ContextAssemblyBlock"
+					}
+				},
+				"sources": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ContextAssemblySource"
+					}
+				}
+			},
+			"required": [
+				"digest",
+				"chars",
+				"overridden",
+				"attribution",
+				"blocks",
+				"sources"
+			],
+			"additionalProperties": false
+		},
+		"ContextAssemblyTool": {
+			"type": "object",
+			"properties": {
+				"internalName": {
+					"type": "string"
+				},
+				"wireName": {
+					"type": "string"
+				},
+				"origin": {
+					"enum": [
+						"built-in",
+						"extension",
+						"mcp",
+						"xd",
+						"actor",
+						"unknown"
+					],
+					"type": "string"
+				},
+				"presentation": {
+					"enum": [
+						"schema",
+						"xd-url"
+					],
+					"type": "string"
+				},
+				"schemaDigest": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"schemaTokens": {
+					"anyOf": [
+						{
+							"type": "integer"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"descriptionDigest": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"descriptionTokens": {
+					"anyOf": [
+						{
+							"type": "integer"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"internalName",
+				"wireName",
+				"origin",
+				"presentation",
+				"schemaDigest",
+				"schemaTokens",
+				"descriptionDigest",
+				"descriptionTokens"
+			],
+			"additionalProperties": false
+		},
+		"ContextAssemblyTools": {
+			"type": "object",
+			"properties": {
+				"digest": {
+					"type": "string"
+				},
+				"accepted": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ContextAssemblyTool"
+					}
+				},
+				"withoutSchema": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"digest",
+				"accepted",
+				"withoutSchema"
+			],
+			"additionalProperties": false
+		},
+		"ContextAssemblyTokens": {
+			"type": "object",
+			"properties": {
+				"method": {
+					"enum": [
+						"local-encoding",
+						"local-fallback",
+						"estimate",
+						"provider-billed",
+						"unavailable"
+					],
+					"type": "string"
+				},
+				"tokenizer": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"provider": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"model": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"prompt": {
+					"anyOf": [
+						{
+							"type": "integer"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"tools": {
+					"anyOf": [
+						{
+							"type": "integer"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"total": {
+					"anyOf": [
+						{
+							"type": "integer"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"method",
+				"tokenizer",
+				"provider",
+				"model",
+				"prompt",
+				"tools",
+				"total"
+			],
+			"additionalProperties": false
+		},
+		"ContextAssemblyReceipt": {
+			"type": "object",
+			"properties": {
+				"version": {
+					"const": 1
+				},
+				"assemblyId": {
+					"type": "string"
+				},
+				"sessionId": {
+					"type": "string"
+				},
+				"sessionFile": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"bootId": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"generation": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"provider": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"model": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"capturedAt": {
+					"type": "integer"
+				},
+				"base": {
+					"$ref": "#/$defs/ContextAssemblyPrompt"
+				},
+				"effective": {
+					"$ref": "#/$defs/ContextAssemblyPrompt"
+				},
+				"tools": {
+					"$ref": "#/$defs/ContextAssemblyTools"
+				},
+				"tokens": {
+					"$ref": "#/$defs/ContextAssemblyTokens"
+				}
+			},
+			"required": [
+				"version",
+				"assemblyId",
+				"sessionId",
+				"sessionFile",
+				"bootId",
+				"generation",
+				"provider",
+				"model",
+				"capturedAt",
+				"base",
+				"effective",
+				"tools",
+				"tokens"
+			],
+			"additionalProperties": false
+		},
 		"NativeSessionTerminal": {
 			"type": "object",
 			"properties": {
@@ -4510,6 +4950,17 @@
 				},
 				"sessionFile": {
 					"type": "string"
+				},
+				"contextAssemblyReceipt": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/ContextAssemblyReceipt"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Metadata captured by this owner at its most recent matching effective assembly; absent on older owners, null when unavailable."
 				},
 				"sessionName": {
 					"type": "string"

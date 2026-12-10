@@ -377,6 +377,76 @@ export interface ModelInfo {
 	compat?: Record<string, unknown>;
 }
 
+export interface ContextAssemblyBlock {
+	index: number;
+	chars: number;
+	sha256: string;
+	tokens: number | null;
+}
+
+export interface ContextAssemblySource {
+	id: string;
+	kind: "prompt" | "context" | "rule" | "skill" | "tool" | "memory" | "append" | "prelude" | "workspace" | "repo";
+	mode: "eager" | "discoverable" | "discovered" | "explicit" | "generated" | "unknown";
+	scope: "emitted-block" | "source-text" | "source-schema" | "source-catalog";
+	revision: string;
+	chars: number;
+	tokens: number | null;
+	blockIndex: number | null;
+}
+
+export interface ContextAssemblyPrompt {
+	digest: string;
+	chars: number;
+	overridden: boolean;
+	attribution: "complete" | "partial" | "unavailable";
+	blocks: ContextAssemblyBlock[];
+	sources: ContextAssemblySource[];
+}
+
+export interface ContextAssemblyTool {
+	internalName: string;
+	wireName: string;
+	origin: "built-in" | "extension" | "mcp" | "xd" | "actor" | "unknown";
+	presentation: "schema" | "xd-url";
+	schemaDigest: string | null;
+	schemaTokens: number | null;
+	descriptionDigest: string | null;
+	descriptionTokens: number | null;
+}
+
+export interface ContextAssemblyTools {
+	digest: string;
+	accepted: ContextAssemblyTool[];
+	withoutSchema: string[];
+}
+
+export interface ContextAssemblyTokens {
+	method: "local-encoding" | "local-fallback" | "estimate" | "provider-billed" | "unavailable";
+	tokenizer: string | null;
+	provider: string | null;
+	model: string | null;
+	prompt: number | null;
+	tools: number | null;
+	total: number | null;
+}
+
+export interface ContextAssemblyReceipt {
+	version: 1;
+	assemblyId: string;
+	sessionId: string;
+	sessionFile: string | null;
+	bootId: string | null;
+	generation: string | null;
+	provider: string | null;
+	model: string | null;
+	capturedAt: number;
+	base: ContextAssemblyPrompt;
+	effective: ContextAssemblyPrompt;
+	tools: ContextAssemblyTools;
+	tokens: ContextAssemblyTokens;
+}
+
 export interface NativeSessionTerminal {
 	protocolVersion: 1;
 	projectDir: string;
@@ -872,6 +942,8 @@ export interface SessionState {
 	followUpMode?: QueueMode;
 	interruptMode?: InterruptMode;
 	sessionFile?: string;
+	/** Metadata captured by this owner at its most recent matching effective assembly; absent on older owners, null when unavailable. */
+	contextAssemblyReceipt?: ContextAssemblyReceipt | null;
 	sessionName?: string;
 	autoCompactionEnabled?: boolean;
 	fastModeEnabled?: boolean;

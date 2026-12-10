@@ -23,6 +23,7 @@ import { systemPromptCapability } from "./capability/system-prompt";
 import { findConfigFile } from "./config";
 import type { SkillsSettings } from "./extensibility/settings";
 import type { Personality } from "./session/settings";
+import type { ContextAssemblyPromptComposition, ContextAssemblySourceInput } from "./session/context-assembly";
 import { type ContextFile, loadCapability, type SystemPrompt as SystemPromptFile } from "./discovery";
 import { expandAtImports } from "./discovery/at-imports";
 import type { EvalPreludeDefinition } from "./eval/preludes";
@@ -616,6 +617,32 @@ export interface BuildSystemPromptOptions {
 	 * the main agent verifies once after all subagents land, so parallel children don't storm the CPU.
 	 */
 	subagent?: boolean;
+	/**
+	 * Composition provenance of the caller-composed append parts, in emission
+	 * order. Each part is also rendered into `resolvedAppendSystemPrompt`; when
+	 * omitted the resolved append prompt is one `append:composed` source.
+	 */
+	appendSources?: readonly ContextAssemblySourceInput[];
+}
+
+/**
+ * Describe the real objects a build read as context sources, without retaining
+ * their text. Block attribution covers only blocks a source *is* (an emitted
+ * prelude block); a rendered template block is attributed to the template's
+ * own inputs, so the result is `complete` only when every block is exact.
+ */
+function composePromptComposition(
+	blocks: readonly string[],
+	sources: Iterable<ContextAssemblySourceInput>,
+): ContextAssemblyPromptComposition {
+	const attributed = new Set<number>();
+	const listed: ContextAssemblySourceInput[] = [];
+	for (const source of sources) {
+		listed.push(source);
+		if (typeof source.blockIndex === "number") attributed.add(source.blockIndex);
+	}
+	const attribution = listed.length === 0 ? "unavailable" : blocks.every((_, index) => attributed.has(index)) ? "complete" : "partial";
+	return { sources: listed, attribution };
 }
 
 /** Result of building provider-facing system prompt messages. */
@@ -630,6 +657,8 @@ export interface BuildSystemPromptResult {
 	 * a catalog the prompt already carries (issue #7139).
 	 */
 	xdevCatalogNames?: readonly string[];
+	/** Composition provenance of the emitted blocks; absent when this build cannot prove any. */
+	composition?: ContextAssemblyPromptComposition;
 }
 
 /** Static wrapper; compiled (not rendered) so user-authored Markdown passes through byte-for-byte. */
@@ -706,11 +735,13 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		writeTransportOnly = false,
 		subagent = false,
 		activeRepoContext: providedActiveRepoContext,
+		appendSources = [],
 	} = options;
 	const inlineToolDescriptors = providedInlineToolDescriptors ?? false;
 	const resolvedCwd = cwd ?? getProjectDir();
 	let resolvedSystemPromptTemplate = options.systemPromptTemplate;
 	let resolvedCustomPromptInput = providedResolvedCustomPrompt;
+	let discoveredPromptPath: string | undefined;
 	const hasExplicitCustomPrompt = customPrompt !== undefined || providedResolvedCustomPrompt !== undefined;
 	if (resolvedSystemPromptTemplate !== undefined && hasExplicitCustomPrompt) {
 		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
@@ -719,8 +750,10 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		const override = await discoverSystemPromptOverride(resolvedCwd);
 		if (override?.kind === "template" && override.content !== undefined) {
 			resolvedSystemPromptTemplate = override.content;
+			discoveredPromptPath = override.path;
 		} else if (override?.content !== undefined) {
 			resolvedCustomPromptInput = override.content;
+			discoveredPromptPath = override.path;
 		}
 	}
 	const hasDiscoveredTemplate =
@@ -1060,12 +1093,153 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			error: String(error),
 		});
 		resolvedSystemPromptTemplate = undefined;
+		discoveredPromptPath = undefined;
 		rendered = renderTemplate(systemPromptTemplate);
 	}
+	// Sources are the real objects this build read. Only an emitted block a source
+	// *is* (an eval prelude) claims a block index; template and project blocks are
+	// rendered from many inputs, so they stay unattributed rather than guessed.
+	const promptComposition = (): ContextAssemblyPromptComposition => {
+		const sources = new Map<string, ContextAssemblySourceInput>();
+		const add = (source: ContextAssemblySourceInput) => {
+			sources.set(source.id, source);
+		};
+		// A caller-supplied template owns its slots: the bundled templates are known
+		// to render the skill/rule/personality sections, an arbitrary template is not.
+		const templateControlsPromptSlots = resolvedSystemPromptTemplate !== undefined;
+		// The bundled custom-prompt template renders the skill/rule sections but not
+		// the personality block; only the bundled default template renders it.
+		const personalityEmitted = resolvedCustomPrompt === undefined && !templateControlsPromptSlots;
+		const promptSourceText = resolvedCustomPrompt ?? resolvedSystemPromptTemplate ?? systemPromptTemplate;
+		const promptSourceId =
+			resolvedCustomPrompt !== undefined
+				? discoveredPromptPath
+					? `prompt:custom:${discoveredPromptPath}`
+					: "prompt:custom"
+				: resolvedSystemPromptTemplate !== undefined
+					? discoveredPromptPath
+						? `prompt:template:${discoveredPromptPath}`
+						: "prompt:template:explicit"
+					: "prompt:template:bundled";
+		add({
+			id: promptSourceId,
+			kind: "prompt",
+			mode:
+				discoveredPromptPath !== undefined
+					? "discovered"
+					: resolvedCustomPrompt !== undefined || resolvedSystemPromptTemplate !== undefined
+						? "explicit"
+						: "generated",
+			scope: "source-text",
+			text: promptSourceText,
+		});
+		if (effectiveSystemPromptCustomization) {
+			add({
+				id: "prompt:system-md",
+				kind: "prompt",
+				mode: "discovered",
+				scope: "source-text",
+				text: effectiveSystemPromptCustomization,
+			});
+		}
+		if (personalityBlock) {
+			add({
+				id: "prompt:personality",
+				kind: "prompt",
+				mode: personalityEmitted ? "eager" : "discovered",
+				scope: "source-text",
+				text: personalityBlock,
+			});
+		}
+		for (const file of contextFiles) {
+			add({
+				id: `context:${file.path}`,
+				kind: "context",
+				mode: "eager",
+				scope: "source-text",
+				text: file.content,
+			});
+		}
+		for (const rule of rules ?? []) {
+			add({
+				id: `rule:${rule.name}`,
+				kind: "rule",
+				mode: templateControlsPromptSlots ? "discovered" : "discoverable",
+				scope: "source-text",
+				text: rule.description ?? "",
+			});
+		}
+		for (const rule of injectedAlwaysApplyRules) {
+			add({
+				id: `rule:${rule.name}`,
+				kind: "rule",
+				mode: templateControlsPromptSlots ? "discovered" : "eager",
+				scope: "source-text",
+				text: rule.content,
+			});
+		}
+		for (const skill of skills) {
+			// A skill's loaded object is its catalog description, not its body: the
+			// body is read on demand. Only a catalog entry the bundled templates
+			// render is even `discoverable`; a hidden skill or an unknown template
+			// leaves the object loaded but unproven in the prompt.
+			const catalogued = hasSkillReader && !templateControlsPromptSlots && skill.hide !== true;
+			add({
+				id: `skill:${skill.name}`,
+				kind: "skill",
+				mode: catalogued ? "discoverable" : "discovered",
+				scope: "source-catalog",
+				text: skill.description,
+			});
+		}
+		for (const prelude of emittedPreludes) {
+			add({
+				id: `prelude:${prelude.name}`,
+				kind: "prelude",
+				mode: "eager",
+				scope: "emitted-block",
+				text: prelude.guidance,
+				blockIndex: prelude.blockIndex,
+			});
+		}
+		if (workspaceTree.rendered) {
+			add({
+				id: "workspace:tree",
+				kind: "workspace",
+				mode: "generated",
+				scope: "source-text",
+				text: workspaceTree.rendered,
+			});
+		}
+		if (activeRepoContextPrompt) {
+			add({
+				id: "repo:active",
+				kind: "repo",
+				mode: "generated",
+				scope: "source-text",
+				text: activeRepoContextPrompt,
+			});
+		}
+		for (const source of appendSources) add(source);
+		if (appendSources.length === 0 && resolvedAppendPrompt) {
+			add({
+				id: "append:composed",
+				kind: "append",
+				mode: "explicit",
+				scope: "source-text",
+				text: resolvedAppendPrompt,
+			});
+		}
+		return composePromptComposition(systemPrompt, sources.values());
+	};
+
 	const systemPrompt = [rendered];
+	const emittedPreludes: Array<{ name: string; guidance: string; blockIndex: number }> = [];
 	for (const prelude of evalPreludes) {
 		const guidance = prelude.guidance?.trim();
-		if (guidance) systemPrompt.push(guidance);
+		if (!guidance) continue;
+		emittedPreludes.push({ name: prelude.name, guidance, blockIndex: systemPrompt.length });
+		systemPrompt.push(guidance);
 	}
 	// Working-directory content (context files with their paths, workspace
 	// tree/roots, active repo) and session append text form one trailing
@@ -1086,5 +1260,5 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		!resolvedCustomPrompt && xdevTools.length > 0 && rendered.includes("xd://")
 			? xdevTools.map(mounted => mounted.name)
 			: undefined;
-	return { systemPrompt, xdevCatalogNames };
+	return { systemPrompt, xdevCatalogNames, composition: promptComposition() };
 }

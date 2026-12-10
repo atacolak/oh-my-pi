@@ -9,6 +9,7 @@
 
 ### Added
 
+- Trusted Node hosts can follow and resume recorded session state changes without waking actors or starting a helper; each session can report which prompt and tools it assembled.
 - Added native RPC model-role discovery and session-only selection, with persistent role identity and optional thinking preservation.
 
 - agent profiles can autoload `skills.eager` and limit on-demand skills with `skills.discoverable`; an empty list closes the catalog while omitting it keeps legacy discovery.

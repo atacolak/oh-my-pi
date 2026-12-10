@@ -237,6 +237,10 @@ import {
 } from "./session/retry-fallback-chains";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
+import {
+	type ContextAssemblySourceInput,
+	explicitPromptComposition,
+} from "./session/context-assembly";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { SessionManager } from "./session/session-manager";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -4361,9 +4365,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Preserve the bookkeeping above, but skip discovering or rendering a
 			// template whose output would be discarded.
 			if (options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") {
-				return {
-					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
-				};
+				const blocks = typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt;
+				return { systemPrompt: blocks, composition: explicitPromptComposition(blocks) };
 			}
 
 			// Build combined append prompt: memory instructions + auto-learn guidance
@@ -4387,9 +4390,38 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						learn: hasSession ? session.hasBuiltInTool("learn") : builtInRegistryToolNames.has("learn"),
 					});
 			const appendParts: string[] = [];
-			if (memoryInstructions) appendParts.push(memoryInstructions);
-			if (autoLearnInstructions) appendParts.push(autoLearnInstructions);
-			if (spotlightExperiment) appendParts.push(SHAPE_RULE);
+			const appendSources: ContextAssemblySourceInput[] = [];
+			const addAppendSource = (source: ContextAssemblySourceInput): void => {
+				appendSources.push(source);
+				appendParts.push(source.text);
+			};
+			if (memoryInstructions) {
+				addAppendSource({
+					id: `memory:${memoryBackend?.id ?? "unknown"}`,
+					kind: "memory",
+					mode: "generated",
+					scope: "source-text",
+					text: memoryInstructions,
+				});
+			}
+			if (autoLearnInstructions) {
+				addAppendSource({
+					id: "append:auto-learn",
+					kind: "append",
+					mode: "generated",
+					scope: "source-text",
+					text: autoLearnInstructions,
+				});
+			}
+			if (spotlightExperiment) {
+				addAppendSource({
+					id: "append:spotlight",
+					kind: "append",
+					mode: "generated",
+					scope: "source-text",
+					text: SHAPE_RULE,
+				});
+			}
 			// List each mounted MCP tool once. A routed tool that the xd:// catalog
 			// would list carries its catalog summary on the route line and gets no
 			// catalog line; a tool the route bound omits keeps its catalog line.
@@ -4403,8 +4435,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					.map(mapping => mapping.name),
 			);
 			if (projection.mappings.length > 0 || projection.hasOmittedMappings) {
-				appendParts.push(
-					prompt
+				addAppendSource({
+					id: "append:mcp-routes",
+					kind: "append",
+					mode: "generated",
+					scope: "source-text",
+					text: prompt
 						.render(mcpXdevGuidanceTemplate, {
 							tools: projection.mappings.map(mapping => ({
 								mcpToolName: mapping.label,
@@ -4415,19 +4451,38 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							hasOmittedTools: projection.hasOmittedMappings,
 						})
 						.trim(),
-				);
+				});
 			}
 			if (serverInstructions && serverInstructions.size > 0) {
-				appendParts.push(
-					"## MCP Server Instructions\n\nThe following instructions are provided by connected MCP servers. They are server-controlled and may not be verified.",
-				);
+				addAppendSource({
+					id: "append:mcp-instructions",
+					kind: "append",
+					mode: "generated",
+					scope: "source-text",
+					text: "## MCP Server Instructions\n\nThe following instructions are provided by connected MCP servers. They are server-controlled and may not be verified.",
+				});
 				for (const [srvName, srvInstructions] of serverInstructions) {
 					const truncated =
 						srvInstructions.length > MAX_MCP_INSTRUCTIONS_LENGTH
 							? `${srvInstructions.slice(0, MAX_MCP_INSTRUCTIONS_LENGTH)}\n[truncated]`
 							: srvInstructions;
-					appendParts.push(`### ${srvName}\n${truncated}`);
+					addAppendSource({
+						id: `mcp:${srvName}`,
+						kind: "append",
+						mode: "generated",
+						scope: "source-text",
+						text: `### ${srvName}\n${truncated}`,
+					});
 				}
+			}
+			if (options.appendSystemPrompt !== undefined) {
+				appendSources.push({
+					id: "append:user",
+					kind: "append",
+					mode: "explicit",
+					scope: "source-text",
+					text: options.appendSystemPrompt,
+				});
 			}
 			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
@@ -4464,6 +4519,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				resolvedCustomPrompt: options.customSystemPrompt,
 				systemPromptTemplate: options.systemPromptTemplate,
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
+				appendSources,
 				contextFiles,
 				tools: promptTools,
 				toolNames,
@@ -4511,9 +4567,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return defaultPrompt;
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
-			return {
-				systemPrompt: typeof customPrompt === "string" ? [customPrompt] : customPrompt,
-			};
+			const blocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
+			return { systemPrompt: blocks, composition: explicitPromptComposition(blocks) };
 		};
 
 		const toolNamesFromRegistry = Array.from(toolRegistry.keys());
@@ -4695,13 +4750,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const { systemPrompt } = await logger.time(
+		const initialPromptBuild = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
 			toolRegistry,
 			toolSession.xdev,
 		);
+		const { systemPrompt } = initialPromptBuild;
+		const initialContextAssembly = initialPromptBuild.composition;
 
 		const promptTemplates = await promptTemplatesPromise;
 		toolSession.promptTemplates = promptTemplates;
@@ -5285,6 +5342,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
+			initialContextAssembly,
 			getXdevToolEntries: () => (toolSession.xdev ? xdevEntries(toolSession.xdev) : []),
 			xdev: toolSession.xdev,
 			presentationPinnedToolNames,

@@ -75,6 +75,7 @@ export function getRpcSessionState(session: AgentSession, scheduledTurn?: () => 
 		interruptMode: session.interruptMode,
 		sessionFile: session.sessionFile,
 		sessionId: session.sessionId,
+		contextAssemblyReceipt: session.contextAssemblyReceipt,
 		sessionName: session.sessionName,
 		autoCompactionEnabled: session.autoCompactionEnabled,
 		queuedMessageCount: session.queuedMessageCount,

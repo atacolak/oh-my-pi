@@ -25,6 +25,8 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { watchNativeLifecycle } from "@oh-my-pi/pi-coding-agent/session/native-lifecycle-feed";
+import { type NativeLifecycleCursor, readNativeLifecycle } from "@oh-my-pi/pi-coding-agent/session/native-lifecycle-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { NativeSessionService } from "@oh-my-pi/pi-coding-agent/session/session-service";
 import * as sessionBoot from "@oh-my-pi/pi-coding-agent/launch/session-boot";
@@ -232,6 +234,7 @@ function subagentProgress(sessionFile: string, id = "SubagentA"): SubagentProgre
 describe("an interactive session's published endpoint", () => {
 	let originalProject: string;
 	let fixture: InteractiveFixture | undefined;
+	let restoreAgentEnv: (() => void) | undefined;
 
 	beforeEach(async () => {
 		const configRoot = path.join(os.tmpdir(), `omp-interactive-config-${Snowflake.next()}`);
@@ -255,6 +258,8 @@ describe("an interactive session's published endpoint", () => {
 		AgentStorage.close();
 		HistoryStorage.close();
 		closeSessionIndex();
+		restoreAgentEnv?.();
+		restoreAgentEnv = undefined;
 		closeModelCache();
 	});
 
@@ -275,6 +280,94 @@ describe("an interactive session's published endpoint", () => {
 			peer.close();
 		}
 	});
+
+	it("does not grant the trusted host's fleet feed or another session's context through a session socket", async () => {
+		fixture = await createInteractiveFixture([]);
+		const peer = await SocketPeer.connect(fixture.endpoint);
+		try {
+			await peer.next(frame => frame.type === "ready");
+			peer.send({ id: "fleet", type: "watch_native_lifecycle" });
+			expect(await frameOf(peer, "fleet")).toMatchObject({ success: false, code: "unsupported_command" });
+			peer.send({ id: "foreign", type: "get_state", sessionId: "another-session" });
+			const reply = await frameOf(peer, "foreign");
+			if (reply.success) {
+				expect(reply.data).toMatchObject({ sessionId: fixture.session.sessionId });
+				expect(reply.data).not.toHaveProperty("lifecycleCursor");
+			} else {
+				expect(reply).not.toHaveProperty("data");
+			}
+			expect(fixture.mock.calls).toHaveLength(0);
+		} finally {
+			peer.close();
+		}
+	});
+
+	it("resumes a detached host observer over real work without opening an owner socket", async () => {
+		const previous = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = getProjectDir();
+		restoreAgentEnv = () => {
+			if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previous;
+		};
+		spyOn(dirs, "getHistoryDbPath").mockReturnValue(path.join(getProjectDir(), "fleet-test.db"));
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		fixture = await createInteractiveFixture([async () => {
+			started.resolve();
+			await release.promise;
+			return { content: ["private test answer"] };
+		}], undefined, false, undefined, true);
+		const { session, socket } = fixture;
+		const root = path.join(fixture.dir, "sessions");
+		const cold = readNativeLifecycle(root);
+		const baseline = cold.rows.find(row => row.sessionId === session.sessionId);
+		expect(baseline).toMatchObject({ state: "idle", stateSince: null });
+		const observer = new AbortController();
+		const working = Promise.withResolvers<NativeLifecycleCursor>();
+		const watching = watchNativeLifecycle({
+			sessionsRoot: root, signal: observer.signal, after: cold.cursor,
+			onFrame(frame) {
+				if (frame.rows.some(row => row.sessionId === session.sessionId && row.state === "working")) {
+					working.resolve(frame.cursor);
+					observer.abort();
+				}
+			},
+		});
+		const turn = session.prompt("private test input");
+		try {
+			await withTimeout(started.promise, FRAME_TIMEOUT_MS, "mock provider did not receive the turn");
+			const after = await withTimeout(working.promise, FRAME_TIMEOUT_MS, "host missed the work edge");
+			await watching;
+			expect(socket.hasConnectedClients).toBe(false);
+			release.resolve();
+			await turn;
+			const resumed = new AbortController();
+			try {
+				const idle = Promise.withResolvers<void>();
+				const reconnected = watchNativeLifecycle({ sessionsRoot: root, signal: resumed.signal, after,
+					onFrame(frame) {
+						const row = frame.rows.find(row => row.sessionId === session.sessionId && row.state === "idle");
+						if (!row) return;
+						expect(row.bootId).toBe(baseline!.bootId);
+						expect(row.sequence).toBeGreaterThan(after.sequence);
+						expect(row.stateSince).not.toBeNull();
+						expect(readNativeLifecycle(root).rows).toContainEqual(row);
+						expect(JSON.stringify(frame)).not.toContain("private test");
+						resumed.abort();
+						idle.resolve();
+					},
+				});
+				await withTimeout(Promise.all([reconnected, idle.promise]), FRAME_TIMEOUT_MS, "host missed settlement");
+			} finally {
+				resumed.abort();
+			}
+			expect(socket.hasConnectedClients).toBe(false);
+		} finally {
+			release.resolve();
+			observer.abort();
+			await Promise.allSettled([watching, turn]);
+		}
+	}, 30_000);
 
 	it("refuses an exact wake when the journal moves after the RPC target check", async () => {
 		fixture = await createInteractiveFixture([], undefined, false, undefined, true);

@@ -119,6 +119,7 @@ import {
 	isSessionExitIdle,
 } from "./rpc-refresh-preflight";
 import type { AgentSessionEvent } from "../../session/agent-session-events";
+import type { NativeLifecycleTransitions } from "../../session/native-lifecycle-owner";
 import { NativeSessionService } from "../../session/session-service";
 import type { EventBus } from "../../utils/event-bus";
 import { RpcSubagentRegistry, readRpcSubagentTranscript, resolveOwnedLiveSubagent } from "./rpc-subagents";
@@ -3500,6 +3501,8 @@ export async function serveInteractiveSessionSocket(options: {
 	/** Restart this owner onto `generations/current`; wires `upgrade_runtime`. */
 	upgradeRuntime?: RpcCommandSurfaceOptions["upgradeRuntime"];
 	exitSession?: RpcCommandSurfaceOptions["exitSession"];
+	/** Lifecycle facts of this owner, reported for its own settle stretches without any attached view. */
+	lifecycle?: NativeLifecycleTransitions;
 	modelRuntimeUpgrade?: ModelRuntimeUpgrade;
 }): Promise<ServedSessionSocket> {
 	const session = options.session;
@@ -3525,7 +3528,18 @@ export async function serveInteractiveSessionSocket(options: {
 		() => goal.continuationPending,
 		() => settleWatcher,
 	);
-	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled);
+	const heldInputWork: { current?: () => boolean } = {};
+	const settleWatcher = new RpcSessionSettleWatcher(
+		session,
+		output,
+		goalTurnScheduled,
+		options.lifecycle
+			? {
+					edges: options.lifecycle,
+					heldWork: () => heldInputWork.current?.() === true || options.hasPendingHostWork?.() === true,
+				}
+			: undefined,
+	);
 	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
 		costCapRefusal: () => session.costCapRefusal,
 		settledWithoutRun: () => void settleWatcher.check(),
@@ -3653,6 +3667,7 @@ export async function serveInteractiveSessionSocket(options: {
 			trackBackgroundTask,
 		},
 	});
+	heldInputWork.current = () => surface.hasPendingInputWork;
 	await goal.reconcile();
 	surface.start();
 	const terminalControl = options.terminalControl;

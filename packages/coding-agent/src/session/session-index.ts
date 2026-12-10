@@ -38,6 +38,8 @@ import {
 import { getHistoryDbPath } from "@oh-my-pi/pi-utils/dirs";
 import { getDbBusyTimeoutMs, isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { nativeLifecycleChanged } from "./native-lifecycle-notify";
+import { NATIVE_LIFECYCLE_EPOCH_KEY } from "./native-lifecycle-projection";
 
 const SESSION_INDEX_DDL = `
 CREATE TABLE IF NOT EXISTS session_titles (
@@ -53,6 +55,10 @@ CREATE TABLE IF NOT EXISTS session_recaps (
 	created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
 );
 CREATE INDEX IF NOT EXISTS idx_session_recaps_session ON session_recaps(session_id, created_at);
+CREATE TABLE IF NOT EXISTS session_index_meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS session_identities (
 	session_id TEXT NOT NULL,
 	sessions_root TEXT NOT NULL,
@@ -70,6 +76,23 @@ CREATE TABLE IF NOT EXISTS session_identities (
 	UNIQUE (sessions_root, actor_handle)
 );
 CREATE INDEX IF NOT EXISTS idx_session_identities_root ON session_identities(sessions_root);
+CREATE TABLE IF NOT EXISTS native_lifecycle_boots (
+	boot_id TEXT PRIMARY KEY,
+	ord INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS native_session_lifecycle (
+	session_id TEXT PRIMARY KEY,
+	session_file TEXT NOT NULL,
+	boot_id TEXT NOT NULL,
+	boot_ord INTEGER NOT NULL DEFAULT 0,
+	state TEXT NOT NULL,
+	state_since INTEGER,
+	source TEXT NOT NULL,
+	sequence INTEGER NOT NULL,
+	previous_sequence INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
+);
+CREATE INDEX IF NOT EXISTS idx_native_lifecycle_sequence ON native_session_lifecycle(sequence);
 `;
 
 interface SessionIndexHandle {
@@ -80,6 +103,12 @@ interface SessionIndexHandle {
 	upsertTitle: Statement;
 	selectTitle: Statement;
 	insertRecap: Statement;
+	getMeta: Statement;
+	setMeta: Statement;
+	upsertLifecycle: Statement;
+	selectLifecycle: Statement;
+	selectBoot: Statement;
+	insertBoot: Statement;
 }
 
 let handle: SessionIndexHandle | undefined;
@@ -92,6 +121,12 @@ function closeHandle(): void {
 		handle.upsertTitle.finalize();
 		handle.selectTitle.finalize();
 		handle.insertRecap.finalize();
+		handle.getMeta.finalize();
+		handle.setMeta.finalize();
+		handle.upsertLifecycle.finalize();
+		handle.selectLifecycle.finalize();
+		handle.selectBoot.finalize();
+		handle.insertBoot.finalize();
 		handle.db.close();
 	} catch {}
 	handle = undefined;
@@ -154,6 +189,32 @@ ON CONFLICT(session_id) DO UPDATE SET
 			`),
 			selectTitle: db.prepare("SELECT title FROM session_titles WHERE session_id = ? AND typeof(title) = 'text'"),
 			insertRecap: db.prepare("INSERT INTO session_recaps (session_id, cwd, recap) VALUES (?, ?, ?)"),
+			getMeta: db.prepare("SELECT value FROM session_index_meta WHERE key = ?"),
+			setMeta: db.prepare(`
+INSERT INTO session_index_meta (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value
+			`),
+			upsertLifecycle: db.prepare(`
+INSERT INTO native_session_lifecycle (session_id, session_file, boot_id, boot_ord, state, state_since, source, sequence, previous_sequence)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(session_id) DO UPDATE SET
+	session_file = excluded.session_file,
+	boot_id = excluded.boot_id,
+	boot_ord = excluded.boot_ord,
+	state = excluded.state,
+	state_since = excluded.state_since,
+	source = excluded.source,
+	sequence = excluded.sequence,
+	previous_sequence = excluded.previous_sequence,
+	updated_at = CAST(strftime('%s','now') AS INTEGER)
+			`),
+			selectLifecycle: db.prepare(
+				"SELECT boot_id, boot_ord, session_file, state, sequence FROM native_session_lifecycle WHERE session_id = ?",
+			),
+			selectBoot: db.prepare("SELECT ord FROM native_lifecycle_boots WHERE boot_id = ?"),
+			insertBoot: db.prepare(
+				"INSERT INTO native_lifecycle_boots (boot_id, ord) VALUES (?, ?) ON CONFLICT(boot_id) DO NOTHING",
+			),
 		};
 		failedPath = undefined;
 		return handle;
@@ -480,6 +541,149 @@ ON CONFLICT(sessions_root, session_id) DO UPDATE SET
 	} catch (error) {
 		logger.debug("Session identity projection write failed", { sessionsRoot, error: String(error) });
 	}
+}
+
+/** How a session owner last described its run state. Historical: never a liveness claim. */
+export type NativeLifecycleState = "idle" | "working" | "sleeping" | "stopped" | "unknown";
+
+/** Which owner observation produced a lifecycle fact. */
+export type NativeLifecycleSource =
+	| "owner-start"
+	| "owner-settled"
+	| "owner-work"
+	| "owner-sleep"
+	| "owner-stop"
+	| "owner-unavailable";
+
+/**
+ * One lifecycle observation of a native session, as the owning process saw it.
+ * Carries no message bodies and no display names: the journal holds those.
+ */
+export interface NativeLifecycleFact {
+	sessionId: string;
+	/** Canonical absolute journal path; a relative path is ignored rather than guessed. */
+	sessionFile: string;
+	/** Boot identity of the observing owner process. */
+	bootId: string;
+	state: NativeLifecycleState;
+	/** Epoch ms the state began, or null when the owner never said. Never synthesized here. */
+	stateSince: number | null;
+	source: NativeLifecycleSource;
+}
+
+/** Monotonic transition counter; a reader's cursor is compared against it. */
+const NATIVE_LIFECYCLE_SEQUENCE_KEY = "native_lifecycle_sequence";
+/** Registration order of boot identities: the only total order two boots can be compared by. */
+const NATIVE_LIFECYCLE_BOOT_ORDER_KEY = "native_lifecycle_boot_order";
+
+function readIndexCounter(index: SessionIndexHandle, key: string): number {
+	const row = index.getMeta.get(key) as { value: string } | null;
+	const value = row ? Number(row.value) : 0;
+	return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function bumpIndexCounter(index: SessionIndexHandle, key: string): number {
+	const next = readIndexCounter(index, key) + 1;
+	index.setMeta.run(key, String(next));
+	return next;
+}
+
+/** Random on purpose: a cursor minted before the index was replaced must not match the replacement. */
+function mintNativeLifecycleEpoch(): number {
+	return 1 + Math.floor(Math.random() * 2 ** 48);
+}
+
+/**
+ * The store's lifecycle epoch, minted on first use and then persisted, so every
+ * reader of this index agrees while a rebuilt index starts at a value no older
+ * cursor holds.
+ */
+export function ensureNativeLifecycleEpoch(db: Database): number {
+	using select = db.prepare("SELECT value FROM session_index_meta WHERE key = ?");
+	const row = select.get(NATIVE_LIFECYCLE_EPOCH_KEY) as { value: unknown } | null;
+	const stored = typeof row?.value === "string" ? Number(row.value) : 0;
+	if (Number.isSafeInteger(stored) && stored > 0) return stored;
+	const minted = mintNativeLifecycleEpoch();
+	using write = db.prepare(`
+INSERT INTO session_index_meta (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`);
+	write.run(NATIVE_LIFECYCLE_EPOCH_KEY, String(minted));
+	return minted;
+}
+
+function ensureIndexBootOrder(index: SessionIndexHandle, bootId: string): number {
+	const row = index.selectBoot.get(bootId) as { ord: number } | null;
+	if (row && Number.isSafeInteger(row.ord) && row.ord > 0) return row.ord;
+	const ord = bumpIndexCounter(index, NATIVE_LIFECYCLE_BOOT_ORDER_KEY);
+	index.insertBoot.run(bootId, ord);
+	return ord;
+}
+
+/**
+ * Record the last lifecycle fact an owner reported for a session. Best-effort
+ * like the other index writers: an unavailable store never breaks the owner.
+ *
+ * A repeated fact from the same boot leaves the row untouched — a re-read or a
+ * duplicate delivery must not refresh the transition or its timestamp. A boot
+ * registered later owns the row and bumps the epoch; a boot registered earlier
+ * cannot take it back, which is how a late fact from a replaced process is
+ * dropped instead of resurrecting a stale owner.
+ */
+export function recordNativeLifecycle(fact: NativeLifecycleFact): void {
+	if (typeof fact.sessionFile !== "string" || !path.isAbsolute(fact.sessionFile)) {
+		logger.debug("Native lifecycle fact ignored", { sessionId: fact.sessionId, reason: "non-absolute journal" });
+		return;
+	}
+	const index = openSessionIndex();
+	if (!index) return;
+	try {
+		const committed = index.db.transaction(() => {
+			const epoch = ensureNativeLifecycleEpoch(index.db);
+			const existing = index.selectLifecycle.get(fact.sessionId) as {
+				boot_id: string;
+				boot_ord: number;
+				session_file: string;
+				state: string;
+				sequence: number;
+			} | null;
+			const bootOrd = ensureIndexBootOrder(index, fact.bootId);
+			if (existing) {
+				if (existing.boot_id === fact.bootId) {
+					if (existing.session_file !== path.resolve(fact.sessionFile)) {
+						// The old root must discard its row; this is not an in-root delta.
+						index.setMeta.run(NATIVE_LIFECYCLE_EPOCH_KEY, String(epoch + 1));
+					} else if (existing.state === fact.state) return false;
+				} else {
+					if (bootOrd < existing.boot_ord) return false;
+					index.setMeta.run(NATIVE_LIFECYCLE_EPOCH_KEY, String(epoch + 1));
+				}
+			}
+			index.upsertLifecycle.run(
+				fact.sessionId,
+				path.resolve(fact.sessionFile),
+				fact.bootId,
+				bootOrd,
+				fact.state,
+				fact.stateSince,
+				fact.source,
+				bumpIndexCounter(index, NATIVE_LIFECYCLE_SEQUENCE_KEY),
+				existing?.sequence ?? 0,
+			);
+			return true;
+		}).immediate();
+		if (committed) nativeLifecycleChanged(index.dbPath);
+	} catch (error) {
+		logger.debug("Native lifecycle index write failed", { sessionId: fact.sessionId, error: String(error) });
+	}
+}
+
+/**
+ * Shared history.db connection for sibling index tables, so a reader reports an
+ * unavailable store instead of an empty one. `undefined` when it cannot open.
+ */
+export function getSessionIndexDatabase(): Database | undefined {
+	return openSessionIndex()?.db;
 }
 
 /** Closes the cached connection; the next call reopens it. History recovery closes it so Windows can replace history.db. */

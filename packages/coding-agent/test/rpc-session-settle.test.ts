@@ -82,3 +82,74 @@ describe("RpcSessionSettleWatcher", () => {
 		expect(frames).toEqual([{ type: "session_settled" }]);
 	});
 });
+
+describe("RpcSessionSettleWatcher lifecycle edges", () => {
+	function createEdges(heldWork?: () => boolean) {
+		const edges: string[] = [];
+		return {
+			edges,
+			lifecycle: {
+				edges: {
+					work: () => edges.push("work"),
+					settled: () => edges.push("settled"),
+					unavailable: () => edges.push("unavailable"),
+				},
+				...(heldWork ? { heldWork } : {}),
+			},
+		};
+	}
+
+	test("reports admitted work and only a certified settlement", async () => {
+		const { session } = createSession();
+		const { edges, lifecycle } = createEdges();
+		const watcher = new RpcSessionSettleWatcher(session, () => {}, undefined, lifecycle);
+
+		watcher.observe(agentStart);
+		session.isStreaming = true;
+		watcher.observe(terminalEnd);
+		await settleLoop();
+		expect(edges).toEqual(["work"]);
+
+		session.isStreaming = false;
+		watcher.observe(terminalEnd);
+		await settleLoop();
+		expect(edges).toEqual(["work", "settled"]);
+
+		// A repeated terminal end starts no second stretch, so it reports nothing.
+		watcher.observe(terminalEnd);
+		await settleLoop();
+		expect(edges).toEqual(["work", "settled"]);
+	});
+
+	test("reports an uncertifiable quiescence as unavailable instead of idle", async () => {
+		const { session } = createSession();
+		const { edges, lifecycle } = createEdges();
+		const watcher = new RpcSessionSettleWatcher(session, () => {}, undefined, lifecycle);
+
+		session.hasPendingAsyncWork = () => {
+			throw new Error("owner state unreadable");
+		};
+		watcher.observe(agentStart);
+		watcher.observe(terminalEnd);
+		await settleLoop();
+
+		expect(edges).toEqual(["work", "unavailable"]);
+	});
+
+	test("a held host input suppresses the idle edge until no accepted input is pending", async () => {
+		const { session } = createSession();
+		let held = true;
+		const { edges, lifecycle } = createEdges(() => held);
+		const watcher = new RpcSessionSettleWatcher(session, () => {}, undefined, lifecycle);
+
+		watcher.observe(agentStart);
+		watcher.observe(terminalEnd);
+		await settleLoop();
+		expect(edges).toEqual(["work"]);
+
+		held = false;
+		watcher.observe(terminalEnd);
+		await settleLoop();
+		expect(edges).toEqual(["work", "settled"]);
+	});
+});

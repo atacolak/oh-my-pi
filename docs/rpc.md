@@ -502,6 +502,8 @@ The response always succeeds, even when the withdrawn input is too large for one
 
 ### `get_state` payload
 
+`contextAssemblyReceipt`, when supported, describes this session's matching accepted prompt and tool assembly. It contains digests, source scopes and local measurements, not bodies or per-component provider billing. See [native session context inspection](./native-session-api.md#context-and-the-old-actor-cli) for identity, partial attribution and historical reads. A missing field or `null` is not an empty prompt.
+
 `tokensPerSecond` is a number when output throughput is available and `null`
 otherwise. `fastModeEnabled` reports the session's selected model-family tier
 (`priority` or `ultrafast`), while `fastModeActive` reports the actual computed

@@ -106,6 +106,7 @@ import {
 	logger,
 	postmortem,
 	prompt,
+	resolveEquivalentPath,
 	Snowflake,
 	stringProperty,
 	toError,
@@ -422,6 +423,8 @@ import {
 	type SessionMailHost,
 } from "./session-mail";
 import { readRuntimeBootIdentity } from "../launch/runtime-generation";
+import type { ContextAssemblyReceipt } from "./context-assembly";
+import { retainContextAssembly } from "./retained-context-assembly";
 import {
 	buildLaunchCompletionBatchMessage,
 	isLaunchCompletionOwner,
@@ -2737,6 +2740,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			xdev: config.xdev,
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
+			initialContextAssembly: config.initialContextAssembly,
+			getContextAssemblyIdentity: () => {
+				const { bootId, importedGeneration } = readRuntimeBootIdentity();
+				const file = this.sessionManager.getSessionFile();
+				return {
+					sessionId: this.sessionManager.getSessionId(),
+					sessionFile: file ? resolveEquivalentPath(file, { throughMissing: true }) : null,
+					bootId,
+					generation: importedGeneration,
+					provider: this.model?.provider ?? null,
+					model: this.model?.id ?? null,
+				};
+			},
 			skills: config.skills,
 			skillLoadPolicy: config.skillLoadPolicy,
 			skillWarnings: config.skillWarnings,
@@ -6992,6 +7008,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#cacheWarmer.onRefreshEnd = undefined;
 			this.#cacheWarmer.cancel();
 		}
+		// Retain the last matching assembly only on cooperative disposal, never on inspection
+		// or constructor startup. In particular, a refused restart must not touch a journal.
+		const finalAssembly = this.contextAssemblyReceipt;
+		if (finalAssembly) await retainContextAssembly(this.sessionManager, finalAssembly);
 		this.#recordSessionExit(options.reason ?? "dispose");
 		this.#cancelExitRecorder?.();
 		this.#cancelExitRecorder = undefined;
@@ -7587,6 +7607,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Current effective system prompt blocks (includes any per-turn extension modifications) */
 	get systemPrompt(): string[] {
 		return this.agent.state.systemPrompt;
+	}
+
+	get contextAssemblyReceipt(): ContextAssemblyReceipt | null {
+		return this.#tools.contextAssemblyReceipt;
 	}
 
 	/** Base system prompt blocks the next turn builds on, before any `before_agent_start` override. */

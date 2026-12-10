@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Agent, AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import { type Agent, type AgentMessage, type AgentTool, type AgentToolContext, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import { type Model, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
 import { isRecord, logger, prompt, stringProperty, structuredCloneJSON, untilAborted } from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
@@ -70,6 +70,15 @@ import {
 	PERMISSION_REQUIRED_TOOLS,
 } from "./acp-permission-gate";
 import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridge";
+import {
+	buildContextAssemblyReceipt,
+	type ContextAssemblyIdentity,
+	type ContextAssemblyPromptComposition,
+	type ContextAssemblyReceipt,
+	type ContextAssemblyToolInput,
+	type ContextAssemblyToolOrigin,
+	type ContextAssemblyTokenSource,
+} from "./context-assembly";
 import { toolReadsSkillUris } from "../system-prompt";
 
 import type { CustomMessage } from "./messages";
@@ -168,7 +177,12 @@ export type SystemPromptRebuilder = (
 	toolNames: string[],
 	tools: Map<string, AgentTool>,
 	xdev: XdevState | undefined,
-) => Promise<{ systemPrompt: string[]; xdevCatalogNames?: readonly string[] }>;
+) => Promise<{
+	systemPrompt: string[];
+	xdevCatalogNames?: readonly string[];
+	/** Provenance of the rendered blocks; absent when the builder cannot prove any. */
+	composition?: ContextAssemblyPromptComposition;
+}>;
 
 interface SessionToolsOptions {
 	autoApprove?: boolean;
@@ -201,6 +215,19 @@ interface SessionToolsOptions {
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
 	skillsReloadable?: boolean;
+	/**
+	 * Receives every accepted effective context assembly: a committed base
+	 * rebuild, an applied per-turn override, or the initial assembly. Never
+	 * called for discarded/frozen rebuilds or from receipts getters.
+	 */
+	onContextAssembly?: (receipt: ContextAssemblyReceipt) => void;
+	/**
+	 * Host identity fence for receipts. Defaults to the session manager's
+	 * id/file and the active model; the host supplies boot/generation.
+	 */
+	getContextAssemblyIdentity?: () => ContextAssemblyIdentity | undefined;
+	/** Composition provenance of `baseSystemPrompt` from the initial build. */
+	initialContextAssembly?: ContextAssemblyPromptComposition;
 }
 
 interface SystemPromptPreparation {
@@ -306,6 +333,11 @@ export function systemPromptDigest(blocks: readonly string[]): string {
 	return hash.toString(16);
 }
 
+/** Whether two name lists carry the same entries in the same order. */
+function sameOrderedNames(left: readonly string[], right: readonly string[]): boolean {
+	return left.length === right.length && left.every((name, index) => name === right[index]);
+}
+
 /** Whether two prompts carry the same blocks in the same order. */
 function samePromptBlocks(left: readonly string[], right: readonly string[]): boolean {
 	return left.length === right.length && left.every((block, index) => block === right[index]);
@@ -403,6 +435,17 @@ interface PromptRoster {
 	readonly tools: Map<string, AgentTool>;
 	/** `xd://` state over {@link tools} with the mounts the render listed. */
 	readonly xdev: XdevState | undefined;
+}
+
+/** One published assembly: its receipt, the blocks it describes, and the inputs it came from. */
+interface ContextAssemblySlot {
+	readonly receipt: ContextAssemblyReceipt;
+	readonly prompt: readonly string[];
+	readonly base: readonly string[];
+	readonly composition: ContextAssemblyPromptComposition | undefined;
+	readonly toolNames: readonly string[];
+	readonly mounted: readonly string[];
+	readonly tools: readonly AgentTool[];
 }
 
 interface PendingNoticePreview<T> {
@@ -576,6 +619,14 @@ export class SessionTools {
 	 */
 	#promptSurface: PromptSurface;
 	#acpPermissionDecisions = new Map<string, "allow_always" | "reject_always">();
+	readonly #onContextAssembly: SessionToolsOptions["onContextAssembly"];
+	readonly #getContextAssemblyIdentity: SessionToolsOptions["getContextAssemblyIdentity"];
+	/** Composition provenance of the last accepted base prompt. */
+	#basePromptComposition: ContextAssemblyPromptComposition | undefined;
+	/** Receipt of the last accepted base assembly, with the exact inputs it describes. */
+	#appliedContextAssembly: ContextAssemblySlot | undefined;
+	/** Receipt of the applied per-turn override, with the exact inputs it describes. */
+	#overrideContextAssembly: ContextAssemblySlot | undefined;
 
 	constructor(host: SessionToolsHost, options: SessionToolsOptions) {
 		this.#host = host;
@@ -643,6 +694,19 @@ export class SessionTools {
 		this.#basePromptRoutedXdevNames = this.#routedSummaryXdevNames();
 		this.#promptModelKey = this.#currentPromptModelKey();
 		this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+		this.#onContextAssembly = options.onContextAssembly;
+		this.#getContextAssemblyIdentity = options.getContextAssemblyIdentity;
+		this.#basePromptComposition = options.initialContextAssembly;
+		if (this.#baseSystemPrompt.length > 0) {
+			this.#publishContextAssembly({
+				basePrompt: this.#baseSystemPrompt,
+				composition: this.#basePromptComposition,
+				overridden: false,
+				toolNames: this.getActiveToolNames(),
+				mounted: [...(this.#xdev?.mountedNames ?? [])],
+				tools: this.#host.agent.state.tools,
+			});
+		}
 	}
 
 	/** Mutable registry shared with controller hosts that inspect available tools. */
@@ -658,6 +722,154 @@ export class SessionTools {
 	/** Replaces the controller-owned base prompt without applying it to the agent. */
 	setBaseSystemPrompt(prompt: string[]): void {
 		this.#baseSystemPrompt = prompt;
+	}
+
+	/**
+	 * Receipt of the context assembly the agent would send now: the applied
+	 * per-turn override while one is active, else the accepted base assembly.
+	 * Null while the agent's effective prompt is not the one captured (an
+	 * external mutation or an unaccepted base). Reading never rebuilds.
+	 */
+	get contextAssemblyReceipt(): ContextAssemblyReceipt | null {
+		const active = this.#turnSystemPromptOverride ? this.#overrideContextAssembly : this.#appliedContextAssembly;
+		if (!active || !this.#contextAssemblyStillDescribes(active)) return null;
+		return active.receipt;
+	}
+
+	/**
+	 * Whether a published assembly still describes live state: same effective
+	 * bytes, same session/boot identity, same model, and the same accepted tool
+	 * surface. Reads live facts only — it never rebuilds or recounts.
+	 */
+	#contextAssemblyStillDescribes(slot: ContextAssemblySlot): boolean {
+		if (!samePromptBlocks(this.#host.agent.state.systemPrompt, slot.prompt)) return false;
+		const receipt = slot.receipt;
+		const identity = this.#contextAssemblyIdentity();
+		if (
+			identity.sessionId !== receipt.sessionId ||
+			identity.sessionFile !== receipt.sessionFile ||
+			identity.bootId !== receipt.bootId ||
+			identity.generation !== receipt.generation ||
+			identity.provider !== receipt.provider ||
+			identity.model !== receipt.model
+		) {
+			return false;
+		}
+		const activeTools = this.#host.agent.state.tools;
+		if (activeTools.length !== slot.tools.length) return false;
+		if (slot.tools.some((tool, index) => tool !== activeTools[index])) return false;
+		if (!sameOrderedNames(slot.toolNames, this.getActiveToolNames())) return false;
+		return sameOrderedNames(slot.mounted, [...(this.#xdev?.mountedNames ?? [])]);
+	}
+
+	#contextAssemblyIdentity(): ContextAssemblyIdentity {
+		const supplied = this.#getContextAssemblyIdentity?.();
+		if (supplied) return supplied;
+		const model = this.#host.model();
+		return {
+			sessionId: this.#host.sessionManager.getSessionId(),
+			sessionFile: this.#host.sessionManager.getSessionFile() ?? null,
+			bootId: null,
+			generation: null,
+			provider: model?.provider ?? null,
+			model: model?.id ?? null,
+		};
+	}
+
+	#contextAssemblyTokenizer(): ContextAssemblyTokenSource {
+		const model = this.#host.model();
+		if (!model) return { counter: null, family: null, provider: null, model: null };
+		return {
+			counter: new Tokenizer(model),
+			family: model.tokenizer ?? null,
+			provider: model.tokenizer ? model.provider : null,
+			model: model.id,
+		};
+	}
+
+	#contextAssemblyToolOrigin(name: string): ContextAssemblyToolOrigin {
+		if (this.#actorAdded.has(name)) return "actor";
+		if (this.#xdev?.mountedNames.has(name) === true) return "xd";
+		if (this.#mcpManagerToolNames.has(name) || this.#extensionMcpTools.has(name) || isMCPToolName(name)) {
+			return "mcp";
+		}
+		if (this.#builtInToolNames.has(name)) return "built-in";
+		if (this.#toolRegistry.has(name)) return "extension";
+		return "unknown";
+	}
+
+	#contextAssemblyToolInput(name: string, activeTools: readonly AgentTool[]): ContextAssemblyToolInput | undefined {
+		const tool = activeTools.find(candidate => candidate.name === name) ?? this.#toolRegistry.get(name);
+		if (!tool) return undefined;
+		const mounted = this.#xdev?.mountedNames.has(name) === true;
+		const descriptionText = tool.description;
+		return {
+			internalName: name,
+			wireName: tool.customWireName ?? name,
+			origin: this.#contextAssemblyToolOrigin(name),
+			presentation: mounted ? "xd-url" : "schema",
+			schemaText: mounted ? null : JSON.stringify(toolWireSchema(tool)),
+			descriptionText: mounted ? null : descriptionText,
+		};
+	}
+
+	/**
+	 * Builds the receipt of one accepted effective assembly and publishes it to
+	 * the host. Only committed assemblies reach here.
+	 */
+	#publishContextAssembly(input: {
+		readonly basePrompt: readonly string[];
+		readonly effectivePrompt?: readonly string[];
+		readonly composition: ContextAssemblyPromptComposition | undefined;
+		readonly overridden: boolean;
+		readonly toolNames: readonly string[];
+		readonly mounted: readonly string[];
+		readonly tools: readonly AgentTool[];
+	}): void {
+		const effectivePrompt = input.effectivePrompt ?? input.basePrompt;
+		const active = input.overridden ? this.#overrideContextAssembly : this.#appliedContextAssembly;
+		// The same inputs re-accepted (a per-turn hook returning an unchanged
+		// override for every turn) describe the assembly already published: its
+		// receipt stays authoritative instead of minting one per turn.
+		if (
+			active &&
+			samePromptBlocks(active.prompt, effectivePrompt) &&
+			samePromptBlocks(active.base, input.basePrompt) &&
+			active.composition === input.composition &&
+			active.toolNames.length === input.toolNames.length &&
+			active.toolNames.every((name, index) => name === input.toolNames[index]) &&
+			sameOrderedNames(active.mounted, input.mounted) &&
+			active.tools.length === input.tools.length &&
+			active.tools.every((tool, index) => tool === input.tools[index])
+		) {
+			return;
+		}
+		const receipt = buildContextAssemblyReceipt({
+			identity: this.#contextAssemblyIdentity(),
+			capturedAt: Date.now(),
+			tokenizer: this.#contextAssemblyTokenizer(),
+			base: { prompt: input.basePrompt, composition: input.composition },
+			// The hook supplies final bytes, not a manifest of the sources it used.
+			...(input.overridden ? { effective: { prompt: effectivePrompt, composition: undefined } } : {}),
+			tools: [...new Set([...input.toolNames, ...input.mounted])].flatMap(name => {
+				const tool = this.#contextAssemblyToolInput(name, input.tools);
+				return tool ? [tool] : [];
+			}),
+		});
+		const assembled: ContextAssemblySlot = {
+			receipt,
+			prompt: [...effectivePrompt],
+			base: [...input.basePrompt],
+			composition: input.composition,
+			toolNames: [...input.toolNames],
+			mounted: [...input.mounted],
+			tools: [...input.tools],
+		};
+		if (input.overridden) this.#overrideContextAssembly = assembled;
+		else this.#appliedContextAssembly = assembled;
+		// Rebuilding a base while a turn override is applied stages the next base;
+		// it is not an effective transition observers may record.
+		if (input.overridden || !this.#turnSystemPromptOverride) this.#onContextAssembly?.(receipt);
 	}
 
 	/**
@@ -679,6 +891,15 @@ export class SessionTools {
 		this.#turnSystemPromptOverride = prompt;
 		this.#lastTurnSystemPromptOverride = { prompt, base };
 		this.#host.agent.setSystemPrompt(prompt);
+		this.#publishContextAssembly({
+			basePrompt: base,
+			effectivePrompt: prompt,
+			composition: this.#basePromptComposition,
+			overridden: true,
+			toolNames: this.getActiveToolNames(),
+			mounted: [...(this.#xdev?.mountedNames ?? [])],
+			tools: this.#host.agent.state.tools,
+		});
 	}
 
 	/**
@@ -689,9 +910,10 @@ export class SessionTools {
 		return prompt === this.#lastTurnSystemPromptOverride?.prompt ? this.#lastTurnSystemPromptOverride.base : prompt;
 	}
 
-	/** Drops the active per-turn override; later rebuilds fall back to the base prompt. */
+	/** Drops the active per-turn override and its receipt; later rebuilds fall back to the base prompt. */
 	clearTurnSystemPromptOverride(): void {
 		this.#turnSystemPromptOverride = undefined;
+		this.#overrideContextAssembly = undefined;
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
@@ -1687,6 +1909,7 @@ export class SessionTools {
 		// Trigger of an implicit (non-forced) rebuild, rechecked at commit.
 		let implicitRebuildSignature: string | undefined;
 		let rebuiltXdevCatalogNames: readonly string[] | undefined;
+		let rebuiltComposition: ContextAssemblyPromptComposition | undefined;
 		let candidateSurface: PromptSurface | undefined;
 		try {
 			if (!actorCommit && restrictDeviceOnlyWrite) this.#setDeviceOnlyWrite?.(true);
@@ -1736,6 +1959,7 @@ export class SessionTools {
 					if (!forcePromptRefresh) implicitRebuildSignature = triggerSignature;
 					rebuiltSignature = signature;
 					rebuiltXdevCatalogNames = built.xdevCatalogNames;
+					rebuiltComposition = built.composition;
 					candidateSurface = candidate;
 				}
 			}
@@ -1807,6 +2031,15 @@ export class SessionTools {
 				// Publish the exact surface the prompt rendered with — never
 				// re-derive from live settings, which could diverge mid-flight.
 				this.#promptSurface = candidateSurface ?? this.#promptSurface;
+				this.#basePromptComposition = rebuiltComposition;
+				this.#publishContextAssembly({
+					basePrompt: this.#baseSystemPrompt,
+					composition: rebuiltComposition,
+					overridden: false,
+					toolNames: validToolNames,
+					mounted: [...mountNames],
+					tools: this.#host.agent.state.tools,
+				});
 			} else if (frozenSignature) {
 				this.#lastAppliedToolSignature = frozenSignature;
 				this.#promptRosterHeld = true;
@@ -2733,6 +2966,15 @@ export class SessionTools {
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
 				this.#lastAppliedToolSignature = signature;
 				this.#recordPromptRoster(activeToolNames);
+				this.#basePromptComposition = built.composition;
+				this.#publishContextAssembly({
+					basePrompt: this.#baseSystemPrompt,
+					composition: built.composition,
+					overridden: false,
+					toolNames: activeToolNames,
+					mounted: [...(this.#xdev?.mountedNames ?? [])],
+					tools: this.#host.agent.state.tools,
+				});
 				return true;
 			},
 		};
@@ -2771,6 +3013,15 @@ export class SessionTools {
 				invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 				this.#promptModelKey = this.#currentPromptModelKey();
 				this.#promptInlineDescriptors = this.#currentInlineDescriptors();
+				this.#basePromptComposition = built.composition;
+				this.#publishContextAssembly({
+					basePrompt: this.#baseSystemPrompt,
+					composition: built.composition,
+					overridden: false,
+					toolNames: roster.toolNames,
+					mounted: [...(roster.xdev?.mountedNames ?? [])],
+					tools: [...roster.tools.values()],
+				});
 				return true;
 			},
 		};

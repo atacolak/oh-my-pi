@@ -5,6 +5,7 @@
  * are informational); decoders substitute the default when an older server
  * omits them.
  */
+import { contextAssemblyDefs } from "../../../session/context-assembly-schema";
 import { absentAs, doc, type WireDefs } from "./dsl";
 
 const JSON_OBJECT = "Record<string, unknown>";
@@ -31,6 +32,7 @@ const NATIVE_SESSION_INFO = {
 } as const;
 
 export const stateDefs = {
+	...contextAssemblyDefs,
 	NativeSessionTerminal: { protocolVersion: "1", projectDir: "string", name: "string", id: "string" },
 	NativeSessionInfo: NATIVE_SESSION_INFO,
 	SessionIdentityNameConflict: { code: "'duplicate_handle'", handle: "string", sessionIds: "string[]" },
@@ -363,6 +365,7 @@ export const stateDefs = {
 		interruptMode: absentAs("InterruptMode", "immediate"),
 		"sessionFile?": "string",
 		sessionId: "string",
+		"contextAssemblyReceipt?": doc("ContextAssemblyReceipt | null", "Metadata captured by this owner at its most recent matching effective assembly; absent on older owners, null when unavailable."),
 		"sessionName?": "string",
 		autoCompactionEnabled: absentAs("boolean", false),
 		fastModeEnabled: absentAs("boolean", false),

@@ -603,6 +603,83 @@ class ModelInfo:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class ContextAssemblyBlock:
+    index: int
+    chars: int
+    sha256: str
+    tokens: int | None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextAssemblySource:
+    id: str
+    kind: Literal["prompt", "context", "rule", "skill", "tool", "memory", "append", "prelude", "workspace", "repo"]
+    mode: Literal["eager", "discoverable", "discovered", "explicit", "generated", "unknown"]
+    scope: Literal["emitted-block", "source-text", "source-schema", "source-catalog"]
+    revision: str
+    chars: int
+    tokens: int | None
+    block_index: int | None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextAssemblyPrompt:
+    digest: str
+    chars: int
+    overridden: bool
+    attribution: Literal["complete", "partial", "unavailable"]
+    blocks: tuple[ContextAssemblyBlock, ...]
+    sources: tuple[ContextAssemblySource, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextAssemblyTool:
+    internal_name: str
+    wire_name: str
+    origin: Literal["built-in", "extension", "mcp", "xd", "actor", "unknown"]
+    presentation: Literal["schema", "xd-url"]
+    schema_digest: str | None
+    schema_tokens: int | None
+    description_digest: str | None
+    description_tokens: int | None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextAssemblyTools:
+    digest: str
+    accepted: tuple[ContextAssemblyTool, ...]
+    without_schema: tuple[str, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextAssemblyTokens:
+    method: Literal["local-encoding", "local-fallback", "estimate", "provider-billed", "unavailable"]
+    tokenizer: str | None
+    provider: str | None
+    model: str | None
+    prompt: int | None
+    tools: int | None
+    total: int | None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextAssemblyReceipt:
+    version: Literal[1] = 1
+    assembly_id: str
+    session_id: str
+    session_file: str | None
+    boot_id: str | None
+    generation: str | None
+    provider: str | None
+    model: str | None
+    captured_at: int
+    base: ContextAssemblyPrompt
+    effective: ContextAssemblyPrompt
+    tools: ContextAssemblyTools
+    tokens: ContextAssemblyTokens
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class NativeSessionTerminal:
     protocol_version: Literal[1] = 1
     project_dir: str
@@ -1046,6 +1123,8 @@ class SessionState:
     follow_up_mode: QueueMode = "one-at-a-time"
     interrupt_mode: InterruptMode = "immediate"
     session_file: str | None = None
+    context_assembly_receipt: ContextAssemblyReceipt | None = None
+    """Metadata captured by this owner at its most recent matching effective assembly; absent on older owners, null when unavailable."""
     session_name: str | None = None
     auto_compaction_enabled: bool = False
     fast_mode_enabled: bool = False
@@ -2373,6 +2452,97 @@ def parse_model_info(value: object, path: str = "ModelInfo") -> ModelInfo:
     )
 
 
+def parse_context_assembly_block(value: object, path: str = "ContextAssemblyBlock") -> ContextAssemblyBlock:
+    payload = expect_object(value, path)
+    return ContextAssemblyBlock(
+        index=required(payload, "index", decode_int, path),
+        chars=required(payload, "chars", decode_int, path),
+        sha256=required(payload, "sha256", decode_str, path),
+        tokens=required(payload, "tokens", nullable(decode_int), path),
+    )
+
+
+def parse_context_assembly_source(value: object, path: str = "ContextAssemblySource") -> ContextAssemblySource:
+    payload = expect_object(value, path)
+    return ContextAssemblySource(
+        id=required(payload, "id", decode_str, path),
+        kind=required(payload, "kind", cast('Decoder[Literal["prompt", "context", "rule", "skill", "tool", "memory", "append", "prelude", "workspace", "repo"]]', literal(frozenset({"prompt", "context", "rule", "skill", "tool", "memory", "append", "prelude", "workspace", "repo"}))), path),
+        mode=required(payload, "mode", cast('Decoder[Literal["eager", "discoverable", "discovered", "explicit", "generated", "unknown"]]', literal(frozenset({"eager", "discoverable", "discovered", "explicit", "generated", "unknown"}))), path),
+        scope=required(payload, "scope", cast('Decoder[Literal["emitted-block", "source-text", "source-schema", "source-catalog"]]', literal(frozenset({"emitted-block", "source-text", "source-schema", "source-catalog"}))), path),
+        revision=required(payload, "revision", decode_str, path),
+        chars=required(payload, "chars", decode_int, path),
+        tokens=required(payload, "tokens", nullable(decode_int), path),
+        block_index=required(payload, "blockIndex", nullable(decode_int), path),
+    )
+
+
+def parse_context_assembly_prompt(value: object, path: str = "ContextAssemblyPrompt") -> ContextAssemblyPrompt:
+    payload = expect_object(value, path)
+    return ContextAssemblyPrompt(
+        digest=required(payload, "digest", decode_str, path),
+        chars=required(payload, "chars", decode_int, path),
+        overridden=required(payload, "overridden", decode_bool, path),
+        attribution=required(payload, "attribution", cast('Decoder[Literal["complete", "partial", "unavailable"]]', literal(frozenset({"complete", "partial", "unavailable"}))), path),
+        blocks=required(payload, "blocks", array(parse_context_assembly_block), path),
+        sources=required(payload, "sources", array(parse_context_assembly_source), path),
+    )
+
+
+def parse_context_assembly_tool(value: object, path: str = "ContextAssemblyTool") -> ContextAssemblyTool:
+    payload = expect_object(value, path)
+    return ContextAssemblyTool(
+        internal_name=required(payload, "internalName", decode_str, path),
+        wire_name=required(payload, "wireName", decode_str, path),
+        origin=required(payload, "origin", cast('Decoder[Literal["built-in", "extension", "mcp", "xd", "actor", "unknown"]]', literal(frozenset({"built-in", "extension", "mcp", "xd", "actor", "unknown"}))), path),
+        presentation=required(payload, "presentation", cast('Decoder[Literal["schema", "xd-url"]]', literal(frozenset({"schema", "xd-url"}))), path),
+        schema_digest=required(payload, "schemaDigest", nullable(decode_str), path),
+        schema_tokens=required(payload, "schemaTokens", nullable(decode_int), path),
+        description_digest=required(payload, "descriptionDigest", nullable(decode_str), path),
+        description_tokens=required(payload, "descriptionTokens", nullable(decode_int), path),
+    )
+
+
+def parse_context_assembly_tools(value: object, path: str = "ContextAssemblyTools") -> ContextAssemblyTools:
+    payload = expect_object(value, path)
+    return ContextAssemblyTools(
+        digest=required(payload, "digest", decode_str, path),
+        accepted=required(payload, "accepted", array(parse_context_assembly_tool), path),
+        without_schema=required(payload, "withoutSchema", array(decode_str), path),
+    )
+
+
+def parse_context_assembly_tokens(value: object, path: str = "ContextAssemblyTokens") -> ContextAssemblyTokens:
+    payload = expect_object(value, path)
+    return ContextAssemblyTokens(
+        method=required(payload, "method", cast('Decoder[Literal["local-encoding", "local-fallback", "estimate", "provider-billed", "unavailable"]]', literal(frozenset({"local-encoding", "local-fallback", "estimate", "provider-billed", "unavailable"}))), path),
+        tokenizer=required(payload, "tokenizer", nullable(decode_str), path),
+        provider=required(payload, "provider", nullable(decode_str), path),
+        model=required(payload, "model", nullable(decode_str), path),
+        prompt=required(payload, "prompt", nullable(decode_int), path),
+        tools=required(payload, "tools", nullable(decode_int), path),
+        total=required(payload, "total", nullable(decode_int), path),
+    )
+
+
+def parse_context_assembly_receipt(value: object, path: str = "ContextAssemblyReceipt") -> ContextAssemblyReceipt:
+    payload = expect_object(value, path)
+    required(payload, "version", cast('Decoder[Literal[1]]', literal(frozenset({"1"}))), path)
+    return ContextAssemblyReceipt(
+        assembly_id=required(payload, "assemblyId", decode_str, path),
+        session_id=required(payload, "sessionId", decode_str, path),
+        session_file=required(payload, "sessionFile", nullable(decode_str), path),
+        boot_id=required(payload, "bootId", nullable(decode_str), path),
+        generation=required(payload, "generation", nullable(decode_str), path),
+        provider=required(payload, "provider", nullable(decode_str), path),
+        model=required(payload, "model", nullable(decode_str), path),
+        captured_at=required(payload, "capturedAt", decode_int, path),
+        base=required(payload, "base", parse_context_assembly_prompt, path),
+        effective=required(payload, "effective", parse_context_assembly_prompt, path),
+        tools=required(payload, "tools", parse_context_assembly_tools, path),
+        tokens=required(payload, "tokens", parse_context_assembly_tokens, path),
+    )
+
+
 def parse_native_session_terminal(value: object, path: str = "NativeSessionTerminal") -> NativeSessionTerminal:
     payload = expect_object(value, path)
     required(payload, "protocolVersion", cast('Decoder[Literal[1]]', literal(frozenset({"1"}))), path)
@@ -2846,6 +3016,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         follow_up_mode=defaulted(payload, "followUpMode", _decode_queue_mode, path, "one-at-a-time"),
         interrupt_mode=defaulted(payload, "interruptMode", _decode_interrupt_mode, path, "immediate"),
         session_file=optional(payload, "sessionFile", decode_str, path),
+        context_assembly_receipt=optional(payload, "contextAssemblyReceipt", nullable(parse_context_assembly_receipt), path),
         session_name=optional(payload, "sessionName", decode_str, path),
         auto_compaction_enabled=defaulted(payload, "autoCompactionEnabled", decode_bool, path, False),
         fast_mode_enabled=defaulted(payload, "fastModeEnabled", decode_bool, path, False),
@@ -5139,6 +5310,13 @@ __all__ = [
     "ConfigWarningsChangedEvent",
     "ConfiguredThinkingLevel",
     "ConfirmUiRequest",
+    "ContextAssemblyBlock",
+    "ContextAssemblyPrompt",
+    "ContextAssemblyReceipt",
+    "ContextAssemblySource",
+    "ContextAssemblyTokens",
+    "ContextAssemblyTool",
+    "ContextAssemblyTools",
     "ContextUsage",
     "CustomMessage",
     "DeveloperMessage",
@@ -5374,6 +5552,13 @@ __all__ = [
     "parse_config_update_event",
     "parse_config_warnings_changed_event",
     "parse_confirm_ui_request",
+    "parse_context_assembly_block",
+    "parse_context_assembly_prompt",
+    "parse_context_assembly_receipt",
+    "parse_context_assembly_source",
+    "parse_context_assembly_tokens",
+    "parse_context_assembly_tool",
+    "parse_context_assembly_tools",
     "parse_context_usage",
     "parse_custom_message",
     "parse_developer_message",

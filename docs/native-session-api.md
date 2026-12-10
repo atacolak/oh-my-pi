@@ -10,6 +10,7 @@ Canonical location: repo `docs/native-session-api.md`; read it as `omp://native-
 | **Provides** | `NativeSessionApi` (Node/Bun facade), the `omp sock` CLI, the native RPC command family, the generated wire schema plus TypeScript/Python/Rust/Go clients, and name-conflict diagnostics. |
 | **Consumes** | `NativeSessionApi` takes a transport with `request` and `observe`. Exocortex supplies it from its existing attachment; the facade does not open sockets or keep a roster. |
 | **Entry** | `@oh-my-pi/pi-coding-agent/session/native-session-api` for the facade, `omp sock` for the CLI, and the [wire schema](../packages/coding-agent/src/modes/rpc/wire/rpc-wire.schema.json) for independent clients. |
+| **Trusted fleet reader** | The [Node host subscription](#trusted-actors-host-fleet-lifecycle) reads only lifecycle facts. It is not a command on session RPC. |
 | **Authorization** | The caller's existing authenticated host session scope. Borrowing a transport grants nothing new, and the catalog is metadata read-only. Do not add a second authorization or identity store beside it. |
 | **Freshness** | The catalog is metadata-only: the RPC `list_sessions` handler passes `probe: false`, so it never opens peer connections or refreshes live state. Live state comes from **your** existing attachment (`get_state`, events) or an explicit `omp sock status`/`context` inspect. No wrapping poll loop. |
 | **Errors** | Typed codes on the response (`session_identity_conflict`, `ambiguous_session_reference`, `session_not_found`, plus bounded request codes). Code-less legacy refusal text stays code-less. `unknown` is never idle, and an accepted mail/control receipt is admission, not completion. |
@@ -280,11 +281,45 @@ A post emits **no** live `agent_mail` event: do not wait for a notification, pol
 - A `tool_execution_end` you cannot match to a start you observed is missing correlation: report it as unknown provenance. Do not attribute it to the next call, and do not execute anything to "repair" history.
 - Reconnect means re-acquire through the host pipeline and re-verify UUID/journal/boot. It does not mean reconnecting a private socket or resending a prompt.
 
+### Trusted Actors host: fleet lifecycle
+
+The trusted Actors host on **Node 24.22.2** reads the existing OMP history database directly through `@oh-my-pi/pi-coding-agent/session/native-lifecycle-node`. Load the module from the selected, immutable OMP generation (its file is `packages/coding-agent/src/session/native-lifecycle-node.ts`). Use the host's configured canonical `historyDbPath` and `sessionsRoot`; neither is a browser parameter. This entry needs Node's built-in `node:sqlite` and native TypeScript loading from the generation. Do not resolve it from an unrelated global package or assume Node can strip TypeScript in a copied `node_modules` install.
+
+Pin the owner-resolved `getHistoryDbPath()` and `getSessionsDir()` (or the authorized narrower sessions root) at host configuration time, rather than guessing from the launcher, cwd or an actor name. The cursor is `{ root, epoch, sequence }`. Each frame is `{ kind, rows, cursor, hasMore }`; each row is exactly `{ sessionId, sessionFile, bootId, state, stateSince, source, sequence }`. Nothing here identifies context sources or grants access to a session's context receipt.
+
+```ts
+import { readNativeLifecycle, watchNativeLifecycle } from "@oh-my-pi/pi-coding-agent/session/native-lifecycle-node";
+
+const source = { historyDbPath, sessionsRoot };
+const initial = readNativeLifecycle(source);
+apply(initial);
+await watchNativeLifecycle({
+	...source, after: initial.cursor, signal,
+	onFrame(frame, observedAt) { apply(frame); saveAppliedCursor(source, frame.cursor); }
+});
+```
+
+Omit `after` to have the subscription deliver its own initial snapshot. `readNativeLifecycle(source, after?, { limit? }?)` exposes the same frames for one-shot reads. The reader opens an existing database read-only for each atomic epoch+row snapshot, then closes it. It never creates the database, adds tables, mints an epoch or opens a journal/socket. A missing store, older schema or absent epoch is **unavailable**, never an empty fleet. Catch `NativeLifecycleUnavailableError` on reads; if watching fails, mark the view stale. Re-open on host reconnect with the last applied cursor **for that same source**; discard the cursor when changing profile or either configured path. Abort the single subscription on host disposal. The commit marker only wakes the reader; it carries no state.
+
+The existing Bun entry `session/native-lifecycle-feed` keeps its profile-bound `watchNativeLifecycle({sessionsRoot, after?, signal, onFrame})`. Both adapters use the same projection and cursor rules. The Node entry is host-local, **not** an ordinary session RPC or a helper process. Do not poll per card or keep a client attached to each session.
+
+Apply `snapshot` or `reset` by replacing the prior projection; apply `events` in sequence order. Store the returned cursor **after** applying the frame. On disconnect or error, mark the view stale and reconnect with that cursor. Do not reuse sequence numbers across epochs or roots. A snapshot covers **reporting owners**: missing actors and old builds have no transition evidence. The journal UUID and path identify the session; `bootId` distinguishes its owner. `stateSince` is the producer's time in milliseconds, or `null` if onset is unknown. The callback's second argument is read time, never the start of an idle clock. Rows contain historical facts, not a liveness probe, authorization token, or proof that a process is still running. A crash without a final owner record has no confirmed stop time.
+
 ## Context and the old `actor` CLI
 
 Use `omp sock context <session> --json`, `api.state()` or in-session `/context` to inspect the running session. `systemPrompt` is the effective text. `dumpTools` lists only top-level tools, with names, descriptions and parameter schemas. The agent calls `read({"path":"xd://"})` for its mounted devices and `read({"path":"xd://<device>"})` for a device's schema. These reads are tool calls, not RPC commands. See [`get_state` in the RPC reference](./rpc.md#get_state-payload). Keep inspection authenticated and session-scoped.
 
 A composition that also provides `get_context` can expose ordered **base-source** layer metadata. Feature-detect it; match session/boot/generation/effective revision before joining it to `get_state`. Base source character counts are not a partition of effective prompt size. Preserve partial/unattributed/unavailable states; do not parse prompt text or sum layer weights into invented token totals.
+
+On supporting owners `get_state.contextAssemblyReceipt` describes the **attached session's** last matching accepted assembly. Missing means unsupported; `null` means no matching capture. It identifies the session, boot, imported generation, model, prompt blocks, and accepted tool surface without copying their bodies. Source revisions digest the stated scope, not a Git checkout. A catalogued skill is not proof its full body was loaded. An extension replacement can leave effective source attribution unavailable even when the block digest is known.
+
+Join a receipt to a selected owner using `sessionId`, canonical `sessionFile`, `bootId` and imported `generation`, not a handle or the launcher's current build. `assemblyId` identifies this accepted assembly; `capturedAt` is capture time. `effective.blocks[]` measures the final blocks; `base` may differ during a turn override. `sources[]` identifies inputs by `id`, `kind`, `mode`, revision and digest scope. A `source-catalog` revision covers a listing, not the resource body; an unknown extension's final block digest does not prove where its text came from.
+
+Display `tokens.method`, `tokenizer`, `provider` and `model` with the measurements. `blocks[].tokens` measures a block; `sources[].tokens` measures that input in isolation. `tools.accepted[]` separates `schemaTokens` and `descriptionTokens`, with digests and `presentation` (`schema` or `xd-url`). An absent schema is not a zero-token measured schema. Aggregate `tokens.prompt`, `tokens.tools` and `tokens.total` cover these local components only; an unknown applicable count yields `null`. Do not add source counts to block counts or infer provider billing, cache usage, conversation tokens or wire framing from them.
+
+Counts are for the named measurement and model. A local encoding count is not a provider bill, provider framing, or complete request count. Source inputs may overlap the emitted blocks; do not add them together. For a sleeping session, a host **already authorized for that exact journal** may call `readRetainedContextAssembly({ sessionId, sessionFile })` from `@oh-my-pi/pi-coding-agent/session/retained-context-assembly` with its canonical path. This reads recorded history without waking the session, rebuilding a prompt or consulting today's configuration. Display it as historical. `null` means unavailable; a changed identity or unstable file is a refusal. Neither this read nor context receipts belong in the fleet feed.
+
+Only the latest recorded assembly is kept in `context-assembly.json` in the journal's own artifact directory, written privately at cooperative disposal. Sleep does not append to the chat journal. A hard process exit or failed artifact write need not produce a new receipt: use the recorded boot and capture time, not the time you read the file.
 
 This is **not yet full parity with Worlds' `actor context`**: its disk-wide capability catalog, boot-versus-current rule/profile drift, knowledge declarations and externally injected block provenance belong to their source owners. Do not import that CLI, run it as a subprocess, or copy its catalogs into a plugin to fake missing native fields.
 

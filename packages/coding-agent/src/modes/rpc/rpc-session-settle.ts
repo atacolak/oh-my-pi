@@ -5,6 +5,7 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import type { NativeLifecycleTransitions } from "../../session/native-lifecycle-owner";
 import { isSessionSettled, type SessionSettleHost, waitForSessionSettlement } from "../../session/session-settle";
 import type { RpcSessionSettledFrame } from "./rpc-types";
 
@@ -37,6 +38,16 @@ async function nextMacrotask(): Promise<void> {
 }
 
 /**
+ * Lifecycle ends of a settle stretch. `heldWork` reports accepted host input
+ * the settle predicate cannot see (it prepares before admission): while it is
+ * true the owner is still working and no idle edge is certified.
+ */
+export interface RpcSessionSettleLifecycle {
+	edges: NativeLifecycleTransitions;
+	heldWork?: () => boolean;
+}
+
+/**
  * Emits `session_settled` once per stretch of agent activity, after the final
  * run yields and background work that could wake the session has drained.
  * Re-checks on every terminal `agent_end` and after session transitions.
@@ -44,25 +55,33 @@ async function nextMacrotask(): Promise<void> {
 export class RpcSessionSettleWatcher {
 	/** Agent activity since the last `session_settled`. */
 	#active = false;
+	/** Lifecycle stretch still open: an idle edge is owed once nothing is held. */
+	#lifecycleActive = false;
 	#checking = false;
 	#recheck = false;
 	readonly #session: SessionSettleHost;
 	readonly #output: (frame: RpcSessionSettledFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
+	readonly #lifecycle: RpcSessionSettleLifecycle | undefined;
 
 	constructor(
 		session: SessionSettleHost,
 		output: (frame: RpcSessionSettledFrame) => void,
 		scheduledTurn?: RpcScheduledTurnProbe,
+		lifecycle?: RpcSessionSettleLifecycle,
 	) {
 		this.#session = session;
 		this.#output = output;
 		this.#scheduledTurn = scheduledTurn;
+		this.#lifecycle = lifecycle;
 	}
 
 	observe(event: AgentSessionEvent): void {
-		if (event.type === "agent_start") this.#active = true;
-		else if (event.type === "agent_end" && event.isTerminal !== false) void this.check();
+		if (event.type === "agent_start") {
+			if (!this.#active) this.#lifecycle?.edges.work();
+			this.#active = true;
+			this.#lifecycleActive = true;
+		} else if (event.type === "agent_end" && event.isTerminal !== false) void this.check();
 	}
 
 	/**
@@ -70,7 +89,9 @@ export class RpcSessionSettleWatcher {
 	 * goal turn), so the stretch it opens still ends with `session_settled`.
 	 */
 	markActive(): void {
+		this.#lifecycle?.edges.work();
 		this.#active = true;
+		this.#lifecycleActive = true;
 	}
 
 	/**
@@ -98,10 +119,17 @@ export class RpcSessionSettleWatcher {
 					});
 				}
 			} while (this.#recheck);
-			if (!this.#active || !isSessionSettled(this.#session, this.#scheduledTurn)) return;
+			if (!isSessionSettled(this.#session, this.#scheduledTurn)) return;
+			// The wire frame keeps its one-per-stretch contract; the lifecycle idle edge is
+			// withheld while the transport still holds input that could start another run.
+			const emitFrame = this.#active;
 			this.#active = false;
-			this.#output({ type: "session_settled" });
+			if (emitFrame) this.#output({ type: "session_settled" });
+			if (!this.#lifecycleActive || this.#lifecycle?.heldWork?.() === true) return;
+			this.#lifecycleActive = false;
+			this.#lifecycle?.edges.settled();
 		} catch (error) {
+			this.#lifecycle?.edges.unavailable();
 			logger.warn("RPC session settle check failed", { error: String(error) });
 		} finally {
 			this.#checking = false;

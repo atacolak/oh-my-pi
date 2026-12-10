@@ -1886,6 +1886,389 @@ func (v *ModelInfo) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type ContextAssemblyBlock struct {
+	Index  int64  `json:"index"`
+	Chars  int64  `json:"chars"`
+	Sha256 string `json:"sha256"`
+	Tokens *int64 `json:"tokens"`
+}
+
+func (v *ContextAssemblyBlock) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextAssemblyBlock", v.decodeFrom)
+}
+
+func (v *ContextAssemblyBlock) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextAssemblyBlock
+	d := fieldDecoder{raw: raw, owner: "ContextAssemblyBlock"}
+	d.required("index", &out.Index)
+	d.required("chars", &out.Chars)
+	d.required("sha256", &out.Sha256)
+	d.nullable("tokens", &out.Tokens)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ContextAssemblySource struct {
+	ID         string                     `json:"id"`
+	Kind       ContextAssemblySourceKind  `json:"kind"`
+	Mode       ContextAssemblySourceMode  `json:"mode"`
+	Scope      ContextAssemblySourceScope `json:"scope"`
+	Revision   string                     `json:"revision"`
+	Chars      int64                      `json:"chars"`
+	Tokens     *int64                     `json:"tokens"`
+	BlockIndex *int64                     `json:"blockIndex"`
+}
+
+func (v *ContextAssemblySource) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextAssemblySource", v.decodeFrom)
+}
+
+func (v *ContextAssemblySource) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextAssemblySource
+	d := fieldDecoder{raw: raw, owner: "ContextAssemblySource"}
+	d.required("id", &out.ID)
+	d.required("kind", &out.Kind)
+	d.required("mode", &out.Mode)
+	d.required("scope", &out.Scope)
+	d.required("revision", &out.Revision)
+	d.required("chars", &out.Chars)
+	d.nullable("tokens", &out.Tokens)
+	d.nullable("blockIndex", &out.BlockIndex)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ContextAssemblySourceKind string
+
+const (
+	ContextAssemblySourceKindPrompt    ContextAssemblySourceKind = "prompt"
+	ContextAssemblySourceKindContext   ContextAssemblySourceKind = "context"
+	ContextAssemblySourceKindRule      ContextAssemblySourceKind = "rule"
+	ContextAssemblySourceKindSkill     ContextAssemblySourceKind = "skill"
+	ContextAssemblySourceKindTool      ContextAssemblySourceKind = "tool"
+	ContextAssemblySourceKindMemory    ContextAssemblySourceKind = "memory"
+	ContextAssemblySourceKindAppend    ContextAssemblySourceKind = "append"
+	ContextAssemblySourceKindPrelude   ContextAssemblySourceKind = "prelude"
+	ContextAssemblySourceKindWorkspace ContextAssemblySourceKind = "workspace"
+	ContextAssemblySourceKindRepo      ContextAssemblySourceKind = "repo"
+)
+
+func (v *ContextAssemblySourceKind) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ContextAssemblySourceKind")
+	if err != nil {
+		return err
+	}
+	switch value := ContextAssemblySourceKind(s); value {
+	case ContextAssemblySourceKindPrompt, ContextAssemblySourceKindContext, ContextAssemblySourceKindRule, ContextAssemblySourceKindSkill, ContextAssemblySourceKindTool, ContextAssemblySourceKindMemory, ContextAssemblySourceKindAppend, ContextAssemblySourceKindPrelude, ContextAssemblySourceKindWorkspace, ContextAssemblySourceKindRepo:
+		*v = value
+		return nil
+	}
+	return unknownValue("ContextAssemblySourceKind", s)
+}
+
+type ContextAssemblySourceMode string
+
+const (
+	ContextAssemblySourceModeEager        ContextAssemblySourceMode = "eager"
+	ContextAssemblySourceModeDiscoverable ContextAssemblySourceMode = "discoverable"
+	ContextAssemblySourceModeDiscovered   ContextAssemblySourceMode = "discovered"
+	ContextAssemblySourceModeExplicit     ContextAssemblySourceMode = "explicit"
+	ContextAssemblySourceModeGenerated    ContextAssemblySourceMode = "generated"
+	ContextAssemblySourceModeUnknown      ContextAssemblySourceMode = "unknown"
+)
+
+func (v *ContextAssemblySourceMode) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ContextAssemblySourceMode")
+	if err != nil {
+		return err
+	}
+	switch value := ContextAssemblySourceMode(s); value {
+	case ContextAssemblySourceModeEager, ContextAssemblySourceModeDiscoverable, ContextAssemblySourceModeDiscovered, ContextAssemblySourceModeExplicit, ContextAssemblySourceModeGenerated, ContextAssemblySourceModeUnknown:
+		*v = value
+		return nil
+	}
+	return unknownValue("ContextAssemblySourceMode", s)
+}
+
+type ContextAssemblySourceScope string
+
+const (
+	ContextAssemblySourceScopeEmittedBlock  ContextAssemblySourceScope = "emitted-block"
+	ContextAssemblySourceScopeSourceText    ContextAssemblySourceScope = "source-text"
+	ContextAssemblySourceScopeSourceSchema  ContextAssemblySourceScope = "source-schema"
+	ContextAssemblySourceScopeSourceCatalog ContextAssemblySourceScope = "source-catalog"
+)
+
+func (v *ContextAssemblySourceScope) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ContextAssemblySourceScope")
+	if err != nil {
+		return err
+	}
+	switch value := ContextAssemblySourceScope(s); value {
+	case ContextAssemblySourceScopeEmittedBlock, ContextAssemblySourceScopeSourceText, ContextAssemblySourceScopeSourceSchema, ContextAssemblySourceScopeSourceCatalog:
+		*v = value
+		return nil
+	}
+	return unknownValue("ContextAssemblySourceScope", s)
+}
+
+type ContextAssemblyPrompt struct {
+	Digest      string                           `json:"digest"`
+	Chars       int64                            `json:"chars"`
+	Overridden  bool                             `json:"overridden"`
+	Attribution ContextAssemblyPromptAttribution `json:"attribution"`
+	Blocks      []ContextAssemblyBlock           `json:"blocks"`
+	Sources     []ContextAssemblySource          `json:"sources"`
+}
+
+func (v *ContextAssemblyPrompt) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextAssemblyPrompt", v.decodeFrom)
+}
+
+func (v *ContextAssemblyPrompt) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextAssemblyPrompt
+	d := fieldDecoder{raw: raw, owner: "ContextAssemblyPrompt"}
+	d.required("digest", &out.Digest)
+	d.required("chars", &out.Chars)
+	d.required("overridden", &out.Overridden)
+	d.required("attribution", &out.Attribution)
+	d.required("blocks", &out.Blocks)
+	d.required("sources", &out.Sources)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ContextAssemblyPromptAttribution string
+
+const (
+	ContextAssemblyPromptAttributionComplete    ContextAssemblyPromptAttribution = "complete"
+	ContextAssemblyPromptAttributionPartial     ContextAssemblyPromptAttribution = "partial"
+	ContextAssemblyPromptAttributionUnavailable ContextAssemblyPromptAttribution = "unavailable"
+)
+
+func (v *ContextAssemblyPromptAttribution) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ContextAssemblyPromptAttribution")
+	if err != nil {
+		return err
+	}
+	switch value := ContextAssemblyPromptAttribution(s); value {
+	case ContextAssemblyPromptAttributionComplete, ContextAssemblyPromptAttributionPartial, ContextAssemblyPromptAttributionUnavailable:
+		*v = value
+		return nil
+	}
+	return unknownValue("ContextAssemblyPromptAttribution", s)
+}
+
+type ContextAssemblyTool struct {
+	InternalName      string                          `json:"internalName"`
+	WireName          string                          `json:"wireName"`
+	Origin            ContextAssemblyToolOrigin       `json:"origin"`
+	Presentation      ContextAssemblyToolPresentation `json:"presentation"`
+	SchemaDigest      *string                         `json:"schemaDigest"`
+	SchemaTokens      *int64                          `json:"schemaTokens"`
+	DescriptionDigest *string                         `json:"descriptionDigest"`
+	DescriptionTokens *int64                          `json:"descriptionTokens"`
+}
+
+func (v *ContextAssemblyTool) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextAssemblyTool", v.decodeFrom)
+}
+
+func (v *ContextAssemblyTool) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextAssemblyTool
+	d := fieldDecoder{raw: raw, owner: "ContextAssemblyTool"}
+	d.required("internalName", &out.InternalName)
+	d.required("wireName", &out.WireName)
+	d.required("origin", &out.Origin)
+	d.required("presentation", &out.Presentation)
+	d.nullable("schemaDigest", &out.SchemaDigest)
+	d.nullable("schemaTokens", &out.SchemaTokens)
+	d.nullable("descriptionDigest", &out.DescriptionDigest)
+	d.nullable("descriptionTokens", &out.DescriptionTokens)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ContextAssemblyToolOrigin string
+
+const (
+	ContextAssemblyToolOriginBuiltIn   ContextAssemblyToolOrigin = "built-in"
+	ContextAssemblyToolOriginExtension ContextAssemblyToolOrigin = "extension"
+	ContextAssemblyToolOriginMcp       ContextAssemblyToolOrigin = "mcp"
+	ContextAssemblyToolOriginXd        ContextAssemblyToolOrigin = "xd"
+	ContextAssemblyToolOriginActor     ContextAssemblyToolOrigin = "actor"
+	ContextAssemblyToolOriginUnknown   ContextAssemblyToolOrigin = "unknown"
+)
+
+func (v *ContextAssemblyToolOrigin) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ContextAssemblyToolOrigin")
+	if err != nil {
+		return err
+	}
+	switch value := ContextAssemblyToolOrigin(s); value {
+	case ContextAssemblyToolOriginBuiltIn, ContextAssemblyToolOriginExtension, ContextAssemblyToolOriginMcp, ContextAssemblyToolOriginXd, ContextAssemblyToolOriginActor, ContextAssemblyToolOriginUnknown:
+		*v = value
+		return nil
+	}
+	return unknownValue("ContextAssemblyToolOrigin", s)
+}
+
+type ContextAssemblyToolPresentation string
+
+const (
+	ContextAssemblyToolPresentationSchema ContextAssemblyToolPresentation = "schema"
+	ContextAssemblyToolPresentationXdURL  ContextAssemblyToolPresentation = "xd-url"
+)
+
+func (v *ContextAssemblyToolPresentation) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ContextAssemblyToolPresentation")
+	if err != nil {
+		return err
+	}
+	switch value := ContextAssemblyToolPresentation(s); value {
+	case ContextAssemblyToolPresentationSchema, ContextAssemblyToolPresentationXdURL:
+		*v = value
+		return nil
+	}
+	return unknownValue("ContextAssemblyToolPresentation", s)
+}
+
+type ContextAssemblyTools struct {
+	Digest        string                `json:"digest"`
+	Accepted      []ContextAssemblyTool `json:"accepted"`
+	WithoutSchema []string              `json:"withoutSchema"`
+}
+
+func (v *ContextAssemblyTools) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextAssemblyTools", v.decodeFrom)
+}
+
+func (v *ContextAssemblyTools) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextAssemblyTools
+	d := fieldDecoder{raw: raw, owner: "ContextAssemblyTools"}
+	d.required("digest", &out.Digest)
+	d.required("accepted", &out.Accepted)
+	d.required("withoutSchema", &out.WithoutSchema)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ContextAssemblyTokens struct {
+	Method    ContextAssemblyTokensMethod `json:"method"`
+	Tokenizer *string                     `json:"tokenizer"`
+	Provider  *string                     `json:"provider"`
+	Model     *string                     `json:"model"`
+	Prompt    *int64                      `json:"prompt"`
+	Tools     *int64                      `json:"tools"`
+	Total     *int64                      `json:"total"`
+}
+
+func (v *ContextAssemblyTokens) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextAssemblyTokens", v.decodeFrom)
+}
+
+func (v *ContextAssemblyTokens) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextAssemblyTokens
+	d := fieldDecoder{raw: raw, owner: "ContextAssemblyTokens"}
+	d.required("method", &out.Method)
+	d.nullable("tokenizer", &out.Tokenizer)
+	d.nullable("provider", &out.Provider)
+	d.nullable("model", &out.Model)
+	d.nullable("prompt", &out.Prompt)
+	d.nullable("tools", &out.Tools)
+	d.nullable("total", &out.Total)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ContextAssemblyTokensMethod string
+
+const (
+	ContextAssemblyTokensMethodLocalEncoding  ContextAssemblyTokensMethod = "local-encoding"
+	ContextAssemblyTokensMethodLocalFallback  ContextAssemblyTokensMethod = "local-fallback"
+	ContextAssemblyTokensMethodEstimate       ContextAssemblyTokensMethod = "estimate"
+	ContextAssemblyTokensMethodProviderBilled ContextAssemblyTokensMethod = "provider-billed"
+	ContextAssemblyTokensMethodUnavailable    ContextAssemblyTokensMethod = "unavailable"
+)
+
+func (v *ContextAssemblyTokensMethod) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ContextAssemblyTokensMethod")
+	if err != nil {
+		return err
+	}
+	switch value := ContextAssemblyTokensMethod(s); value {
+	case ContextAssemblyTokensMethodLocalEncoding, ContextAssemblyTokensMethodLocalFallback, ContextAssemblyTokensMethodEstimate, ContextAssemblyTokensMethodProviderBilled, ContextAssemblyTokensMethodUnavailable:
+		*v = value
+		return nil
+	}
+	return unknownValue("ContextAssemblyTokensMethod", s)
+}
+
+type ContextAssemblyReceipt struct {
+	AssemblyID  string                `json:"assemblyId"`
+	SessionID   string                `json:"sessionId"`
+	SessionFile *string               `json:"sessionFile"`
+	BootID      *string               `json:"bootId"`
+	Generation  *string               `json:"generation"`
+	Provider    *string               `json:"provider"`
+	Model       *string               `json:"model"`
+	CapturedAt  int64                 `json:"capturedAt"`
+	Base        ContextAssemblyPrompt `json:"base"`
+	Effective   ContextAssemblyPrompt `json:"effective"`
+	Tools       ContextAssemblyTools  `json:"tools"`
+	Tokens      ContextAssemblyTokens `json:"tokens"`
+}
+
+func (v *ContextAssemblyReceipt) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextAssemblyReceipt", v.decodeFrom)
+}
+
+func (v *ContextAssemblyReceipt) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextAssemblyReceipt
+	d := fieldDecoder{raw: raw, owner: "ContextAssemblyReceipt"}
+	d.constant("version", float64(1))
+	d.required("assemblyId", &out.AssemblyID)
+	d.required("sessionId", &out.SessionID)
+	d.nullable("sessionFile", &out.SessionFile)
+	d.nullable("bootId", &out.BootID)
+	d.nullable("generation", &out.Generation)
+	d.nullable("provider", &out.Provider)
+	d.nullable("model", &out.Model)
+	d.required("capturedAt", &out.CapturedAt)
+	d.required("base", &out.Base)
+	d.required("effective", &out.Effective)
+	d.required("tools", &out.Tools)
+	d.required("tokens", &out.Tokens)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v ContextAssemblyReceipt) MarshalJSON() ([]byte, error) {
+	type plain ContextAssemblyReceipt
+	return encodeObject(plain(v), `"version":1`, nil)
+}
+
 type NativeSessionTerminal struct {
 	ProjectDir string `json:"projectDir"`
 	Name       string `json:"name"`
@@ -3818,17 +4201,19 @@ type SessionState struct {
 	Model         *ModelInfo     `json:"model,omitempty"`
 	ThinkingLevel *ThinkingLevel `json:"thinkingLevel,omitempty"`
 	// Live configuration evidence; absent means warning readiness is unknown.
-	SessionDiagnostics    *SessionDiagnostics `json:"sessionDiagnostics,omitempty"`
-	IsStreaming           bool                `json:"isStreaming"`
-	IsCompacting          bool                `json:"isCompacting"`
-	SteeringMode          QueueMode           `json:"steeringMode"`
-	FollowUpMode          QueueMode           `json:"followUpMode"`
-	InterruptMode         InterruptMode       `json:"interruptMode"`
-	SessionFile           *string             `json:"sessionFile,omitempty"`
-	SessionName           *string             `json:"sessionName,omitempty"`
-	AutoCompactionEnabled bool                `json:"autoCompactionEnabled"`
-	FastModeEnabled       bool                `json:"fastModeEnabled"`
-	FastModeActive        bool                `json:"fastModeActive"`
+	SessionDiagnostics *SessionDiagnostics `json:"sessionDiagnostics,omitempty"`
+	IsStreaming        bool                `json:"isStreaming"`
+	IsCompacting       bool                `json:"isCompacting"`
+	SteeringMode       QueueMode           `json:"steeringMode"`
+	FollowUpMode       QueueMode           `json:"followUpMode"`
+	InterruptMode      InterruptMode       `json:"interruptMode"`
+	SessionFile        *string             `json:"sessionFile,omitempty"`
+	// Metadata captured by this owner at its most recent matching effective assembly; absent on older owners, null when unavailable.
+	ContextAssemblyReceipt *ContextAssemblyReceipt `json:"contextAssemblyReceipt,omitempty"`
+	SessionName            *string                 `json:"sessionName,omitempty"`
+	AutoCompactionEnabled  bool                    `json:"autoCompactionEnabled"`
+	FastModeEnabled        bool                    `json:"fastModeEnabled"`
+	FastModeActive         bool                    `json:"fastModeActive"`
 	// `/slow` applies to the active model.
 	SlowModeSupported bool `json:"slowModeSupported"`
 	// `/slow` is on for the active model; always `false` when `slowModeSupported` is `false`.
@@ -3873,6 +4258,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("followUpMode", &out.FollowUpMode, `"one-at-a-time"`)
 	d.defaulted("interruptMode", &out.InterruptMode, `"immediate"`)
 	d.optional("sessionFile", &out.SessionFile)
+	d.optional("contextAssemblyReceipt", &out.ContextAssemblyReceipt)
 	d.optional("sessionName", &out.SessionName)
 	d.defaulted("autoCompactionEnabled", &out.AutoCompactionEnabled, `false`)
 	d.defaulted("fastModeEnabled", &out.FastModeEnabled, `false`)

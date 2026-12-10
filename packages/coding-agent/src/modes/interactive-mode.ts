@@ -193,6 +193,7 @@ import { attestCliRestartReceiver, resolveCliEntryCmd, validateCliEntryCmd } fro
 import type { ModelRuntimeUpgrade, RuntimeRestartOptions } from "./rpc/model-runtime-upgrade";
 import { getRpcRefreshPreflight, isGracefulRestartSettled, isSessionExitIdle } from "./rpc/rpc-refresh-preflight";
 import { getSessionIdleSleepSeconds } from "../session/idle-sleep-policy";
+import { NativeLifecycleOwner } from "../session/native-lifecycle-owner";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "../system-prompt";
 import { labelEchoesHandle } from "../task/label";
 import { agentTypeBadge, formatTaskId } from "@oh-my-pi/pi-tui/tools/task";
@@ -2175,6 +2176,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	#subagentCostHydratedRoot?: string;
 	#mcpStatusOrder: string[] = [];
 	#servedSessionSocket: ServedSessionSocket | undefined;
+	/** Historical lifecycle facts this owner reports; independent of any attached view. */
+	#nativeLifecycle: NativeLifecycleOwner | undefined;
+	/** What the committed teardown means for the lifecycle: replacing the owner records no release. */
+	#retireKind: "sleep" | "stop" | "restart" = "stop";
 	#mcpPendingServers = new Set<string>();
 	#mcpConnectedServers = new Set<string>();
 	#mcpFailedServers = new Map<string, { error: string; sourcePath?: string }>();
@@ -3134,6 +3139,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// other's turn instead of dying.
 		this.editor.disableSubmit = false;
 		this.#ownerReady = true;
+		this.#nativeLifecycle?.start();
 		this.#idleMaintenanceActivity.ready = true;
 		this.syncIdleMaintenanceView();
 		// Publish native send readiness even when no user input triggers another frame.
@@ -8359,9 +8365,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!socket || this.#servedSessionSocket) return;
 		const { serveInteractiveSessionSocket } = await import("./rpc/rpc-command-surface");
 		const generation = owner?.generation ?? sessionOwnerContext()?.id;
+		const lifecycle = (this.#nativeLifecycle ??= new NativeLifecycleOwner({ session: this.session }));
+		lifecycle.start();
 		this.#servedSessionSocket = await serveInteractiveSessionSocket({
 			session: this.session,
 			socket,
+			lifecycle,
 			subagentEventBus: this.#subagentEventBus,
 			firstResponder: this.dialogFirstResponder,
 			mcpManager: this.mcpManager,
@@ -8587,9 +8596,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			!this.hasPendingTerminalWork() &&
 			canExit();
 		if (!canClose()) return false;
+		this.#retireKind = "sleep";
 		try {
-			if (!(await this.#teardown(canClose))) return false;
+			if (!(await this.#teardown(canClose))) {
+				this.#retireKind = "stop";
+				return false;
+			}
 		} catch (error) {
+			this.#retireKind = "stop";
 			this.#handleTeardownError("close", error);
 			return false;
 		}
@@ -8756,9 +8770,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 		}
 		this.#beginClose();
+		this.#retireKind = "restart";
 		try {
 			await this.#teardown();
 		} catch (error) {
+			this.#retireKind = "stop";
 			this.#handleTeardownError("restart", error);
 			return;
 		}
@@ -8880,6 +8896,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			saveDraft: text => this.sessionManager.saveDraft(text),
 			disposeSession: async reason => {
+				// Release committed: the lifecycle records what this owner's teardown means.
+				if (this.#retireKind === "sleep") this.#nativeLifecycle?.sleeping();
+				else if (this.#retireKind === "stop") this.#nativeLifecycle?.stopped();
 				this.#abortLoopCondition();
 				this.#cancelLoopAutoSubmit();
 				this.#streamPublisher?.dispose();

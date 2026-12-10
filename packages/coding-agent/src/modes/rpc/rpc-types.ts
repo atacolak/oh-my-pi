@@ -23,6 +23,7 @@ import type { RuntimeGenerationInfo } from "../../launch/runtime-generation";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
+import type { ContextAssemblyReceipt } from "../../session/context-assembly";
 import type { McpReauthStatus, McpServerStatusEntry } from "./rpc-mcp";
 import type { CompactMode } from "../../session/compact-modes";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
@@ -334,6 +335,7 @@ export interface RpcSessionState {
 	interruptMode: "immediate" | "wait";
 	sessionFile?: string;
 	sessionId: string;
+	contextAssemblyReceipt?: ContextAssemblyReceipt | null;
 	sessionName?: string;
 	autoCompactionEnabled: boolean;
 	fastModeEnabled: boolean;

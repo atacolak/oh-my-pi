@@ -87,6 +87,7 @@ interface Fixture {
 	endpoint: string;
 	sessionsRoot: string;
 	root: string;
+	quit: Promise<void>;
 	latest: () => NativeLifecycleEntry | undefined;
 	dispose: () => Promise<void>;
 }
@@ -130,7 +131,8 @@ async function createFixture(responses: MockHandler[]): Promise<Fixture> {
 	const mode = new InteractiveMode(session, "test");
 	mode.ui.requestRender = () => {};
 	mode.ui.terminal.drainInput = async () => {};
-	vi.spyOn(postmortem, "quit").mockResolvedValue();
+	const quit = Promise.withResolvers<void>();
+	vi.spyOn(postmortem, "quit").mockImplementation(async () => { quit.resolve(); });
 	await mode.attachSessionSocket(socket);
 	const sessionId = session.sessionId;
 	return {
@@ -139,6 +141,7 @@ async function createFixture(responses: MockHandler[]): Promise<Fixture> {
 		endpoint: path.join(root, `${sessionId}.sock`),
 		sessionsRoot,
 		root,
+		quit: quit.promise,
 		latest: () => readNativeLifecycle(sessionsRoot).rows.find(row => row.sessionId === sessionId),
 		dispose: async () => {
 			await socket.close();
@@ -296,13 +299,7 @@ describe("native lifecycle over a real session socket", () => {
 		const accepted = await peer.next(frame => frame.id === "sleep");
 		expect(accepted).toMatchObject({ success: true, data: { scheduled: true } });
 
-		await withTimeout(
-			(async () => {
-				while (!fixture?.session.isDisposed) await Bun.sleep(10);
-			})(),
-			FRAME_TIMEOUT_MS,
-			"owner did not commit its exit",
-		);
+		await withTimeout(fixture.quit, FRAME_TIMEOUT_MS, "owner did not finish its exit");
 		const row = fixture.latest();
 		expect(row).toMatchObject({ state: "sleeping", source: "owner-sleep" });
 		expect(typeof row?.stateSince).toBe("number");

@@ -474,11 +474,12 @@ interface FakeSession {
 	installed: () => HindsightSessionState | undefined;
 }
 
-function fakeAgentSession(options: { sessionId: string; profile?: string; settings: Settings }): FakeSession {
+function fakeAgentSession(options: { sessionId: string; profile?: string; settings: Settings; actorHandle?: string | null }): FakeSession {
 	let state: HindsightSessionState | undefined;
 	const sessionManager = {
 		getCwd: () => "/work/omp",
 		getSessionId: () => options.sessionId,
+		getSessionIdentityMetadata: () => ({ actorHandle: options.actorHandle }),
 		getEntries: () => [],
 	};
 	const session = {
@@ -516,10 +517,11 @@ describe("backend provenance wiring", () => {
 	});
 
 	it("stamps configured provenance plus the mounted agent profile role on the primary state", async () => {
-		process.env.HCOM_INSTANCE_NAME = " Helper_One ";
+		process.env.HCOM_INSTANCE_NAME = " stale_actor ";
 		const bodies = captureFetchBodies();
 		const settings = provenanceSettings();
-		const fake = fakeAgentSession({ sessionId: "parent-session", profile: "builder", settings });
+		const identity = { sessionId: "parent-session", profile: "builder", settings, actorHandle: "helper_one" as string | null };
+		const fake = fakeAgentSession(identity);
 
 		await hindsightBackend.start({
 			session: fake.session,
@@ -532,18 +534,20 @@ describe("backend provenance wiring", () => {
 		const state = fake.installed();
 		expect(state?.resolvedTags).toEqual(["scope:coding"]);
 		expect(state?.provenanceTags).toEqual(["team:infra", "role:builder", "actor:helper_one"]);
+		identity.actorHandle = "renamed_actor";
+		expect(state?.provenanceTags).toEqual(["team:infra", "role:builder", "actor:renamed_actor"]);
 		await state!.enqueueRetain("call-425", [{ content: "the tag split is write-only" }]);
 		await state!.flushRetainQueue();
 
 		const item = retainItem(bodies);
-		expect(item.tags).toEqual(["scope:coding", "team:infra", "role:builder", "actor:helper_one"]);
+		expect(item.tags).toEqual(["scope:coding", "team:infra", "role:builder", "actor:renamed_actor"]);
 		expect(item.observation_scopes).toEqual([["scope:coding"]]);
 	});
 
 	it("a subagent aliases the parent scope but stamps its own role and runs no auto-retain", async () => {
 		const bodies = captureFetchBodies();
 		const settings = provenanceSettings();
-		const parent = fakeAgentSession({ sessionId: "parent-session", profile: "builder", settings });
+		const parent = fakeAgentSession({ sessionId: "parent-session", profile: "builder", settings, actorHandle: "parent_actor" });
 		await hindsightBackend.start({
 			session: parent.session,
 			settings,
@@ -573,5 +577,6 @@ describe("backend provenance wiring", () => {
 		const item = retainItem(bodies);
 		expect(item.tags).toEqual(["scope:coding", "team:infra", "role:scout"]);
 		expect(item.tags).not.toContain("role:builder");
+		expect(item.tags).not.toContain("actor:parent_actor");
 	});
 });

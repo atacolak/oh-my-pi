@@ -59,6 +59,29 @@ function readAgentMemoryPolicy(session: AgentSession): HindsightAgentMemoryPolic
 	return (session as { getAgentMemoryPolicy?: () => HindsightAgentMemoryPolicy | undefined }).getAgentMemoryPolicy?.();
 }
 
+/**
+ * Native session identity is journal-owned, not a process environment variable.
+ * Capture the owning manager so a later session switch cannot reattribute queued writes.
+ * The standalone capability can run on builds without native session identity;
+ * an unnamed/unavailable identity contributes no actor tag.
+ */
+function sessionProvenance(config: HindsightConfig, session: AgentSession): () => string[] {
+	const manager = session.sessionManager as
+		| (AgentSession["sessionManager"] & {
+				getSessionIdentityMetadata?: () => { actorHandle?: string | null } | undefined;
+		  })
+		| undefined;
+	const sessionId = manager?.getSessionId();
+	const profile = session.getAgentProfileName?.();
+	let handle: string | null | undefined;
+	return () => {
+		if (manager && manager.getSessionId() === sessionId) {
+			handle = manager.getSessionIdentityMetadata?.()?.actorHandle;
+		}
+		return resolveProvenanceTags(config, profile, handle);
+	};
+}
+
 /** Reload the active session's mental-model cache and prompt. */
 export async function reloadMentalModelsForSession(session: AgentSession): Promise<boolean> {
 	const state = session.getHindsightSessionState();
@@ -88,7 +111,7 @@ export const hindsightBackend: MemoryBackend = {
 					bankId: parent.bankId,
 					resolvedTags: parent.resolvedTags,
 					retainTags: parent.retainTags,
-					provenanceTags: resolveProvenanceTags(parent.config, session.getAgentProfileName()),
+					provenanceTags: sessionProvenance(parent.config, session),
 					recallTags: parent.recallTags,
 					recallTagsMatch: parent.recallTagsMatch,
 					observationScopes: parent.observationScopes,
@@ -334,7 +357,7 @@ async function installPrimaryState(
 		bankId: scope.bankId,
 		resolvedTags: scope.resolvedTags,
 		retainTags: scope.retainTags,
-		provenanceTags: resolveProvenanceTags(config, session.getAgentProfileName?.()),
+		provenanceTags: sessionProvenance(config, session),
 		recallTags: scope.recallTags,
 		recallTagsMatch: scope.recallTagsMatch,
 		observationScopes: scope.observationScopes,

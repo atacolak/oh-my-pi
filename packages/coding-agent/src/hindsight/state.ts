@@ -122,7 +122,7 @@ export interface HindsightSessionStateOptions {
 	 * applied to recall filters or observation scopes, so provenance cannot
 	 * narrow what this session can recall.
 	 */
-	provenanceTags?: string[];
+	provenanceTags?: string[] | (() => string[]);
 	/** Tag filter applied to every recall/reflect — non-empty in per-project-tagged mode. */
 	recallTags?: string[];
 	recallTagsMatch?: "any" | "all" | "any_strict" | "all_strict";
@@ -370,7 +370,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	 * delegated through `aliasOf`: a subagent stamps its own role on retained
 	 * facts even though it shares the parent's scope and client.
 	 */
-	#provenanceTags?: string[];
+	#provenanceTags?: string[] | (() => string[]);
 	/** Tag filter applied to every recall/reflect — non-empty in per-project-tagged mode. */
 	#recallTags?: string[];
 	#recallTagsMatch?: "any" | "all" | "any_strict" | "all_strict";
@@ -550,7 +550,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 	/** Write-only provenance for this state; never inherited from the aliased parent. */
 	get provenanceTags(): string[] | undefined {
-		return this.#provenanceTags;
+		return typeof this.#provenanceTags === "function" ? this.#provenanceTags() : this.#provenanceTags;
 	}
 
 	get recallTags(): string[] | undefined {

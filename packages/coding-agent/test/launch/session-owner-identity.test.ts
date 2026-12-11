@@ -82,6 +82,7 @@ function ownerSpec(projectDir: string, reportFile: string, identity: Record<stri
 describe("session owner identity", () => {
 	it("declares exactly the identity its launcher carries", () => {
 		const identity = sessionOwnerIdentity({
+			ACTOR_NAME: "native_actor",
 			HCOM_PROCESS_ID: "21b683ec",
 			HCOM_INSTANCE_NAME: "argon",
 			HCOM_NAME: "argon",
@@ -89,7 +90,7 @@ describe("session owner identity", () => {
 			HCOM_LAUNCHED: "1",
 		});
 
-		expect(identity).toEqual({ HCOM_PROCESS_ID: "21b683ec", HCOM_INSTANCE_NAME: "argon", HCOM_LAUNCHED: "1" });
+		expect(identity).toEqual({ ACTOR_NAME: "native_actor" });
 	});
 
 	it("declares no identity for a launcher born without one", () => {
@@ -97,11 +98,11 @@ describe("session owner identity", () => {
 	});
 
 	it("carries the identity its launcher declares into the owner spec", async () => {
-		const identity = { HCOM_PROCESS_ID: "21b683ec", HCOM_INSTANCE_NAME: "argon", HCOM_LAUNCHED: "1" };
+		const identity = { ACTOR_NAME: "native_actor", HCOM_PROCESS_ID: "21b683ec", HCOM_INSTANCE_NAME: "argon", HCOM_LAUNCHED: "1" };
 
 		const spec = await sessionOwnerSpec({ name: "mind-a", projectDir: "/p", argv: ["--resume", "sess-1"], identity });
 
-		expect(spec.identity).toEqual(identity);
+		expect(spec.identity).toEqual({ ACTOR_NAME: "native_actor" });
 		expect(spec.env).toEqual({});
 	});
 
@@ -110,7 +111,7 @@ describe("session owner identity", () => {
 			name: "mind-a",
 			projectDir: "/p",
 			argv: [],
-			identity: { HCOM_PROCESS_ID: "pid-a", HCOM_LAUNCHED: "1" },
+			identity: { ACTOR_NAME: "native_actor", HCOM_PROCESS_ID: "pid-a", HCOM_LAUNCHED: "1" },
 			env: {
 				HCOM_PROCESS_ID: "stale",
 				HCOM_INSTANCE_NAME: "stale",
@@ -122,7 +123,7 @@ describe("session owner identity", () => {
 		});
 
 		expect(spec.env).toEqual({ KEEP: "1" });
-		expect(spec.identity).toEqual({ HCOM_PROCESS_ID: "pid-a", HCOM_LAUNCHED: "1" });
+		expect(spec.identity).toEqual({ ACTOR_NAME: "native_actor" });
 	});
 });
 
@@ -145,8 +146,8 @@ describe("session owner identity through the broker", () => {
 		const projectDir = path.join(tempDir.path(), "project");
 		const alphaReportFile = path.join(tempDir.path(), "alpha.json");
 		const betaReportFile = path.join(tempDir.path(), "beta.json");
-		const alphaIdentity = { HCOM_PROCESS_ID: "pid-alpha", HCOM_INSTANCE_NAME: "alpha", HCOM_LAUNCHED: "1" };
-		const betaIdentity = { HCOM_PROCESS_ID: "pid-beta", HCOM_INSTANCE_NAME: "beta", HCOM_LAUNCHED: "1" };
+		const alphaIdentity = { ACTOR_NAME: "alpha" };
+		const betaIdentity = { ACTOR_NAME: "beta" };
 
 		const [alphaReport, betaReport] = await runBrokerScenario(tempDir.path(), [
 			{ mode: "terminal", reportFile: alphaReportFile, spec: ownerSpec(projectDir, alphaReportFile, alphaIdentity) },
@@ -155,26 +156,25 @@ describe("session owner identity through the broker", () => {
 
 		expect(alphaReport?.identity).toEqual(alphaIdentity);
 		expect(betaReport?.identity).toEqual(betaIdentity);
-		expect(alphaReport?.identity.HCOM_PROCESS_ID).toBe("pid-alpha");
-		expect(betaReport?.identity.HCOM_PROCESS_ID).toBe("pid-beta");
-		expect(alphaReport?.identity.HCOM_PROCESS_ID).not.toBe(betaReport?.identity.HCOM_PROCESS_ID);
+		expect(alphaReport?.identity.ACTOR_NAME).toBe("alpha");
+		expect(betaReport?.identity.ACTOR_NAME).toBe("beta");
 	}, 60_000);
 
-	it("passes a declared process id through unchanged even when another owner declares the same one", async () => {
+	it("strips retired declarations from old clients", async () => {
 		using tempDir = TempDir.createSync("@omp-owner-collision-");
 		const projectDir = path.join(tempDir.path(), "project");
 		const alphaReportFile = path.join(tempDir.path(), "alpha.json");
 		const betaReportFile = path.join(tempDir.path(), "beta.json");
-		const alphaIdentity = { HCOM_PROCESS_ID: "shared-pid", HCOM_INSTANCE_NAME: "alpha", HCOM_LAUNCHED: "1" };
-		const betaIdentity = { HCOM_PROCESS_ID: "shared-pid", HCOM_INSTANCE_NAME: "beta", HCOM_LAUNCHED: "1" };
+		const alphaIdentity = { ACTOR_NAME: "alpha", HCOM_PROCESS_ID: "shared-pid", HCOM_INSTANCE_NAME: "stale-alpha", HCOM_LAUNCHED: "1" };
+		const betaIdentity = { ACTOR_NAME: "beta", HCOM_PROCESS_ID: "shared-pid", HCOM_INSTANCE_NAME: "stale-beta", HCOM_LAUNCHED: "1" };
 
 		const [alphaReport, betaReport] = await runBrokerScenario(tempDir.path(), [
 			{ mode: "terminal", reportFile: alphaReportFile, spec: ownerSpec(projectDir, alphaReportFile, alphaIdentity) },
 			{ mode: "terminal", reportFile: betaReportFile, spec: ownerSpec(projectDir, betaReportFile, betaIdentity) },
 		]);
 
-		expect(alphaReport?.identity).toEqual(alphaIdentity);
-		expect(betaReport?.identity).toEqual(betaIdentity);
+		expect(alphaReport?.identity).toEqual({ ACTOR_NAME: "alpha" });
+		expect(betaReport?.identity).toEqual({ ACTOR_NAME: "beta" });
 	}, 60_000);
 
 	it("drops identity keys smuggled through spec.env when the declaration is empty", async () => {
@@ -214,6 +214,6 @@ describe("session owner identity through the broker", () => {
 
 		const [report] = await runBrokerScenario(tempDir.path(), [{ mode: "daemon", reportFile, spec }]);
 
-		expect(report?.identity).toEqual(BROKER_IDENTITY);
+		expect(report?.identity).toEqual({ ACTOR_NAME: BROKER_IDENTITY.ACTOR_NAME, OMP_SESSION_OWNER_WAKE_TARGET: BROKER_IDENTITY.OMP_SESSION_OWNER_WAKE_TARGET });
 	}, 60_000);
 });

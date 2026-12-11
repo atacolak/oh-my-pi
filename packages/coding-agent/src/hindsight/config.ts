@@ -203,7 +203,7 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 
 /**
  * Write-only provenance tags for one session's retains: operator-configured
- * tags plus `role:<profile>` and the named HCOM actor, when present.
+ * tags plus `role:<profile>` and the session's native journal handle, when present.
  *
  * The profile is lowercased like rule scoping, so two spellings of one agent
  * cannot split provenance into two literal tag values. Provenance is merged
@@ -212,11 +212,12 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 export function resolveProvenanceTags(
 	config: Pick<HindsightConfig, "provenanceTags">,
 	agentProfile?: string | null,
+	actorHandle?: string | null,
 ): string[] {
 	const profile = agentProfile?.trim().toLowerCase();
 	const tags = profile ? [...config.provenanceTags, `role:${profile}`] : [...config.provenanceTags];
-	const instanceName = process.env.HCOM_INSTANCE_NAME?.trim().toLowerCase();
-	if (instanceName) tags.push(`actor:${instanceName}`);
+	const handle = actorHandle?.trim().toLowerCase();
+	if (handle) tags.push(`actor:${handle}`);
 	return [...new Set(tags.map(tag => tag.trim()).filter(Boolean))];
 }
 

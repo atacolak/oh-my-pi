@@ -111,7 +111,7 @@ describe("resolveProvenanceTags", () => {
 	});
 
 	it("returns deduped configured tags when no profile is mounted", () => {
-		withEnv({ HCOM_INSTANCE_NAME: " " }, () => {
+		withEnv({ HCOM_INSTANCE_NAME: "stale_actor", ACTOR_NAME: "also_stale" }, () => {
 			expect(resolveProvenanceTags({ provenanceTags: [" team:infra ", "team:infra"] })).toEqual(["team:infra"]);
 			expect(resolveProvenanceTags({ provenanceTags: [] })).toEqual([]);
 		});
@@ -120,7 +120,7 @@ describe("resolveProvenanceTags", () => {
 	it("normalizes and deduplicates the named actor alongside the mounted role", () => {
 		expect(
 			withEnv({ HCOM_INSTANCE_NAME: " Helper_One " }, () =>
-				resolveProvenanceTags({ provenanceTags: ["actor:helper_one"] }, " Builder "),
+				resolveProvenanceTags({ provenanceTags: ["actor:helper_one"] }, " Builder ", " Helper_One "),
 			),
 		).toEqual(["actor:helper_one", "role:builder"]);
 	});

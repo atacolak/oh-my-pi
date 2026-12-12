@@ -2765,6 +2765,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getTelemetry: () => agent?.telemetry,
 			// Tools and nested subagents use this root's manager, never another root's singleton.
 			asyncJobManager: scopedAsyncJobManager,
+			isMCPServerAllowed: serverName => session?.isMCPServerAllowed(serverName) ?? false,
 		};
 		// The Spotlight experiment starts before the first prompt build: its shaping rule rides the system prompt
 		// and its shaping replaces the native read summarizer / bash minimizer for the session.

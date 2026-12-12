@@ -1169,6 +1169,11 @@ export class SessionTools {
 		this.#rebuildLoadModeOverrides();
 	}
 
+	/** Authoritative server-name permission for tool and resource consumers. */
+	isMCPServerAllowed(serverName: string): boolean {
+		return mcpServerAllowed(this.#mcpLoad, serverName);
+	}
+
 	#rebuildLoadModeOverrides(): void {
 		this.#loadModeOverrides.clear();
 		this.#declaredDiscoverableToolNames.clear();

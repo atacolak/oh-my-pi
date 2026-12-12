@@ -456,6 +456,8 @@ export interface ToolSession {
 	asyncJobManager?: AsyncJobManagerApi;
 	/** MCP manager visible to subagents without relying on the process-global singleton. */
 	mcpManager?: MCPManagerApi;
+	/** Query the live session's authoritative MCP server policy; absent means no resource grant. */
+	isMCPServerAllowed?: (serverName: string) => boolean;
 	/** This session's view of {@link mcpManager}; subagents it spawns start from it. Unset for the owner. */
 	mcpToolScope?: MCPToolScope;
 	/** Local protocol root to propagate to nested subagents and eval-created agents. */

@@ -7662,6 +7662,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#tools.setAgentLoadPolicy(toolLoad, mcpLoad);
 	}
 
+	isMCPServerAllowed(serverName: string): boolean {
+		return this.#tools.isMCPServerAllowed(serverName);
+	}
+
 	/** Restores an exact top-level versus `xd://` tool partition. */
 	setActiveToolPresentation(
 		toolNames: string[],

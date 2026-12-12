@@ -10,6 +10,8 @@
 
 ### Fixed
 
+- subagents with a `tools:` map no longer gain undeclared mcp tools after a server refresh when `mcps:` is omitted.
+- session-bound mcp resource reads now respect the actor's declared servers and no longer expose another session's resources.
 - a late settle after streaming-edit recovery no longer marks the recovery run's persisted episode complete while it is still running.
 - Resuming a draft no longer destroys it: restoring the composer is now a pure read of `draft.txt`, so an abandoned resume or a second restart still finds the text. `draft.txt` plus `draft.meta.json` (`{rev, updatedAt, source}`) form one compare-and-swap host shared with Exocortex `omp-rpc`: a write only lands when the on-disk revision is the one this process last wrote or observed, so a stale empty teardown flush cannot overwrite a newer draft written by the Web UI. Clearing without submitting (Escape/Ctrl+C, teardown, or a deliberate select-all-and-delete) copies the body into an append-only, newest-last 10-entry `draft-history.jsonl` ring (`{rev, updatedAt, source, text}`, legacy rows tolerated) but keeps `draft.txt` as the live source: an empty overwrite never destroys the last non-empty draft. Only a real submission calls `discardDraft(text)`, which archives the submitted body and then clears the sidecar.
 - A declared `tools:` list is now closed for extension tools registered after the session starts: an unnamed tool no longer becomes active (or an `xd://` device).

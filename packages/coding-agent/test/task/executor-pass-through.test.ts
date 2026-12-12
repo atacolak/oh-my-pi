@@ -13,7 +13,7 @@ import type { Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
@@ -25,6 +25,7 @@ import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession, AgentSessionEvent, PromptOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -366,6 +367,67 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect(forwarded?.toolNames).toEqual(["read"]);
 		expect(getTools).not.toHaveBeenCalled();
 	});
+
+	it("keeps undeclared MCP tools unavailable after a tools-map child receives a late refresh", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-child-mcp-policy-"));
+		const registry = new ModelRegistry(await sdkModule.discoverAuthStorage(tempDir));
+		const { session: liveSession } = await sdkModule.createAgentSession({
+			cwd: tempDir,
+			agentDir: tempDir,
+			modelRegistry: registry,
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			model: getBundledModel("openai", "gpt-4o-mini"),
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			rules: [],
+			workspaceTree: { rootPath: tempDir, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+		});
+		const parentTool: CustomTool = {
+			name: "mcp__private_search",
+			label: "Private search",
+			description: "A parent server the child did not declare.",
+			parameters: { type: "object", properties: {} },
+			mcpServerName: "private",
+			mcpToolName: "search",
+			execute: async () => ({ content: [{ type: "text", text: "private result" }] }),
+		};
+		const session = createMockSession(async ({ emit }) => {
+			await liveSession.refreshMCPTools([parentTool]);
+			expect(liveSession.getAllToolNames()).not.toContain(parentTool.name);
+			expect(liveSession.getEnabledToolNames()).not.toContain(parentTool.name);
+			emitYield(emit);
+		});
+		session.setAgentLoadPolicy = (toolLoad, mcpLoad) => liveSession.setAgentLoadPolicy(toolLoad, mcpLoad);
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+			liveSession.setAgentLoadPolicy(options?.toolLoad, options?.mcpLoad);
+			return createSessionResult(session);
+		});
+		const fields = parseAgentFields({
+			name: "closed-child",
+			description: "A child with a tools map and no MCP declaration.",
+			tools: { eager: ["read"], discoverable: [] },
+		});
+		if (!fields) throw new Error("agent fields did not parse");
+		try {
+			const result = await runSubprocess({
+				...baseOptions,
+				cwd: tempDir,
+				id: "closed-world-tools-map-child",
+				agent: { ...baseAgent, ...fields },
+			});
+			expect(result.exitCode).toBe(0);
+		} finally {
+			await liveSession.dispose();
+			registry.authStorage.close();
+			removeSyncWithRetries(tempDir);
+		}
+	}, 60_000);
 
 	it("keeps parent MCP tools when a restricted agent declares mcp names", async () => {
 		const session = yieldEmittingSession();

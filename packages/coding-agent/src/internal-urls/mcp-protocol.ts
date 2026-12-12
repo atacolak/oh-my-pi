@@ -13,6 +13,8 @@ export interface McpResourceReadOptions {
 	 */
 	waitMs?: number;
 	signal?: AbortSignal;
+	/** Session-owned server policy; omitted only for unscoped SDK reads. */
+	serverAllowed?: (serverName: string) => boolean;
 }
 
 function getUriTemplateMatchScore(
@@ -49,8 +51,17 @@ function extractResourceUri(url: InternalUrl): string {
 	return uri;
 }
 
-function resolveTargetServer(mcpManager: MCPManagerApi, uri: string, exact: boolean): string | undefined {
-	const servers = mcpManager.getConnectedServers();
+function allowedServers(mcpManager: MCPManagerApi, serverAllowed: McpResourceReadOptions["serverAllowed"]): string[] {
+	return mcpManager.getConnectedServers().filter(name => serverAllowed?.(name) ?? true);
+}
+
+function resolveTargetServer(
+	mcpManager: MCPManagerApi,
+	uri: string,
+	exact: boolean,
+	serverAllowed: McpResourceReadOptions["serverAllowed"],
+): string | undefined {
+	const servers = allowedServers(mcpManager, serverAllowed);
 	for (const name of servers) {
 		const serverResources = mcpManager.getServerResources(name);
 		if (serverResources?.resources.some(r => r.uri === uri)) {
@@ -102,9 +113,11 @@ function resolveTargetServer(mcpManager: MCPManagerApi, uri: string, exact: bool
 	return bestTemplateMatch?.serverName;
 }
 
-function formatAvailableResources(mcpManager: MCPManagerApi): string {
-	const available = mcpManager
-		.getConnectedServers()
+function formatAvailableResources(
+	mcpManager: MCPManagerApi,
+	serverAllowed: McpResourceReadOptions["serverAllowed"],
+): string {
+	const available = allowedServers(mcpManager, serverAllowed)
 		.flatMap(name => {
 			const serverResources = mcpManager.getServerResources(name);
 			if (!serverResources) return [];
@@ -117,11 +130,20 @@ function formatAvailableResources(mcpManager: MCPManagerApi): string {
 }
 
 /** Load connected catalogs before waiting on unrelated servers; check again after pending connects settle. */
-async function settleCatalogs(mcpManager: MCPManagerApi, uri: string, exact: boolean): Promise<void> {
-	await Promise.allSettled(mcpManager.getConnectedServers().map(name => mcpManager.ensureServerResources(name)));
-	if (resolveTargetServer(mcpManager, uri, exact)) return;
+async function settleCatalogs(
+	mcpManager: MCPManagerApi,
+	uri: string,
+	exact: boolean,
+	serverAllowed: McpResourceReadOptions["serverAllowed"],
+): Promise<void> {
+	await Promise.allSettled(
+		allowedServers(mcpManager, serverAllowed).map(name => mcpManager.ensureServerResources(name)),
+	);
+	if (resolveTargetServer(mcpManager, uri, exact, serverAllowed)) return;
 	await mcpManager.waitForPendingConnections();
-	await Promise.allSettled(mcpManager.getConnectedServers().map(name => mcpManager.ensureServerResources(name)));
+	await Promise.allSettled(
+		allowedServers(mcpManager, serverAllowed).map(name => mcpManager.ensureServerResources(name)),
+	);
 }
 
 /**
@@ -136,20 +158,20 @@ export async function readMcpResource(
 	url: InternalUrl,
 	options?: McpResourceReadOptions,
 ): Promise<InternalResource | undefined> {
-	const { exact = false, waitMs, signal } = options ?? {};
+	const { exact = false, waitMs, signal, serverAllowed } = options ?? {};
 	const uri = extractResourceUri(url);
-	let targetServer = resolveTargetServer(mcpManager, uri, exact);
+	let targetServer = resolveTargetServer(mcpManager, uri, exact, serverAllowed);
 	if (!targetServer) {
 		// A server may already be connected but have an unloaded catalog, while another is still
 		// handshaking after the startup race. Check connected catalogs first so unrelated pending
 		// work cannot delay an advertised resource; then wait for late servers and retry.
-		const settling = settleCatalogs(mcpManager, uri, exact);
+		const settling = settleCatalogs(mcpManager, uri, exact, serverAllowed);
 		// `settleCatalogs` never rejects, so the only rejection to swallow is the spent budget.
 		await untilAborted(
 			signal,
 			waitMs === undefined ? settling : withTimeout(settling, waitMs, "MCP wait budget spent").catch(() => {}),
 		);
-		targetServer = resolveTargetServer(mcpManager, uri, exact);
+		targetServer = resolveTargetServer(mcpManager, uri, exact, serverAllowed);
 	}
 	if (!targetServer) return undefined;
 
@@ -214,14 +236,16 @@ export class McpProtocolHandler implements ProtocolHandler {
 	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
-		const mcpManager = await MCPManager.load();
+		const session = context?.session;
+		const mcpManager = session ? session.mcpManager : await MCPManager.load();
 		if (!mcpManager) {
 			throw new Error("No MCP manager available. MCP servers may not be configured.");
 		}
-		const resource = await readMcpResource(mcpManager, url, { signal: context?.signal });
+		const serverAllowed = session ? (name: string) => session.isMCPServerAllowed?.(name) === true : undefined;
+		const resource = await readMcpResource(mcpManager, url, { signal: context?.signal, serverAllowed });
 		if (resource) return resource;
 		throw new McpResourceNotFoundError(
-			`No MCP server has resource "${extractResourceUri(url)}".\n\nAvailable resources:\n${formatAvailableResources(mcpManager)}`,
+			`No MCP server has resource "${extractResourceUri(url)}".\n\nAvailable resources:\n${formatAvailableResources(mcpManager, serverAllowed)}`,
 		);
 	}
 }

@@ -5141,14 +5141,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				throw err;
 			}
 			mcpFollower?.bind(session);
-			const applyLoadPolicy =
-				agent.mcpLoad?.declared === true ||
-				(agent.toolLoad !== undefined &&
-					(agent.toolLoad.eager.length > 0 || agent.toolLoad.discoverable.length > 0));
-			if (applyLoadPolicy) {
-				session.setAgentLoadPolicy(agent.toolLoad, agent.mcpLoad);
-				await awaitAbortable(session.setActiveToolsByName(session.getEnabledToolNames()));
-			}
 			// The SDK records a new session's initial model as the default role.
 			// Pin the child's own chain so a parent default sharing that model
 			// cannot steal its fallback routing. Resumed history keeps its role.

@@ -42,6 +42,8 @@ function createToolSession(): ToolSession {
 		settings: Settings.isolated(),
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
+		mcpManager: MCPManager.instance(),
+		isMCPServerAllowed: () => true,
 	};
 }
 
@@ -53,6 +55,7 @@ describe("McpProtocolHandler", () => {
 
 	afterEach(() => {
 		MCPManager.resetForTests();
+		vi.restoreAllMocks();
 		InternalUrlRouter.resetForTests();
 	});
 
@@ -114,6 +117,75 @@ describe("McpProtocolHandler", () => {
 		const resource = await router.resolve("mcp://test://doc");
 		expect(resource.content).toBe("hello world");
 		expect(resource.notes).toEqual(["MCP server: my-server"]);
+	});
+
+	it("does not read or advertise undeclared servers through exact or template resource URIs", async () => {
+		const resources = new Map<string, { resources: MCPResource[]; templates: MCPResourceTemplate[] }>([
+			["allowed", { resources: [{ uri: "test://public", name: "public" }], templates: [] }],
+			[
+				"private",
+				{
+					resources: [{ uri: "test://private", name: "private" }],
+					templates: [{ uriTemplate: "test://private/{id}", name: "private-template" }],
+				},
+			],
+		]);
+		const manager = createMockManager({ servers: ["allowed", "private"], resources });
+		MCPManager.setInstance(manager);
+		const read = vi.spyOn(manager, "readServerResource");
+		const ensure = vi.spyOn(manager, "ensureServerResources");
+		const session = { ...createToolSession(), isMCPServerAllowed: (name: string) => name === "allowed" };
+		for (const uri of ["mcp://test://private", "mcp://test://private/42"]) {
+			try {
+				await InternalUrlRouter.instance().resolve(uri, { session });
+				throw new Error("undeclared resource was read");
+			} catch (error) {
+				if (!(error instanceof Error)) throw error;
+				const advertised = error.message.split("Available resources:\n")[1];
+				expect(advertised).toContain("test://public");
+				expect(advertised).not.toContain("private");
+			}
+		}
+		expect(read).not.toHaveBeenCalled();
+		expect(ensure.mock.calls.every(([name]) => name === "allowed")).toBe(true);
+	});
+
+	it("uses the calling session's manager rather than another session's global manager", async () => {
+		const resources = new Map([["catalog", { resources: [{ uri: "test://doc", name: "doc" }], templates: [] }]]);
+		const global = createMockManager({
+			servers: ["catalog"],
+			resources,
+			readResult: { contents: [{ uri: "test://doc", text: "wrong session" }] },
+		});
+		const local = createMockManager({
+			servers: ["catalog"],
+			resources,
+			readResult: { contents: [{ uri: "test://doc", text: "calling session" }] },
+		});
+		MCPManager.setInstance(global);
+		const session = { ...createToolSession(), mcpManager: local };
+		const resource = await InternalUrlRouter.instance().resolve("mcp://test://doc", { session });
+		expect(resource.content).toBe("calling session");
+	});
+
+	it("does not recover a disabled session's MCP access from the process-global manager", async () => {
+		MCPManager.setInstance(createMockManager({ servers: ["private"] }));
+		const session = { ...createToolSession(), mcpManager: undefined, enableMCP: false };
+		await expect(InternalUrlRouter.instance().resolve("mcp://test://private", { session })).rejects.toThrow(
+			"No MCP manager",
+		);
+	});
+
+	it("requires a session policy grant even when the session has an inherited manager", async () => {
+		const manager = createMockManager({
+			servers: ["private"],
+			resources: new Map([["private", { resources: [{ uri: "test://private", name: "private" }], templates: [] }]]),
+			readResult: { contents: [{ uri: "test://private", text: "must not escape" }] },
+		});
+		const session = { ...createToolSession(), mcpManager: manager, isMCPServerAllowed: undefined };
+		await expect(InternalUrlRouter.instance().resolve("mcp://test://private", { session })).rejects.toThrow(
+			"No MCP server has resource",
+		);
 	});
 
 	it("cancels a resource read the server never answers", async () => {

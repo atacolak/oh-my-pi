@@ -10,7 +10,8 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
 import { type AnySetting, lookup } from "../config/registry";
 import type { Settings } from "../config/settings";
-import { type CompactionMethod, isCompactionMethod } from "../session/compaction-methods";
+import { isCompactionMethod } from "../session/compaction/labels";
+import type { CompactionMethod } from "../session/compaction/types";
 
 export interface AgentCompactionPolicy {
 	/** `false` disables automatic context maintenance for this agent's sessions. */

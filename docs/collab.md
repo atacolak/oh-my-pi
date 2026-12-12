@@ -81,6 +81,8 @@ omp collab link <instanceId> --json      # {"version": 1, "instanceId", "generat
 
 Each host row carries a stable `instanceId` (random per process, kept across the rooms that process hosts), the room `generation` (increments every time the process starts a new room, e.g. on `/resume`), PID, session ID and name, working directory, model, start time, participant count, whether the relay connection is currently open, whether a host-side question is waiting for a writable guest (`inputRequired`), whether the session is running a turn (`busy`, rendered `working` or `idle`), and the highest `access` the registry will hand out (`view` or `control`). Hosts are sorted by start time, then PID, then instance ID. An empty result ("No active Collab hosts.") is a successful outcome, not an error.
 
+`inputKind` distinguishes a permission (`"approval"`) from a question in an ask or form (`"ask"`) and any other mirrored picker or editor (`"dialog"`, including a slash command's picker). When more than one is pending, that order is their priority. It is `null` when nothing is pending. If a host omits the field or reports a kind the client does not recognize, the listing omits `inputKind` and still reports `inputRequired`. Neither field carries the prompt or its answers.
+
 `busy` is true for the whole turn — response streaming and tool execution alike — and false once the agent ends, so polling it is how a dashboard notices that a still-published session stopped working; a host that vanishes from the listing has died or become unreachable, which is a different thing. It is `null` from a host running an omp older than the field, and unknown must not be read as idle. `busy` reports a turn in flight, not scheduled work: it reads false during scheduling pauses (queued follow-ups, async-job waits, compaction) even when the session resumes on its own, so a `true`→`false` edge means the turn ended, not that the work finished.
 
 A link is a deliberate per-host act. `omp collab link` asks the selected host for one URL, bound to the generation observed while listing: if the host has since started a new room (a session switch), the request fails with `stale_generation` instead of handing out the successor room, and you list again. A host published with `view` access refuses `control`. A PID that matches more than one live host (or none) is rejected with the candidate instance IDs; use the instance ID. The printed URL grants whatever its access says — treat a control URL like the `/collab` link itself.
@@ -158,26 +160,10 @@ Set `collab.webUrl` when the browser UI is hosted separately from the websocket 
 | `collab.relayUrl`     | `wss://my.omp.sh`     | Relay used by `/collab` when no relay is passed inline                                                         |
 | `collab.webUrl`       | empty                 | Browser UI URL for `/collab` links; empty derives from relay; explicit `http://` is allowed only for localhost |
 | `collab.displayName`  | OS username           | Name shown to other participants                                                                               |
-| `collab.autoStart`    | `off`                 | `view` / `control`: host every interactive session as it starts and publish it to the local registry            |
-| `collab.writeLinkPath` | empty                | Overwrite this `~`-relative or absolute file with the full write-capable host link after each successful start |
+| `collab.autoStart`    | `off`                 | `view` / `control`: host every interactive session as it starts and publish it to the local registry           |
 | `share.serverUrl`     | `https://my.omp.sh/s` | Share viewer/upload base used by `/share` (links are `<base>/<id>#<key>`)                                      |
 | `share.store`         | `blob`                | `/share` uploads to the blob server; `gist` uses an authenticated secret gist with blob fallback               |
 | `share.redactSecrets` | `true`                | Run the secret obfuscator over `/share` snapshots before upload                                                |
-
-Auto-start is interactive-TUI-only and is opt-in. Configure `collab.autoStart`
-in user config, a runtime override, or project settings (`.omp/config.yml`).
-Config overlays (`PI_CONFIG_FILES`, `--config`) cannot enable unattended hosting
-or auto-start write-link files, and a project `false` still suppresses hosting
-when a higher overlay sets `true`. Overlay `collab.relayUrl` / `collab.webUrl`
-are ignored during auto-start; `/collab` can still use overlay values after
-an explicit user command. Project-scoped auto-start only hosts sessions whose
-cwd loads that project file; it does not turn on every omp. Auto-start waits
-until startup reconciliation, setup, and the initial transcript have finished,
-skips guests and sessions already hosting, starts at most once per TUI
-lifetime, and refuses the implicit public relay until `collab.relayUrl` is
-explicitly configured. `/collab stop` and `/leave` cancel an in-flight host
-handshake. It keeps the credential out of terminal output; use `/collab` or
-`/collab status` to display the link and QR code.
 
 ## Self-hosting the relay
 
@@ -207,13 +193,17 @@ The relay is a small content-blind Go service. It keeps no state beyond live con
 Hub topology — the host is authoritative, guests never peer:
 
 1. `welcome` + `snapshot-chunk` frames — initial state and transcript. The transcript is byte-bounded into chunks so each arrival resets the guest's progress timeout; oversized replicated entries are shrunk before transmission.
-2. `entry` frames — durable session entries, broadcast pre-blob-externalization so images stay inline (guests cannot resolve host blob refs). Guests append them with ids preserved to a replica session file under `~/.omp/collab/<roomId>.jsonl` and into the agent's message array, which is why `/dump` and context estimates work.
+2. `entry` frames — durable session entries, broadcast pre-blob-externalization so images stay inline (guests cannot resolve host blob refs). Guests append them with ids preserved to a replica session file under `~/.omp/collab/<roomId>.jsonl` and into the agent's message array, which is why `/dump` and context estimates work. The host sends each with its `parentId`, and an `activeLeafId` that names an entry, set to the nearest ancestor guests receive, or to none past a `/clear` boundary, where the host's context starts, since guests receive none of the session's other entries (such as the `tool_execution_start` record before each tool result).
 3. `event` frames — live agent events, fed straight into the guest's normal event controller; rendering is events-only to prevent double-render.
 4. `state` frames — debounced footer snapshots: streaming flag, the host's full model object and thinking level (applied to the guest's replica agent state, so model display and context-window math are native), host context numbers, and participants.
 5. `bus` frames — mirrored task-subagent lifecycle/progress EventBus traffic, republished on the guest's local bus so the subagent HUD and status-line count work natively.
 6. `agents` frames — agent-registry snapshots feeding a guest-local registry, so the Agent Hub table renders host subagents.
 7. `ui-request` / `ui-request-end` frames — host select/editor prompts presented to full-control guests and dismissed everywhere once settled. Guests answer with `ui-response`.
 
+An open plan review is one such prompt. Writers see the plan text and the host's enabled choices, including Refine when there is feedback. Approving uses the tier selected on the host; edits in the review and tier changes replace the pending request. Save writes the plan under its default file name on the host and leaves the review open. The first decision from a writer, the terminal or an extension wins. View-only guests do not receive the prompt.
+
 Guest→host: `hello`, `prompt`, `abort`, `agent-cmd` (hub chat/kill/revive), `fetch-transcript` (incremental subagent-transcript reads answered by targeted `transcript` frames), and `ui-response`. The replica loads through the regular `/resume` machinery, so theming, ctrl+o, and transcript behavior are native by construction; the guest process never chdirs to host paths.
 
-Transcript fetches are capped at 4 MiB per reply and end on complete JSONL lines. Guests continue from `newSize`; a single entry exceeding the cap produces a terminal transcript error instead of an endless empty-read retry.
+Transcript fetches are capped at 4 MiB per reply and end on complete JSONL lines. Guests continue from `newSize`; a single entry exceeding the cap produces a terminal transcript error instead of an endless empty-read retry. A guest that reads on from an earlier reply sends back that reply's `file`: the identity of the file the host read (its `dev`, `ino` and birth time, each left out where the file system reports none). A guest whose `fromByte` also ends a whole record it read sets `atRecordStart`. When the transcript is now another file (pruning, compaction and header rewrites write a new file and rename it over the old one), or, for a read with `atRecordStart`, no record ends at `fromByte` any more, the host answers an empty `text` with `newSize: 0` and no `file`; its answer for an empty transcript names the `file`. The transcript viewer restarts at byte 0. The activity index probes the new size and starts 256 KiB from the end, or at byte 0 for smaller files. It sends the probe's `file` with that read, even at byte 0. If the request named a file, a reply with `newSize: 0` and no `file` asks the index to probe again. A zero-size reply that names its file means the transcript is empty. So when another rewrite lands in between, it probes again and picks the tail from the new end. Until a read reaches past a tail it picked above byte 0, the index does not take that tail as read: a transcript that ends at or before it gets the tail picked again from that end. A transcript that keeps changing under it is left to its next sync, which goes on from the last tail picked.
+
+The host reads transcripts from session files only (it opens the agent's `sessionFile` with `fs.open` and takes the size and identity from the open file), so this check covers file session storage. A rewrite can go undetected if the reported device, inode, and birth time still match, and either the old cursor still follows a newline or the read did not set `atRecordStart`, as the activity index's reads from inside a record do not. For example, this can happen when a file system reuses an inode number and reports no birth time.

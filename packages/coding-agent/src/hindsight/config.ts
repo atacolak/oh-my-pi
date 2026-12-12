@@ -14,12 +14,13 @@ import {
 	cfgHindsightBankId,
 	cfgHindsightBankIdPrefix,
 	cfgHindsightBankMission,
+	cfgHindsightConversationTags,
 	cfgHindsightDebug,
 	cfgHindsightGlobalScope,
 	cfgHindsightMentalModelAutoSeed,
 	cfgHindsightMentalModelMaxRenderChars,
+	cfgHindsightMentalModelMaxTokens,
 	cfgHindsightMentalModelsEnabled,
-	cfgHindsightProvenanceTags,
 	cfgHindsightRecallBudget,
 	cfgHindsightRecallContextTurns,
 	cfgHindsightRecallMaxQueryChars,
@@ -33,10 +34,7 @@ import {
 	cfgHindsightRetainMission,
 	cfgHindsightRetainMode,
 	cfgHindsightRetainOverlapTurns,
-	cfgHindsightRetainStrategy,
 	cfgHindsightRetainTimeoutMs,
-	cfgHindsightRetainUpdateMode,
-	cfgHindsightScopeTags,
 	cfgHindsightScoping,
 } from "./settings";
 
@@ -49,13 +47,6 @@ export interface HindsightConfig {
 	bankId: string | null;
 	bankIdPrefix: string;
 	scoping: HindsightScoping;
-	scopeTags: string[];
-	/**
-	 * Write-only provenance tags merged into every retain. They never reach recall
-	 * filters or observation scopes, so stamping an actor or role cannot narrow
-	 * what the session can recall.
-	 */
-	provenanceTags: string[];
 	/** Whether `retain`/`learn` may store `scope: "global"` items untagged; opt-in through `hindsight.globalScope`. */
 	globalScope: boolean;
 	bankMission: string;
@@ -68,10 +59,7 @@ export interface HindsightConfig {
 	retainEveryNTurns: number;
 	retainOverlapTurns: number;
 	retainContext: string;
-	/** How full-session retains update the existing document. Default replace. */
-	retainUpdateMode: "replace" | "append";
-	/** Per-item Hindsight extraction strategy. Null/empty omits the request field. */
-	retainStrategy: string | null;
+	conversationTags: string[];
 
 	recallBudget: "low" | "mid" | "high";
 	recallMaxTokens: number;
@@ -94,6 +82,8 @@ export interface HindsightConfig {
 	mentalModelsEnabled: boolean;
 	mentalModelAutoSeed: boolean;
 	mentalModelMaxRenderChars: number;
+	/** Completion budget for newly seeded mental models; unset keeps each seed's built-in `max_tokens`. */
+	mentalModelMaxTokens?: number;
 }
 
 const DEFAULT_PREAMBLE =
@@ -105,6 +95,12 @@ const DEFAULT_PREAMBLE =
  * through the setting definitions (`hindsight/settings.ts`); invalid values fall back to defaults.
  */
 export function loadHindsightConfig(settings: Settings): HindsightConfig {
+	const conversationTags: string[] = [];
+	for (const tag of cfgHindsightConversationTags.get(settings)) {
+		if (typeof tag !== "string") continue;
+		const trimmed = tag.trim();
+		if (trimmed) conversationTags.push(trimmed);
+	}
 	const config: HindsightConfig = {
 		hindsightApiUrl: cfgHindsightApiUrl.get(settings),
 		hindsightApiToken: cfgHindsightApiToken.get(settings) ?? null,
@@ -112,14 +108,6 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 		bankId: cfgHindsightBankId.get(settings) ?? null,
 		bankIdPrefix: cfgHindsightBankIdPrefix.get(settings) ?? "",
 		scoping: cfgHindsightScoping.get(settings),
-		scopeTags: [...cfgHindsightScopeTags.get(settings)]
-			.filter((item): item is string => typeof item === "string")
-			.map(item => item.trim())
-			.filter(Boolean),
-		provenanceTags: [...cfgHindsightProvenanceTags.get(settings)]
-			.filter((item): item is string => typeof item === "string")
-			.map(item => item.trim())
-			.filter(Boolean),
 		globalScope: cfgHindsightGlobalScope.get(settings),
 		bankMission: cfgHindsightBankMission.get(settings) ?? "",
 		retainMission: cfgHindsightRetainMission.get(settings) ?? null,
@@ -131,8 +119,7 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 		retainEveryNTurns: cfgHindsightRetainEveryNTurns.get(settings),
 		retainOverlapTurns: cfgHindsightRetainOverlapTurns.get(settings),
 		retainContext: cfgHindsightRetainContext.get(settings),
-		retainUpdateMode: cfgHindsightRetainUpdateMode.get(settings),
-		retainStrategy: cfgHindsightRetainStrategy.get(settings)?.trim() || null,
+		conversationTags,
 
 		recallBudget: cfgHindsightRecallBudget.get(settings),
 		recallMaxTokens: cfgHindsightRecallMaxTokens.get(settings),
@@ -151,26 +138,10 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 		mentalModelsEnabled: cfgHindsightMentalModelsEnabled.get(settings),
 		mentalModelAutoSeed: cfgHindsightMentalModelAutoSeed.get(settings),
 		mentalModelMaxRenderChars: cfgHindsightMentalModelMaxRenderChars.get(settings),
+		mentalModelMaxTokens: cfgHindsightMentalModelMaxTokens.get(settings),
 	};
 
 	return config;
-}
-
-/**
- * Write-only provenance tags for one session's retains: operator-configured
- * tags plus `role:<profile>` for the mounted agent profile.
- *
- * The profile is lowercased like rule scoping, so two spellings of one agent
- * cannot split provenance into two literal tag values. Provenance is merged
- * into retains only — never into recall filters or observation scopes.
- */
-export function resolveProvenanceTags(
-	config: Pick<HindsightConfig, "provenanceTags">,
-	agentProfile?: string | null,
-): string[] {
-	const profile = agentProfile?.trim().toLowerCase();
-	const tags = profile ? [...config.provenanceTags, `role:${profile}`] : [...config.provenanceTags];
-	return [...new Set(tags.map(tag => tag.trim()).filter(Boolean))];
 }
 
 /** Whether the caller has enough config to talk to a Hindsight server. */

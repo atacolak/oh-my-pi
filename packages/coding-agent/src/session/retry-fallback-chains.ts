@@ -2,16 +2,17 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
 import { cfgModelRoles } from "../config/model-settings";
-import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import { AUTO_THINKING, concreteThinkingLevel, resolveThinkingLevelForModel } from "../thinking/levels";
+import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import {
-	AUTO_THINKING,
-	type ConfiguredThinkingLevel,
-	concreteThinkingLevel,
-	resolveThinkingLevelForModel,
-} from "@oh-my-pi/pi-tui/thinking";
-import { resolveConfiguredModelPatterns, resolveModelRoleValue, revisionSpellingKey } from "../config/model-resolver";
+	resolveConfiguredModelPatterns,
+	resolveModelRoleValue,
+	resolveRoutedModelSelector,
+	revisionSpellingKey,
+} from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
 import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
@@ -294,7 +295,7 @@ export function validateRetryFallbackChains(
 				if (!parsedKey) {
 					report(`Invalid model selector key in retry.fallbackChains: ${key}`);
 				} else if (
-					!modelRegistry.find(parsedKey.provider, parsedKey.id) &&
+					!resolveRoutedModelSelector(modelRegistry, parsedKey.raw) &&
 					!isDiscoveryPending(parsedKey.provider)
 				) {
 					report(`retry.fallbackChains key references unknown model: ${key}`);
@@ -351,7 +352,7 @@ export function validateRetryFallbackChains(
 				report(`Invalid fallback selector format in ${keyKind} '${key}': ${selectorStr}`);
 				continue;
 			}
-			if (!modelRegistry.find(parsed.provider, parsed.id) && !isDiscoveryPending(parsed.provider)) {
+			if (!resolveRoutedModelSelector(modelRegistry, parsed.raw) && !isDiscoveryPending(parsed.provider)) {
 				report(`Fallback chain for ${keyKind} '${key}' references unknown model: ${selectorStr}`);
 			}
 		}
@@ -535,30 +536,22 @@ export function resolveRetryFallbackChainKey(
 	if (matchedRole) return matchedRole;
 	if (effortRole) return effortRole;
 
-	// 4. The default chain, for a model no chain key owns — and only when it
-	//    actually supplies a candidate for that model. Use it even when `default`
-	//    has an explicit role primary that is a *different* model than the live
-	//    one (#12421): a /model switch or a mid-chain hop onto Fable/Astra must
-	//    still reach glm/grok/… instead of resolving no key and aborting on
-	//    wait > maxDelayMs. A default chain whose entries dedupe back to the
-	//    default role's own primary supplies nothing here, so attaching it would
-	//    claim a model it does not own. Roles that matched above keep their own
-	//    chain, including an explicitly emptied one.
+	// 4. The default chain. Use it even when `default` has an explicit role
+	//    primary that is a *different* model than the live one (#12421): a
+	//    /model switch or a mid-chain hop onto Fable/Astra must still reach
+	//    glm/grok/… instead of resolving no key and aborting on wait > maxDelayMs.
 	const defaultChain = context.chains.default;
-	if (
-		Array.isArray(defaultChain) &&
-		defaultChain.length > 0 &&
-		findRetryFallbackCandidates(context, "default", currentSelector, currentModel).length > 0
-	) {
+	if (Array.isArray(defaultChain) && defaultChain.length > 0) {
 		return "default";
 	}
 	return undefined;
 }
+
 /**
  * Parse one configured chain entry. A `provider/*` entry keeps the failing
- * model's id and swaps the provider (google-antigravity/x → google/x); an
+ * model's id and swaps the provider (openrouter/x → google/x); an
  * id-prefixed `provider/prefix/*` entry re-prefixes the failing model's
- * bare id instead (openrouter/google/* : google-antigravity/x →
+ * bare id instead (openrouter/google/* : google-vertex/x →
  * openrouter/google/x). Ids the target provider lacks are skipped by the
  * candidate loop's registry lookup.
  */

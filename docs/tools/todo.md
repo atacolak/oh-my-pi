@@ -12,32 +12,31 @@
    - `packages/coding-agent/src/session/todo-tracker.ts` — owns canonical phases, restores branch snapshots, and manages completion reminders.
    - `packages/coding-agent/src/session/agent-session.ts` — exposes todo state hooks and emits failure reminders.
    - `packages/coding-agent/src/modes/controllers/todo-command-controller.ts` — `/todo` command path, custom-entry persistence, transcript reminder injection.
-   - `packages/tui/src/render/render-utils.ts` — collapsed-preview cap for renderer trees.
+   - `packages/coding-agent/src/utils/render-utils.ts` — collapsed-preview cap for renderer trees.
 
 ## Inputs
 
 The params object **is** a single op — the discriminator and its fields live at the top level (no `ops` array wrapper).
 
-| Op | Required fields | Optional fields | Effect |
-| --- | --- | --- | --- |
-| `init` | `list` **or** flat `items` | `phase` (names the phase for the flat `items` form; defaults to `Tasks`), `kind` (`"continuing" \| "passive"`; applies to the flat `items` form and to every entry of `list`) | Replaces the entire list — with `list`, uses the given phases; with a flat `items` array, synthesizes one phase. Every new task starts `pending` before normalization. |
-| `start` | `task` | None | Marks one task `in_progress`; any other `in_progress` task in a continuing phase is demoted to `pending`. |
-| `done` | `task` or `phase` or neither | None | Marks the target task, phase, or all tasks `completed`. |
-| `drop` | `task` or `phase` or neither | None | Marks the target task, phase, or all tasks `abandoned`. |
-| `rm` | `task` or `phase` or neither | None | Removes the target task, clears the phase's task list, or clears all task lists. |
-| `append` | `items` | `phase` (defaults to the active/next task's phase, then the last phase, then `Tasks`), `kind` (`"continuing" \| "passive"`) | Appends new `pending` tasks to the selected phase; creates the phase if missing. An explicit `kind` sets the phase's kind whether the phase is created or found. |
-| `view` | None | None | Echoes the current list. A `view` call is read-only: no normalization, no state write. |
+| Op        | Required fields              | Optional fields                                                          | Effect                                                                                                                                                                 |
+| --------- | ---------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `init`    | `list` **or** flat `items`   | `phase` (names the phase for the flat `items` form; defaults to `Tasks`) | Replaces the entire list — with `list`, uses the given phases; with a flat `items` array, synthesizes one phase. Every new task starts `pending` before normalization. |
+| `start`   | `task`                       | None                                                                     | Marks one task `in_progress`; any other `in_progress` task is demoted to `pending`.                                                                                    |
+| `done`    | `task` or `phase` or neither | None                                                                     | Marks the target task, phase, or all tasks `completed`.                                                                                                                |
+| `drop`    | `task` or `phase` or neither | None                                                                     | Marks the target task, phase, or all tasks `abandoned`.                                                                                                                |
+| `rm`      | `task` or `phase` or neither | None                                                                     | Removes the target task, clears the phase's task list, or clears all task lists.                                                                                       |
+| `append`  | `items`                      | `phase` (defaults to the active/next task's phase, then the last phase, then `Tasks`) | Appends new `pending` tasks to the selected phase; creates the phase if missing. |
+| `view`    | None                         | None                                                                     | Echoes the current list. A `view` call is read-only: no normalization, no state write.                                                                                 |
 
 ### Fields
 
-| Field | Type | Required | Description |
-| --- | --- | --- | --- |
-| `op` | `"init" \| "start" \| "done" \| "rm" \| "drop" \| "append" \| "view"` | Yes in the schema | Operation discriminator. At execution time, an omitted op is repaired only for unambiguous `list`/`items` payloads (see Flow). |
-| `list` | `{ phase: string; kind?: "continuing" \| "passive"; items: string[] }[]` | For `init` (unless a flat `items` list is given) | Full replacement payload. Each phase's `items` has `minItems: 1`; an explicit `list: []` clears all phases. |
-| `kind` | `"continuing" \| "passive"` | No; accepted by flat `init`, each `init.list` phase, and `append` | Omission means continuing. Passive phases remain stored and visible but do not participate in next-action selection, automatic `in_progress` normalization, stop reminders, or mid-run nudges. |
-| `task` | `string` | For `start`; for task-targeted `done`/`drop`/`rm` | Exact task content match. |
-| `phase` | `string` | For phase-targeted `done`/`drop`/`rm`; optional for `append` and flat `init` | Exact phase name match. `append` creates a named phase if missing; omitted names use the selection rules below. Flat `init` defaults to `Tasks`. |
-| `items` | `string[]` | For `append`; or as a flat `init` payload | Tasks to append, or the full task list for a flat `init`. Op-specific validation requires at least one item; a stray empty array on an unrelated op is schema-valid and ignored. |
+| Field    | Type                                                                                          | Required                                                                                          | Description                                                                                                                                                                      |
+| -------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `op`     | `"init" \| "start" \| "done" \| "rm" \| "drop" \| "append" \| "view"`                         | Yes in the schema                                                                                 | Operation discriminator. At execution time, an omitted op is repaired only for unambiguous `list`/`items` payloads (see Flow).                                                   |
+| `list`   | `{ phase: string; items: string[] }[]`                                                        | For `init` (unless a flat `items` list is given)                                                  | Full replacement payload. Each phase's `items` has `minItems: 1`; an explicit `list: []` clears all phases.                                                                      |
+| `task`   | `string`                                                                                      | For `start`; for task-targeted `done`/`drop`/`rm`                                                 | Exact task content match.                                                                                                                                                        |
+| `phase`  | `string` | For phase-targeted `done`/`drop`/`rm`; optional for `append` and flat `init` | Exact phase name match. `append` creates a named phase if missing; omitted names use the selection rules below. Flat `init` defaults to `Tasks`. |
+| `items`  | `string[]`                                                                                    | For `append`; or as a flat `init` payload                                                         | Tasks to append, or the full task list for a flat `init`. Op-specific validation requires at least one item; a stray empty array on an unrelated op is schema-valid and ignored. |
 
 For `init`, an absent or empty phase name becomes `Tasks`; duplicate phase names are rejected after this default applies.
 
@@ -59,7 +58,7 @@ The tool returns a single-shot `AgentToolResult`:
 
 `TodoPhase` / `TodoItem` state model:
 
-- `TodoPhase`: `{ name: string, tasks: TodoItem[], kind?: "continuing" | "passive" }`
+- `TodoPhase`: `{ name: string, tasks: TodoItem[] }`
 - `TodoItem`: `{ content: string, status: "pending" | "in_progress" | "completed" | "abandoned" }`
 
 The TUI renderer (`todoToolRenderer`) merges call and result into one transcript block and renders phases as a tree. Collapsed transcript previews cap tree items at `PREVIEW_LIMITS.COLLAPSED_ITEMS` (`8`).
@@ -71,34 +70,21 @@ The TUI renderer (`todoToolRenderer`) merges call and result into one transcript
 3. `applyParams(...)` applies the resolved op with `applyEntry(...)`.
 4. Each op mutates the working phase array:
    - `initPhases(...)` rebuilds the list from scratch.
-   - `start` resolves a task by exact `content`, demotes every other `in_progress` task in a continuing phase to `pending`, then marks the target `in_progress`. Starting a task in a passive phase changes only that task.
+   - `start` resolves a task by exact `content`, demotes every other `in_progress` task to `pending`, then marks the target `in_progress`.
    - `done` / `drop` use `getTaskTargets(...)` to target one task, one phase, or every task.
    - `rm` removes one task, clears one phase's `tasks`, or clears all phases' task arrays.
    - `appendItems(...)` resolves or creates the target phase and pushes new `pending` tasks unless the same task content already exists anywhere.
 5. Missing task/phase references and op-specific failures are recorded in an `errors` array; any error discards the op's mutations at the end.
-6. After a successful mutation, `normalizeInProgressTask(...)` enforces the single-active-task invariant across **continuing** phases (see [Phase continuation modes](#phase-continuation-modes)):
+6. After a successful mutation, `normalizeInProgressTask(...)` enforces the single-active-task invariant:
    - if multiple tasks are `in_progress`, only the first stays active and the rest become `pending`;
    - if none are `in_progress`, the first `pending` task in phase/task order is auto-promoted to `in_progress`;
-   - tasks in passive phases are never promoted, never demoted, and never count as an existing `in_progress` task; a passive phase may therefore hold zero or several `in_progress` tasks.
-7. `execute(...)` stores the updated phases with `session.setTodoPhases?.(...)` only when the op produced no errors and was not a `view`; a failed op is discarded. `storage` is `"session"` when `session.getSessionFile()` exists, else `"memory"`.
+7. `execute(...)` stores the updated phases with `session.setTodoPhases?.(...)` only when the op produced no errors and was not a `view`; a failed op is discarded. In the main session, with a selected backend that defines `apply`, the change is committed only once the backend accepts it. `storage` is `"session"` when `session.getSessionFile()` exists, else `"memory"`.
 8. `getCompletionTransitions(...)` compares the previous and updated phases (skipped for failed or `view` calls); newly completed tasks are returned in `details.completedTasks`.
 9. Details include the resolved `op` on success or op-specific failure, including an op inferred from omitted input. A payload that cannot be schema-validated returns before an op is available.
-10.   The agent runtime watches `todo` tool results in `packages/coding-agent/src/session/agent-session.ts`; successful results refresh cached todos, failed results inject a hidden next-turn reminder telling the model that todo progress is not visible until it retries.
+10.   The agent runtime watches `todo` tool results in `packages/coding-agent/src/session/agent-session.ts`; successful results refresh cached todos, failed results inject a hidden next-turn reminder telling the model that todo progress is not visible until it retries. A call a todo backend kept from committing (refused by `apply`, or failed there for another reason) is the exception: it gets no reminder, since the payload was fine.
 11.   The event controller updates the visible todo UI from `result.details.phases` on success, or shows a warning on error (`packages/coding-agent/src/modes/controllers/event-controller.ts`).
 
 ## Modes / Variants
-### Phase continuation modes
-
-A phase is `continuing` (the default) or `passive`. Core selects the behavior by the `kind` field, never by the phase name: no core code path compares a phase name against a policy name. Only the exact literal `"passive"` opts a phase out; an absent or unrecognized `kind` is continuing, so a list written before kinds existed behaves exactly as it does today.
-
-| Behavior | continuing / omitted | passive |
-| --- | --- | --- |
-| stored, transcript/model/TUI visible, compaction/resume/recycle durable | Yes | Yes |
-| explicit `start`/`done`/`drop`/`rm` | Yes | Yes |
-| next-action selection and automatic promotion/demotion | Yes | No |
-| stop-time completion reminder and mid-run Todo nudge | Yes | No |
-
-Passive phases are excluded from automatic continuation only, not from explicit model control: every explicit op still applies to their tasks. Because they sit outside normalization, multiple explicit passive `in_progress` items are possible, and they neither take nor block the continuing pointer. The visible surfaces still label a passive phase (`Reference (passive)` in the model goal context, the transcript, and the sticky HUD).
 
 ### State transitions
 
@@ -125,8 +111,7 @@ Normalization then re-applies the single-active-task rule after the op runs.
 The same file also exposes non-tool helpers used by `/todo`:
 
 - `phasesToMarkdown(...)` serializes phases as headings plus checklist items (`[ ]`, `[/]`, `[x]`, `[-]`).
-- A **passive** phase serializes its heading with a trailing `<!-- kind: passive -->` comment; a continuing (or absent-kind) phase emits the bare heading it always emitted, so existing TODO files and `/todo edit` buffers round-trip byte-identically.
-- `markdownToPhases(...)` parses that format, defaults orphan tasks into a `Todos` phase, also accepts `>` as `in_progress` and `~` as `abandoned`, and runs the same normalization step. It recovers a phase's kind from the trailing `<!-- kind: ... -->` comment; a comment that is not the kind marker is left literal, exactly as before.
+- `markdownToPhases(...)` parses that format, defaults orphan tasks into a `Todos` phase, also accepts `>` as `in_progress` and `~` as `abandoned` and runs the same normalization step.
 
 ## Side Effects
 
@@ -138,6 +123,7 @@ The same file also exposes non-tool helpers used by `/todo`:
    - Successful state-changing tool-result messages carry `details.phases`; `getLatestTodoPhasesFromEntries(...)` restores the latest canonical snapshot. Failed and pure-`view` results are skipped.
    - Eval callers use `committedTodoPhases(...)` to persist mutations separately when there is no direct `todo` tool-result entry.
    - Failed `todo` results cause `agent-session` to enqueue a hidden next-turn reminder (`customType: "todo-error-reminder"`).
+   - With `todo.backend` set to an extension's backend, every committed change to the main session's list is then handed to it as a whole list (`docs/extensions.md`, Todo backends). `replace` is told after the commit and cannot refuse it; a backend's optional `apply` is asked before the model's `todo` call commits and can refuse it.
 - User-visible prompts / interactive UI
    - Transcript block is rendered by `todoToolRenderer` and merged with the call line.
    - `event-controller` updates the visible todo panel from successful results.
@@ -151,10 +137,10 @@ The same file also exposes non-tool helpers used by `/todo`:
 - `init.list`: applies to a single op (`todoSchema`). The params object carries exactly one op.
 - `init.list[*].items`: schema-level `minItems: 1`.
 - Flat `init.items` and `append.items`: the shared schema allows any array length, but op-specific execution rejects missing/empty lists.
-- Renderer collapsed preview: `PREVIEW_LIMITS.COLLAPSED_ITEMS = 8` (`packages/tui/src/render/render-utils.ts`).
+- Renderer collapsed preview: `PREVIEW_LIMITS.COLLAPSED_ITEMS = 8` (`packages/coding-agent/src/utils/render-utils.ts`).
 - Execution-time repair: an omitted `op` is inferred only for the unambiguous payloads described above; the schema itself still requires `op`.
 - HUD auto-hide delay: `tasks.todoClearDelay` default `60` seconds; `< 0` disables hiding, `0` hides immediately. Applies only when all tasks are closed; pending or in-progress work keeps the HUD visible. Canonical state survives the display change and session resume.
-- Tool execution mode: `concurrency = "exclusive"`, `strict = true`, `loadMode = "discoverable"`.
+- Tool execution mode: each call waits for the batch's earlier `todo` calls, `strict = true`, `loadMode = "discoverable"`.
 
 ## Errors
 
@@ -186,10 +172,6 @@ The same file also exposes non-tool helpers used by `/todo`:
 - Reload persistence differs by path:
    - plain `todo` calls survive in transcript tool-result details;
    - `/todo` command edits additionally append `customType: "user_todo_edit"` entries and inject a visible-to-model `<system-reminder>` developer message describing the manual edit.
-- A phase's `kind` survives every field-by-field rebuild: the tool's clone, the session cache, session-branch rehydration from the latest `user_todo_edit` snapshot or successful `todo` result, the interactive-mode subagent reconciliation, the goal Todo context, and the Vibe RPC `get_state` / `set_todos` round-trip each copy the field when it is present. A rebuild that dropped the field would silently re-arm automatic continuation on a phase that had been made passive.
-- Cursor-created flat phases default continuing: the Cursor exec bridge carries no phase metadata, so it preserves a known local kind while regrouping a snapshot and introduces ordinary continuing phases for phases it does not already know.
-- ACP remains a flat plan view: `mapTodoResultToPlanUpdate(...)` (`packages/coding-agent/src/modes/acp/acp-event-mapper.ts`) flattens phases away, so tasks in passive phases still appear as ordinary ACP plan entries.
-- An unrecognized persisted `kind` degrades to continuing rather than erroring: validation accepts any string, and the continuance test compares only against the literal `"passive"`. A list written by a newer build therefore keeps its phases instead of losing them on resume; an unrecognized value on **input** is a normal schema rejection (`Invalid todo arguments: ...`).
 - On resume, rewind, fork, or branch rehydration, `TodoTracker.syncFromBranch()` restores the latest successful mutation/custom-entry snapshot, including completed and abandoned tasks. Pure `view` results do not replace canonical state.
-- Tool availability is gated by `todo.enabled`, and the registry excludes it when `includeYield` is enabled unless the session is prewalk-armed (`packages/coding-agent/src/tools/index.ts`).
+- Tool availability is gated by `todo.enabled`, and the registry excludes it when `includeYield` is enabled, unless prewalk claims it (`ToolSession.prewalkOwnsTodo`, `packages/coding-agent/src/tools/registry.ts`): a startup prewalk arm or the first prewalk plan nudge adds `todo` whatever `todo.enabled` says, and `/new` releases it.
 - Subagents do not inherit `todo`; `packages/coding-agent/src/task/executor.ts` also filters it from the active set as a parent-owned tool. Exception (both layers): prewalk-armed subagents keep it — the prewalk plan nudge and todo gate require the child to commit its own todo list before the hand-off.

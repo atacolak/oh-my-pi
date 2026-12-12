@@ -5,6 +5,7 @@
 import { register } from "../config/registry";
 
 const HINDSIGHT_RECALL_TYPES_DEFAULT: string[] = ["world", "experience"];
+const HINDSIGHT_CONVERSATION_TAGS_DEFAULT: string[] = [];
 
 /** Integer `HINDSIGHT_*` variables: base-10 `parseInt` prefix (`5000ms` → 5000, `2.5` → 2); other text is unset. */
 function parseEnvInteger(raw: string): number | undefined {
@@ -57,33 +58,6 @@ export const cfgHindsightBankId = register({
 });
 
 export const cfgHindsightBankIdPrefix = register({ id: "hindsight.bankIdPrefix", type: "string", default: undefined });
-export const cfgHindsightScopeTags = register({
-	id: "hindsight.scopeTags",
-	type: "array",
-	default: [] as string[],
-	ui: {
-		tab: "memory",
-		group: "Hindsight",
-		label: "Hindsight Scope Tags",
-		description: "Deterministic tags applied to retain, recall, reflect, and observation consolidation scopes",
-		condition: "hindsightActive",
-	},
-});
-
-export const cfgHindsightProvenanceTags = register({
-	id: "hindsight.provenanceTags",
-	env: "HINDSIGHT_PROVENANCE_TAGS",
-	type: "array",
-	default: [] as string[],
-	ui: {
-		tab: "memory",
-		group: "Hindsight",
-		label: "Hindsight Provenance Tags",
-		description:
-			"Write-only tags attached to retained memories; never matched by recall or observation scopes. The mounted agent profile adds role:<profile> automatically.",
-		condition: "hindsightActive",
-	},
-});
 
 export const cfgHindsightScoping = register({
 	id: "hindsight.scoping",
@@ -211,47 +185,11 @@ export const cfgHindsightRetainOverlapTurns = register({
 });
 
 export const cfgHindsightRetainContext = register({ id: "hindsight.retainContext", type: "string", default: "omp" });
-export const cfgHindsightRetainUpdateMode = register({
-	id: "hindsight.retainUpdateMode",
-	env: "HINDSIGHT_RETAIN_UPDATE_MODE",
-	type: "enum",
-	values: ["replace", "append"] as const,
-	default: "replace",
-	ui: {
-		tab: "memory",
-		group: "Hindsight",
-		label: "Hindsight Retain Update Mode",
-		description:
-			"replace = rewrite the full session document; append = send only newly accumulated turns on the same document_id",
-		options: [
-			{
-				value: "replace",
-				label: "Replace",
-				description: "Resend the full session document on each retain (default)",
-			},
-			{
-				value: "append",
-				label: "Append",
-				description: "Append only new conversation turns to the existing session document",
-			},
-		],
-		condition: "hindsightActive",
-	},
-});
 
-export const cfgHindsightRetainStrategy = register({
-	id: "hindsight.retainStrategy",
-	env: "HINDSIGHT_RETAIN_STRATEGY",
-	type: "string",
-	default: undefined,
-	ui: {
-		tab: "memory",
-		group: "Hindsight",
-		label: "Hindsight Retain Strategy",
-		description:
-			"Named Hindsight extraction strategy sent as the per-item strategy field. Leave empty to use the bank default.",
-		condition: "hindsightActive",
-	},
+export const cfgHindsightConversationTags = register({
+	id: "hindsight.conversationTags",
+	type: "array",
+	default: HINDSIGHT_CONVERSATION_TAGS_DEFAULT,
 });
 
 export const cfgHindsightRecallBudget = register({
@@ -349,6 +287,42 @@ export const cfgHindsightMentalModelAutoSeed = register({
 		description:
 			"At session start, create any built-in mental models (project-conventions, project-decisions, user-preferences) that do not yet exist on the bank.",
 		condition: "hindsightActive",
+	},
+});
+
+/** Hindsight's accepted `max_tokens` range for mental-model create/update. */
+const MENTAL_MODEL_MAX_TOKENS_MIN = 256;
+const MENTAL_MODEL_MAX_TOKENS_MAX = 8192;
+
+function isMentalModelMaxTokens(value: unknown): value is number {
+	return (
+		typeof value === "number" &&
+		Number.isInteger(value) &&
+		value >= MENTAL_MODEL_MAX_TOKENS_MIN &&
+		value <= MENTAL_MODEL_MAX_TOKENS_MAX
+	);
+}
+
+/**
+ * Server-side completion budget for reflect/refresh of auto-seeded mental models; overrides each
+ * built-in seed's `max_tokens` when set. Applied only when a model is created (seeding is create-only).
+ */
+export const cfgHindsightMentalModelMaxTokens = register({
+	id: "hindsight.mentalModelMaxTokens",
+	env: {
+		name: "HINDSIGHT_MENTAL_MODEL_MAX_TOKENS",
+		parse: raw => {
+			const value = parseEnvInteger(raw);
+			return isMentalModelMaxTokens(value) ? value : undefined;
+		},
+	},
+	type: "number",
+	default: undefined,
+	validate: raw => {
+		if (raw === undefined || raw === null || isMentalModelMaxTokens(raw)) return;
+		throw new Error(
+			`Invalid hindsight.mentalModelMaxTokens: expected an integer from ${MENTAL_MODEL_MAX_TOKENS_MIN} to ${MENTAL_MODEL_MAX_TOKENS_MAX}, got ${Bun.inspect(raw)}.`,
+		);
 	},
 });
 

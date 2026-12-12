@@ -2,22 +2,23 @@
  * Hindsight memory backend.
  *
  * Wires the per-session lifecycle (recall on first turn, retain every Nth
- * agent_end, etc.) on top of the AgentSession event stream. Hindsight runtime
+ * finished model turn, etc.) on top of the AgentSession event stream. Hindsight runtime
  * state is owned by the AgentSession so lifetime follows the actual domain
  * owner instead of a parallel session-id registry.
  */
 
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import { memoryToolRefs } from "../memory-backend/tool-names";
 import type { MemoryBackend, MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import hindsightInstructions from "../prompts/system/hindsight-instructions.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { shortenPath } from "../utils/render-utils";
 import { type BankScope, computeBankScope, type HindsightBankSet } from "./bank";
 import { createHindsightClient } from "./client";
-import { type HindsightConfig, isHindsightConfigured, loadHindsightConfig, resolveProvenanceTags } from "./config";
+import { type HindsightConfig, isHindsightConfigured, loadHindsightConfig } from "./config";
+import { type HindsightMessage, hasSubstantiveContent } from "./content";
 import { HindsightSessionState } from "./state";
-import { countRetainableUserTurns } from "./transcript";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
@@ -48,12 +49,9 @@ export const hindsightBackend: MemoryBackend = {
 					sessionId,
 					client: parent.client,
 					bankId: parent.bankId,
-					resolvedTags: parent.resolvedTags,
 					retainTags: parent.retainTags,
-					provenanceTags: resolveProvenanceTags(parent.config, session.getAgentProfileName()),
 					recallTags: parent.recallTags,
 					recallTagsMatch: parent.recallTagsMatch,
-					observationScopes: parent.observationScopes,
 					config: parent.config,
 					session,
 					banksSet: parent.banksSet,
@@ -76,13 +74,7 @@ export const hindsightBackend: MemoryBackend = {
 			return;
 		}
 
-		await installPrimaryState(
-			session,
-			settings,
-			new Set(),
-			session.hindsightCloseRetainBaselineTurns ?? options.hindsightCloseRetainBaselineTurns,
-			session.hindsightLoadedMessageCount ?? options.hindsightLoadedMessageCount,
-		);
+		await installPrimaryState(session, settings, new Set());
 	},
 
 	async buildDeveloperInstructions(_agentDir, _cwd, settings, session): Promise<string | undefined> {
@@ -97,7 +89,7 @@ export const hindsightBackend: MemoryBackend = {
 		// Order: static instructions → mental models (stable, curated) → recall
 		// (volatile per turn). Stable context first so the LLM's prior is
 		// anchored on curated knowledge.
-		const parts = [prompt.render(hindsightInstructions, { toolRefs: memoryToolRefs(session?.getXdevToolEntries()) })];
+		const parts = [prompt.render(hindsightInstructions)];
 		if (mentalModelsSnippet) parts.push(mentalModelsSnippet);
 		if (recallSnippet) parts.push(recallSnippet);
 		return parts.join("\n\n");
@@ -142,7 +134,23 @@ export const hindsightBackend: MemoryBackend = {
 		await primary.forceRetainCurrentSession();
 	},
 
-	async applySettings(session: AgentSession, _changed: readonly string[]): Promise<void> {
+	async preCompactionContext(
+		messages: AgentMessage[],
+		settings: Settings,
+		session?: AgentSession,
+		signal?: AbortSignal,
+	): Promise<string | undefined> {
+		const config = loadHindsightConfig(settings);
+		if (!isHindsightConfigured(config)) return undefined;
+
+		const state = session?.getHindsightSessionState();
+		if (!state) return undefined;
+
+		const flat = flattenMessagesForRecall(messages);
+		return await state.recallForCompaction(flat, signal);
+	},
+
+	async applySettings(session: AgentSession): Promise<void> {
 		await awaitPrimaryStateRebuild(session);
 	},
 };
@@ -210,6 +218,33 @@ async function awaitPrimaryStateRebuild(session: AgentSession): Promise<void> {
 	}
 }
 
+/** Memory state a cwd move starts from; see {@link memoryBeforeCwdMove}. */
+export interface MemoryBeforeCwdMove {
+	/** A memory backend was running, so the move must not take it away. */
+	readonly memoryRan: boolean;
+}
+
+/**
+ * Read whether memory runs before a cwd move reloads settings for its
+ * destination: that reload can already tear the running backend down.
+ * Hindsight and Mnemopi start best-effort and stay off after a failed start;
+ * `local` and `sharpshooter` keep no state to check and count as running.
+ */
+export async function memoryBeforeCwdMove(session: AgentSession): Promise<MemoryBeforeCwdMove> {
+	if (!session.memoryEnabled) return { memoryRan: false };
+	await session.settleMemoryBackend();
+	switch (cfgMemoryBackend.get(session.settings)) {
+		case "off":
+			return { memoryRan: false };
+		case "hindsight":
+			return { memoryRan: session.getHindsightSessionState() !== undefined };
+		case "mnemopi":
+			return { memoryRan: session.getMnemopiSessionState() !== undefined };
+		default:
+			return { memoryRan: true };
+	}
+}
+
 /**
  * Finish the memory rebind that a cwd move started, before the move reports
  * success. The settings reload may already have started a backend switch or a
@@ -221,9 +256,19 @@ async function awaitPrimaryStateRebuild(session: AgentSession): Promise<void> {
  * The rebuild is also requested here rather than only awaited, because the
  * bank scope derives from the cwd itself: a move between projects with
  * identical settings changes no setting, yet must still re-route the bank.
+ *
+ * When Mnemopi does not start in the destination, a forward move fails only
+ * if memory ran before it (`before`, read by {@link memoryBeforeCwdMove}).
+ * A return to the directory a failed move left passes no `before` and never
+ * fails over Mnemopi: the memory running then belongs to the rejected destination.
+ * Otherwise the move commits without memory, as startup does, and the
+ * returned warning tells the user memory is off.
  */
-export async function rebindMemoryBackendForCwd(session: AgentSession): Promise<void> {
-	if (!session.memoryEnabled) return;
+export async function rebindMemoryBackendForCwd(
+	session: AgentSession,
+	before: MemoryBeforeCwdMove | undefined,
+): Promise<string | undefined> {
+	if (!session.memoryEnabled) return undefined;
 	await session.settleMemoryBackend();
 	// Other backends have no Hindsight rebuild path. Reapply them on an
 	// explicit cwd move, but let an in-flight Hindsight transition finish (or
@@ -237,17 +282,18 @@ export async function rebindMemoryBackendForCwd(session: AgentSession): Promise<
 
 	await awaitPrimaryStateRebuild(session);
 
-	// Startup is best-effort, but a move must not commit an unusable memory backend.
-	if (cfgMemoryBackend.get(session.settings) === "mnemopi" && !session.getMnemopiSessionState()) {
-		throw new Error("Mnemopi backend failed to initialise for the destination cwd.");
-	}
+	if (cfgMemoryBackend.get(session.settings) !== "mnemopi" || session.getMnemopiSessionState()) return undefined;
+	// Startup is best-effort, but a forward move must not take away memory that ran.
+	if (before?.memoryRan) throw new Error("Mnemopi backend failed to initialise for the destination cwd.");
+	// Memory was already off, or this returns to where the session was: the move makes nothing worse.
+	return `Memory is off: Mnemopi did not start in ${shortenPath(session.sessionManager.getCwd())}. The omp log has the cause.`;
 }
 
 /**
  * Build (or rebuild) the primary `HindsightSessionState` for `session` from
- * the current settings and install it. Drains any previous primary state's
- * pending session tail and tool-retain queue so a below-cadence turn is not
- * discarded when bank routing changes.
+ * the current settings and install it. Disposes any previous primary state
+ * after flushing its retain queue so in-flight tool-initiated retains land in
+ * the bank that was selected when they were enqueued, not in the new bank.
  *
  * Later `hindsight.*` edits re-enter through `hindsightBackend.applySettings`.
  */
@@ -255,10 +301,8 @@ async function installPrimaryState(
 	session: AgentSession,
 	settings: Settings,
 	banksSet: HindsightBankSet,
-	closeRetainBaselineTurns?: number,
-	loadedMessageCount?: number,
 ): Promise<HindsightSessionState | undefined> {
-	const sessionId = session.hindsightDocumentId || session.sessionManager.getSessionId() || session.sessionId;
+	const sessionId = session.sessionId;
 	if (!sessionId) return undefined;
 
 	const config = loadHindsightConfig(settings);
@@ -267,22 +311,21 @@ async function installPrimaryState(
 	const client = createHindsightClient(config);
 	const scope = computeBankScope(config, session.sessionManager.getCwd());
 
-	// Drain the previous state's pending transcript and retain queue BEFORE
-	// replacing it. A below-cadence turn would otherwise be marked loaded
-	// history on the replacement and never retained to either bank.
-	// The queue's outbox is bound to the destination it was created for, and a
-	// rebuild can change the bank, so finish pending delivery first. Re-read after the
-	// await so a concurrent owner cannot leave the actual current state
-	// undisposed.
+	// Cleanup any stale state for this session (defensive — prevents leaks
+	// when a session is reused without going through dispose). Flush the
+	// previous state's retain queue BEFORE clearing it, otherwise
+	// `HindsightRetainQueue.#doFlush` sees `session.getHindsightSessionState()
+	// !== state` and drops the batch. Re-read after the await so a concurrent
+	// owner cannot leave the actual current state undisposed.
 	let previous = session.getHindsightSessionState();
 	if (previous) {
-		await previous.drainOnClose();
+		await previous.flushRetainQueue();
 	}
 	const latest = session.getHindsightSessionState();
 	if (latest && latest !== previous) {
 		previous?.dispose();
 		previous = latest;
-		await previous.drainOnClose();
+		await previous.flushRetainQueue();
 	}
 
 	const state = new HindsightSessionState({
@@ -290,17 +333,12 @@ async function installPrimaryState(
 		sessionId,
 		client,
 		bankId: scope.bankId,
-		resolvedTags: scope.resolvedTags,
 		retainTags: scope.retainTags,
-		provenanceTags: resolveProvenanceTags(config, session.getAgentProfileName()),
 		recallTags: scope.recallTags,
 		recallTagsMatch: scope.recallTagsMatch,
-		observationScopes: scope.observationScopes,
 		config,
 		session,
 		banksSet,
-		closeRetainBaselineTurns: closeRetainBaselineTurns ?? countRetainableUserTurns(session.sessionManager),
-		loadedMessageCount,
 		lastRetainedTurn: 0,
 		hasRecalledForFirstTurn: false,
 	});
@@ -308,12 +346,9 @@ async function installPrimaryState(
 	const displaced = session.setHindsightSessionState(state);
 	if (displaced && displaced !== previous) {
 		await displaced.flushRetainQueue();
-		displaced.replaceWith(state);
 		displaced.dispose();
 	}
-	previous?.replaceWith(state);
 	previous?.dispose();
-
 	state.attachSessionListeners();
 	// Deliver what earlier processes left in this destination's outbox; stored tags route each event.
 	void state.retainQueue.flush();
@@ -362,22 +397,7 @@ async function reconcilePrimaryState(session: AgentSession): Promise<boolean> {
 	if (!current) return false;
 
 	const next = computeBankScope(config, session.sessionManager.getCwd());
-	if (bankScopesEqual(next, current)) {
-		if (
-			current.config.retainStrategy !== config.retainStrategy ||
-			current.config.retainUpdateMode !== config.retainUpdateMode
-		) {
-			current.config = {
-				...current.config,
-				retainStrategy: config.retainStrategy,
-				retainUpdateMode: config.retainUpdateMode,
-			};
-			// Live strategy/mode refresh must not rebuild the client or adopt
-			// unrelated endpoint, token, or timeout edits from the same tick.
-			return false;
-		}
-		if (hindsightConfigsEqual(current.config, config)) return false;
-	}
+	if (bankScopesEqual(next, current) && hindsightConfigsEqual(current.config, config)) return false;
 
 	// A confirmed bank includes its mission metadata, not just its server/id.
 	// Reuse confirmations only while the effective PUT payload is unchanged.
@@ -428,13 +448,42 @@ function stringArraysEqual(a: string[] | undefined, b: string[] | undefined): bo
  */
 function bankScopesEqual(
 	scope: BankScope,
-	state: Pick<HindsightSessionState, "bankId" | "retainTags" | "recallTags" | "recallTagsMatch" | "observationScopes">,
+	state: Pick<HindsightSessionState, "bankId" | "retainTags" | "recallTags" | "recallTagsMatch">,
 ): boolean {
 	return (
 		scope.bankId === state.bankId &&
 		stringArraysEqual(scope.retainTags, state.retainTags) &&
 		stringArraysEqual(scope.recallTags, state.recallTags) &&
-		scope.recallTagsMatch === state.recallTagsMatch &&
-		stringArraysEqual(scope.observationScopes?.[0], state.observationScopes?.[0])
+		scope.recallTagsMatch === state.recallTagsMatch
 	);
+}
+
+/** Reduce arbitrary AgentMessages into the Hindsight flat-text shape. */
+function flattenMessagesForRecall(messages: AgentMessage[]): HindsightMessage[] {
+	const out: HindsightMessage[] = [];
+	for (const msg of messages) {
+		if (msg.role === "user") {
+			const content = msg.content;
+			if (typeof content === "string") {
+				if (hasSubstantiveContent(content)) out.push({ role: "user", content });
+				continue;
+			}
+			if (Array.isArray(content)) {
+				const text = content
+					.filter((b): b is { type: "text"; text: string } => !!b && (b as { type?: unknown }).type === "text")
+					.map(b => b.text)
+					.join("\n");
+				if (hasSubstantiveContent(text)) out.push({ role: "user", content: text });
+			}
+			continue;
+		}
+		if (msg.role === "assistant") {
+			const text = msg.content
+				.filter((b): b is { type: "text"; text: string } => b.type === "text")
+				.map(b => b.text)
+				.join("\n");
+			if (hasSubstantiveContent(text)) out.push({ role: "assistant", content: text });
+		}
+	}
+	return out;
 }

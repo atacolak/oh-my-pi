@@ -15,8 +15,6 @@ import type {
 	DocumentResponse,
 	GetMentalModelOptions,
 	HindsightClientApi,
-	HindsightRequestOptions,
-	KnowledgeTreeResponse,
 	ListDocumentsOptions,
 	ListDocumentsResponse,
 	ListMemoriesOptions,
@@ -83,18 +81,15 @@ export type HindsightClientProtocol = {
 	refreshMentalModel: RpcMethod<[bankId: string, mentalModelId: string], RefreshMentalModelResponse>;
 	deleteMentalModel: RpcMethod<[bankId: string, mentalModelId: string], boolean>;
 	getMentalModelHistory: RpcMethod<[bankId: string, mentalModelId: string], MentalModelHistoryEntry[]>;
-	getKnowledgeBaseTree: RpcMethod<[bankId: string, options?: HindsightRequestOptions], KnowledgeTreeResponse>;
 };
 
 /** A parent Hindsight state's fields (read live, synchronously) and its confirmed-bank set (`banks.*`). */
 export type HindsightSessionStateProtocol = {
 	client: RpcMethod<[], HindsightClientApi>;
 	bankId: RpcMethod<[], string>;
-	resolvedTags: RpcMethod<[], string[] | undefined>;
 	retainTags: RpcMethod<[], string[] | undefined>;
 	recallTags: RpcMethod<[], string[] | undefined>;
 	recallTagsMatch: RpcMethod<[], "any" | "all" | "any_strict" | "all_strict" | undefined>;
-	observationScopes: RpcMethod<[], string[][] | undefined>;
 	config: RpcMethod<[], HindsightConfig>;
 	lastRecallSnippet: RpcMethod<[], string | undefined>;
 	mentalModelsSnippet: RpcMethod<[], string | undefined>;
@@ -105,7 +100,7 @@ export type HindsightSessionStateProtocol = {
 	"banks.list": RpcMethod<[], string[]>;
 };
 
-/** A parent Mnemopi state's fields (read live) and its scoped-bank operations; sync ones are `callSync`. */
+/** A parent Mnemopi state's fields (read live) and its scoped-bank operations; bank targets resolve with `callSync`. */
 export type MnemopiSessionStateProtocol = {
 	sessionId: RpcMethod<[], string>;
 	config: RpcMethod<[], MnemopiBackendConfig>;

@@ -5,9 +5,11 @@
  * (vectorize-io/hindsight @ hindsight-integrations/opencode/src/content.ts):
  *   - tag stripping for anti-feedback (a recalled <memories> block must
  *     never end up retained as a new memory)
- *   - recall query composition + truncation under a character budget
+ *   - recall query composition + truncation under character and token budgets
  *   - retention transcript framing
  */
+
+import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
 
 export interface HindsightMessage {
 	role: string;
@@ -20,8 +22,6 @@ export interface RecallResultLike {
 	text: string;
 	type?: string | null;
 	mentioned_at?: string | null;
-	/** Tags carried by the recalled memory; actor/role entries render as a provenance badge. */
-	tags?: readonly string[];
 }
 
 const MEMORIES_REGEX = /<memories>[\s\S]*?<\/memories>/g;
@@ -64,41 +64,14 @@ export function hasSubstantiveContent(content: string): boolean {
 	return SUBSTANTIVE_CHAR_RE.test(content);
 }
 
-/**
- * Union a session's recall tag filter with caller-supplied `tags`.
- *
- * Omitted (or empty) extra tags leave the session filter exactly as it was —
- * same array, same effective query. Provided tags are additive: they can
- * narrow the caller's own lookup but never replace the session scope, so a
- * tool call cannot drop the project tag and silently become a personal silo.
- */
-export function mergeRecallTags(
-	scopeTags: string[] | undefined,
-	extraTags: readonly string[] | undefined,
-): string[] | undefined {
-	if (!extraTags || extraTags.length === 0) return scopeTags;
-	const merged = [...new Set([...(scopeTags ?? []), ...extraTags].map(tag => tag.trim()).filter(Boolean))];
-	return merged.length > 0 ? merged : undefined;
-}
-
-const PROVENANCE_TAG_RE = /^(?:actor|role):\S+$/;
-
-/** Compact `[role:builder actor:id]` footer for recall provenance; empty when the item carries none. */
-function provenanceBadge(tags: readonly string[] | undefined): string {
-	if (!tags || tags.length === 0) return "";
-	const labels = tags.map(tag => tag.trim()).filter(tag => PROVENANCE_TAG_RE.test(tag));
-	return labels.length > 0 ? ` [${labels.join(" ")}]` : "";
-}
-
 /** Format recall results into a bullet list for context injection. */
 export function formatMemories(results: RecallResultLike[]): string {
 	if (results.length === 0) return "";
 	return results
 		.map(r => {
 			const typeStr = r.type ? ` [${r.type}]` : "";
-			const provenanceStr = provenanceBadge(r.tags);
 			const dateStr = r.mentioned_at ? ` (${r.mentioned_at})` : "";
-			return `- ${r.text}${typeStr}${provenanceStr}${dateStr}`;
+			return `- ${r.text}${typeStr}${dateStr}`;
 		})
 		.join("\n\n");
 }
@@ -175,17 +148,53 @@ export function composeRecallQuery(
 	return ["Prior context:", contextLines.join("\n"), latest].join("\n\n");
 }
 
-/**
- * Truncate a composed recall query to `maxChars`.
- *
- * Always preserves the latest user message. Drops oldest context lines first
- * and degrades gracefully when even the latest message exceeds the budget.
- */
-export function truncateRecallQuery(query: string, latestQuery: string, maxChars: number): string {
-	if (maxChars <= 0 || query.length <= maxChars) return query;
+/** Hindsight's default recall query limit in `o200k_base` tokens; the server rejects a longer query with HTTP 400. */
+export const HINDSIGHT_RECALL_MAX_QUERY_TOKENS = 500;
 
+const countRecallTokens = (text: string): number => countTokens(text, Encoding.O200kBase);
+const countRecallChars = (text: string): number => text.length;
+const charPrefix = (text: string, limit: number): string => text.slice(0, limit);
+
+/** Longest prefix of `text` within `maxTokens`, never ending on half a surrogate pair. */
+function tokenPrefix(text: string, maxTokens: number): string {
+	// Counts grow with length up to whole-word jitter, so bisect; `lo` always fits, `hi` never does.
+	let lo = 0;
+	let hi = text.length;
+	while (hi - lo > 1) {
+		const mid = (lo + hi) >>> 1;
+		if (countRecallTokens(text.slice(0, mid)) <= maxTokens) lo = mid;
+		else hi = mid;
+	}
+	const last = text.charCodeAt(lo - 1);
+	return text.slice(0, last >= 0xd800 && last <= 0xdbff ? lo - 1 : lo);
+}
+
+/**
+ * Truncate a composed recall query to `maxChars` characters and, when `maxTokens`
+ * is given, to that many `o200k_base` tokens.
+ */
+export function truncateRecallQuery(query: string, latestQuery: string, maxChars: number, maxTokens?: number): string {
+	const bounded =
+		maxChars > 0 && query.length > maxChars
+			? trimRecallQuery(query, latestQuery, maxChars, countRecallChars, charPrefix)
+			: query;
+	if (maxTokens === undefined || countRecallTokens(bounded) <= maxTokens) return bounded;
+	return trimRecallQuery(bounded, latestQuery, maxTokens, countRecallTokens, tokenPrefix);
+}
+
+/**
+ * Always preserves the latest user message. Drops oldest context lines first
+ * and degrades gracefully when even the latest message exceeds the limit.
+ */
+function trimRecallQuery(
+	query: string,
+	latestQuery: string,
+	limit: number,
+	size: (text: string) => number,
+	prefix: (text: string, limit: number) => string,
+): string {
 	const latest = latestQuery.trim();
-	const latestOnly = latest.length > maxChars ? latest.slice(0, maxChars) : latest;
+	const latestOnly = size(latest) > limit ? prefix(latest, limit) : latest;
 
 	if (!query.includes("Prior context:")) return latestOnly;
 
@@ -196,7 +205,7 @@ export function truncateRecallQuery(query: string, latestQuery: string, maxChars
 	const suffix = `\n\n${latest}`;
 	const suffixIndex = query.lastIndexOf(suffix);
 	if (suffixIndex === -1) return latestOnly;
-	if (suffix.length >= maxChars) return latestOnly;
+	if (size(suffix) >= limit) return latestOnly;
 
 	const contextBody = query.slice(markerIndex + contextMarker.length, suffixIndex);
 	const contextEntries = contextBody.split(/\n(?=(?:user|assistant|system|tool): )/).filter(Boolean);
@@ -205,7 +214,7 @@ export function truncateRecallQuery(query: string, latestQuery: string, maxChars
 	for (let i = contextEntries.length - 1; i >= 0; i--) {
 		kept.unshift(contextEntries[i]);
 		const candidate = `${contextMarker}${kept.join("\n")}${suffix}`;
-		if (candidate.length > maxChars) {
+		if (size(candidate) > limit) {
 			kept.shift();
 			break;
 		}

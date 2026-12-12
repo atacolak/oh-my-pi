@@ -3,15 +3,15 @@ import {
 	type TodoOperation,
 	type TodoItem,
 	type TodoPhase,
-	type TodoPhaseKind,
 	type TodoCompletionTransition,
 	type TodoToolDetails,
 	todoTaskTargets,
-} from "@oh-my-pi/pi-tui/tools/todo";
+} from "./details/todo";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
 
 import todoDescription from "../prompts/tools/todo.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -21,13 +21,7 @@ import { normalizePathLikeInput, resolveToCwd } from "./path-utils";
 
 /** Whether an unknown value is a persisted todo phase. */
 export function isTodoPhase(value: unknown): value is TodoPhase {
-	if (
-		!isRecord(value) ||
-		typeof value.name !== "string" ||
-		(value.kind !== undefined && typeof value.kind !== "string") ||
-		!Array.isArray(value.tasks)
-	)
-		return false;
+	if (!isRecord(value) || typeof value.name !== "string" || !Array.isArray(value.tasks)) return false;
 	return value.tasks.every(
 		task =>
 			isRecord(task) &&
@@ -59,20 +53,18 @@ export function committedTodoPhases(result: AgentToolResult): TodoPhase[] | unde
 
 const TodoOp = type('"init" | "start" | "done" | "rm" | "drop" | "append" | "view"');
 
-const TodoPhaseKindSchema = type('"continuing" | "passive"').describe("phase continuation behavior");
-
 const InitListEntry = type({
-	phase: type("string").describe("phase name"),
-	"kind?": TodoPhaseKindSchema,
-	items: type("string").describe("task content").array().atLeastLength(1).describe("tasks for this phase"),
+	phase: type("string"),
+	items: type("string").array().atLeastLength(1),
 });
 
 const todoSchema = type({
 	op: TodoOp,
 	"list?": InitListEntry.array().describe("phases for init"),
-	"task?": type("string | string[]").describe("verbatim task content; array targets several (not start)"),
+	"task?": type("string | string[]").describe(
+		"exact task text, never an index or ID; array targets several (not start)",
+	),
 	"phase?": type("string"),
-	"kind?": TodoPhaseKindSchema,
 	// No `atLeastLength(1)` here: `items` is only meaningful for `init`/`append`,
 	// and both enforce non-empty with op-specific errors. A stray `items: []` on
 	// an op that ignores it (e.g. `view`) must not be a hard schema rejection.
@@ -105,11 +97,7 @@ function cloneTask(task: TodoItem): TodoItem {
 }
 
 function clonePhases(phases: TodoPhase[]): TodoPhase[] {
-	return phases.map(phase => ({
-		name: phase.name,
-		...(phase.kind !== undefined ? { kind: phase.kind } : {}),
-		tasks: phase.tasks.map(cloneTask),
-	}));
+	return phases.map(phase => ({ name: phase.name, tasks: phase.tasks.map(cloneTask) }));
 }
 
 function todoTransitionKey(phase: string, content: string): string {
@@ -137,23 +125,8 @@ function getCompletionTransitions(previous: TodoPhase[], updated: TodoPhase[]): 
 	return transitions;
 }
 
-/**
- * A phase whose tasks participate in todo automation. Only the exact string
- * `"passive"` opts out; an absent or unrecognized kind is continuing, so a
- * phase written by a newer build degrades to today's behavior instead of
- * vanishing from automation.
- */
-export function isContinuingPhase(phase: { kind?: string }): boolean {
-	return phase.kind !== "passive";
-}
-
-/** The automation projection: the phases todo automation is allowed to act on. */
-export function continuingPhases<T extends { kind?: string }>(phases: readonly T[]): T[] {
-	return phases.filter(isContinuingPhase);
-}
-
 function normalizeInProgressTask(phases: TodoPhase[]): void {
-	const orderedTasks = continuingPhases(phases).flatMap(phase => phase.tasks);
+	const orderedTasks = phases.flatMap(phase => phase.tasks);
 	if (orderedTasks.length === 0) return;
 
 	const inProgressTasks = orderedTasks.filter(task => task.status === "in_progress");
@@ -172,7 +145,7 @@ function normalizeInProgressTask(phases: TodoPhase[]): void {
 /** Return the active todo task, preferring an in-progress item over the first pending item. */
 export function nextActionableTask(phases: readonly TodoPhase[]): TodoItem | undefined {
 	let firstPending: TodoItem | undefined;
-	for (const phase of continuingPhases(phases)) {
+	for (const phase of phases) {
 		for (const task of phase.tasks) {
 			if (task.status === "in_progress") return task;
 			if (!firstPending && task.status === "pending") firstPending = task;
@@ -200,7 +173,6 @@ function todoPhasesFingerprint(phases: readonly TodoPhase[]): string {
 	return JSON.stringify(
 		phases.map(phase => ({
 			name: phase.name,
-			...(phase.kind !== undefined ? { kind: phase.kind } : {}),
 			tasks: phase.tasks.map(task => ({ content: task.content, status: task.status })),
 		})),
 	);
@@ -210,7 +182,6 @@ function todoPhasesFingerprint(phases: readonly TodoPhase[]): string {
 function withoutBlocked(phases: TodoPhase[]): TodoPhase[] {
 	return phases.map(phase => ({
 		name: phase.name,
-		...(phase.kind !== undefined ? { kind: phase.kind } : {}),
 		tasks: phase.tasks.map(task => {
 			const status: string = task.status;
 			return status === "blocked" ? { content: task.content, status: "pending" } : task;
@@ -293,28 +264,43 @@ export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPha
 	return [];
 }
 
+/** Max open-task labels quoted in a not-found hint; keeps repeated misses cheap. */
+const NOT_FOUND_LABEL_LIMIT = 5;
+
+/**
+ * One hint per failed lookup batch: says `task` takes exact task text (never an
+ * index or ID) and quotes the first few open labels so the model can retry
+ * without a `view` round trip.
+ */
+function taskNotFoundHint(phases: TodoPhase[], missing: readonly string[]): string {
+	let total = 0;
+	const open: string[] = [];
+	for (const phase of phases) {
+		for (const task of phase.tasks) {
+			total++;
+			if (task.status === "pending" || task.status === "in_progress") open.push(task.content);
+		}
+	}
+	if (total === 0) return "The todo list is empty — was it replaced or not yet created?";
+	const byIndexOrId = missing.some(content => /^(?:task-)?\d+$/.test(content));
+	const lead = byIndexOrId
+		? "Tasks are referenced by their exact text, not by index or ID (task-1)."
+		: "`task` must be a task's exact text.";
+	if (open.length === 0) return `${lead} No open tasks remain; use view to list all tasks.`;
+	const shown = open
+		.slice(0, NOT_FOUND_LABEL_LIMIT)
+		.map(content => JSON.stringify(content))
+		.join(", ");
+	const more = open.length > NOT_FOUND_LABEL_LIMIT ? ` (+${open.length - NOT_FOUND_LABEL_LIMIT} more; use view)` : "";
+	return `${lead} Open tasks: ${shown}${more}`;
+}
+
 function resolveTaskOrError(
 	phases: TodoPhase[],
 	content: string | undefined,
 	errors: string[],
 ): { task: TodoItem; phase: TodoPhase } | undefined {
-	if (!content) {
-		errors.push("Missing task content");
-		return undefined;
-	}
-	const hit = findTaskByContent(phases, content);
-	if (!hit) {
-		if (/^task-\d+$/.test(content)) {
-			errors.push(
-				`Task "${content}" not found. Tasks are referenced by content, not by IDs — pass the task's full text from the previous result.`,
-			);
-		} else {
-			const totalTasks = phases.reduce((sum, phase) => sum + phase.tasks.length, 0);
-			const hint = totalTasks === 0 ? " (todo list is empty — was it replaced or not yet created?)" : "";
-			errors.push(`Task "${content}" not found${hint}`);
-		}
-	}
-	return hit;
+	return resolveTasksOrError(phases, content ? [content] : [], errors)[0];
 }
 
 /** Resolve every targeted task, recording one error per missing content. */
@@ -323,11 +309,22 @@ function resolveTasksOrError(
 	contents: string[],
 	errors: string[],
 ): { task: TodoItem; phase: TodoPhase }[] {
-	const hits: { task: TodoItem; phase: TodoPhase }[] = [];
-	for (const content of contents) {
-		const hit = resolveTaskOrError(phases, content, errors);
-		if (hit) hits.push(hit);
+	if (contents.length === 0) {
+		errors.push("Missing task content");
+		return [];
 	}
+	const hits: { task: TodoItem; phase: TodoPhase }[] = [];
+	const missing: string[] = [];
+	for (const content of contents) {
+		const hit = findTaskByContent(phases, content);
+		if (hit) {
+			hits.push(hit);
+		} else {
+			missing.push(content);
+			errors.push(`Task "${content}" not found`);
+		}
+	}
+	if (missing.length > 0) errors.push(taskNotFoundHint(phases, missing));
 	return hits;
 }
 
@@ -341,18 +338,61 @@ function resolvePhaseOrError(phases: TodoPhase[], name: string | undefined, erro
 	return phase;
 }
 
-function getTaskTargets(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string[]): TodoItem[] {
+/** The tasks `done`/`drop`/`rm` name: `task`, else `items` (the list models pass alongside), as contents. */
+function namedTaskContents(phases: TodoPhase[], entry: TodoOpEntryValue): string[] {
 	const contents = todoTaskTargets(phases, entry.task);
+	return contents.length > 0 ? contents : (entry.items ?? []);
+}
+
+function getTaskTargets(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string[]): TodoItem[] {
+	const contents = namedTaskContents(phases, entry);
 	if (contents.length > 0) return resolveTasksOrError(phases, contents, errors).map(hit => hit.task);
 	if (entry.phase) {
 		const phase = resolvePhaseOrError(phases, entry.phase, errors);
 		return phase ? [...phase.tasks] : [];
 	}
-	return phases.flatMap(phase => phase.tasks);
+	errors.push(`${entry.op} needs a task, items or a phase`);
+	return [];
 }
 
-/** Default phase name for flat `init` and `append` to an empty list. */
-const DEFAULT_INIT_PHASE = "Tasks";
+/**
+ * Whether a task entry is a JSON object/array rather than task text. The
+ * argument repair layer stringifies non-string entries of a string array (a
+ * phase object passed in `items`), so by the time they reach the tool they are
+ * JSON text; storing that as a task label makes the task unaddressable.
+ */
+function isEncodedContainer(content: string): boolean {
+	const trimmed = content.trim();
+	if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return false;
+	try {
+		const parsed: unknown = JSON.parse(trimmed);
+		return typeof parsed === "object" && parsed !== null;
+	} catch {
+		return false;
+	}
+}
+
+/** Reject task entries that are not plain text; returns whether any were found. */
+function rejectNonTextTasks(items: readonly string[], errors: string[]): boolean {
+	let rejected = false;
+	for (const content of items) {
+		if (!isEncodedContainer(content)) continue;
+		const preview = content.length > 80 ? `${content.slice(0, 80)}…` : content;
+		errors.push(
+			`Task entries must be plain strings, got ${preview}; group tasks into phases with list: [{phase, items: [...]}]`,
+		);
+		rejected = true;
+	}
+	return rejected;
+}
+
+const INIT_SHAPE_HINT =
+	'init wants list: [{"phase": "Name", "items": ["task", ...]}] or flat items: ["task", ...] (JSON arrays, not strings)';
+
+const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items"]);
+
+/** Default phase name for flat `init` and `append` to an empty list; imported foreign plans land in it too. */
+export const DEFAULT_INIT_PHASE = "Tasks";
 
 function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	// Models routinely flatten the single-phase init into `{op:"init", items:[...]}`
@@ -360,13 +400,10 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	// `list: [{phase, items}]`. Accept that shape by synthesizing a one-phase list
 	// so a common, recoverable mistake isn't a hard error. Models also fill unused
 	// params with `[]`, so an empty `list` must not shadow non-empty `items`.
-	const flat =
-		entry.items && entry.items.length > 0
-			? [{ phase: entry.phase, kind: entry.kind, items: entry.items }]
-			: undefined;
+	const flat = entry.items && entry.items.length > 0 ? [{ phase: entry.phase, items: entry.items }] : undefined;
 	const list = entry.list?.length ? entry.list : (flat ?? entry.list);
 	if (!list) {
-		errors.push("Missing list for init operation");
+		errors.push(`Missing list for init operation; ${INIT_SHAPE_HINT}`);
 		return [];
 	}
 	// An empty phase name cannot be explicitly targeted, so it gets the default.
@@ -376,6 +413,7 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	const seenPhases = new Set<string>();
 	const seenTasks = new Set<string>();
 	for (const listEntry of list) {
+		if (rejectNonTextTasks(listEntry.items, errors)) continue;
 		const name = listEntry.phase || DEFAULT_INIT_PHASE;
 		if (seenPhases.has(name)) {
 			errors.push(`Duplicate phase "${name}" in init list`);
@@ -389,7 +427,7 @@ function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 			seenTasks.add(content);
 			tasks.push({ content, status: "pending" });
 		}
-		phases.push({ name, ...(listEntry.kind !== undefined ? { kind: listEntry.kind } : {}), tasks });
+		phases.push({ name, tasks });
 	}
 	return phases;
 }
@@ -403,6 +441,7 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 		errors.push("Missing items for append operation");
 		return phases;
 	}
+	if (rejectNonTextTasks(entry.items, errors)) return phases;
 
 	// Validate the whole batch before mutating so a failing op reports every
 	// duplicate and leaves nothing half-applied.
@@ -424,10 +463,8 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 		DEFAULT_INIT_PHASE;
 	let phase = findPhaseByName(phases, name);
 	if (!phase) {
-		phase = { name, ...(entry.kind !== undefined ? { kind: entry.kind } : {}), tasks: [] };
+		phase = { name, tasks: [] };
 		phases.push(phase);
-	} else if (entry.kind !== undefined) {
-		phase.kind = entry.kind;
 	}
 
 	for (const content of entry.items) {
@@ -437,7 +474,7 @@ function appendItems(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 }
 
 function removeTasks(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
-	const contents = todoTaskTargets(phases, entry.task);
+	const contents = namedTaskContents(phases, entry);
 	if (contents.length > 0) {
 		for (const hit of resolveTasksOrError(phases, contents, errors)) {
 			hit.phase.tasks = hit.phase.tasks.filter(candidate => candidate !== hit.task);
@@ -450,9 +487,7 @@ function removeTasks(phases: TodoPhase[], entry: TodoOpEntryValue, errors: strin
 		phase.tasks = [];
 		return phases;
 	}
-	for (const phase of phases) {
-		phase.tasks = [];
-	}
+	errors.push("rm needs a task, items or a phase");
 	return phases;
 }
 
@@ -468,15 +503,10 @@ function applyEntry(phases: TodoPhase[], entry: TodoOpEntryValue, errors: string
 			}
 			const hit = resolveTaskOrError(phases, contents[0], errors);
 			if (!hit) return phases;
-			// Starting a passive task changes only that task: it is outside the
-			// automatic pointer, so it neither steals the continuing in_progress
-			// task nor is demoted by a later start in a continuing phase.
-			if (isContinuingPhase(hit.phase)) {
-				for (const phase of continuingPhases(phases)) {
-					for (const candidate of phase.tasks) {
-						if (candidate.status === "in_progress" && candidate !== hit.task) {
-							candidate.status = "pending";
-						}
+			for (const phase of phases) {
+				for (const candidate of phase.tasks) {
+					if (candidate.status === "in_progress" && candidate !== hit.task) {
+						candidate.status = "pending";
 					}
 				}
 			}
@@ -531,6 +561,15 @@ function inferTodoOp(args: Record<string, unknown>, hasExistingPhases: boolean):
  * for a normal model retry.
  */
 function resolveTodoParams(raw: unknown, hasExistingPhases: boolean): TodoOpEntryValue | string {
+	// Undeclared keys are otherwise dropped silently, so `{op:"init", tasks:[...]}`
+	// would fail as "missing list" without telling the model which key was wrong.
+	if (isRecord(raw) && (raw.op === "init" || raw.op === "append")) {
+		const unknown = Object.keys(raw).filter(key => !TODO_FIELDS.has(key));
+		if (unknown.length > 0) {
+			const names = unknown.map(key => `"${key}"`).join(", ");
+			return `Invalid todo arguments: unknown field ${names}; ${raw.op === "init" ? INIT_SHAPE_HINT : 'append wants items: ["task", ...] and optional phase'}`;
+		}
+	}
 	const direct = todoSchema(raw);
 	if (!(direct instanceof type.errors)) return direct;
 	if (isRecord(raw) && raw.op === undefined) {
@@ -575,6 +614,8 @@ const STATUS_TO_MARKER: Record<TodoStatus, string> = {
 	abandoned: "-",
 };
 
+const TODO_CONTINUATION_INDENT = "  ";
+
 export function resolveTodoMarkdownPath(input: string, cwd: string): string {
 	const raw = normalizePathLikeInput(input) || "TODO.md";
 	return resolveToCwd(raw, cwd);
@@ -586,13 +627,15 @@ export function phasesToMarkdown(phases: TodoPhase[]): string {
 	const out: string[] = [];
 	for (let i = 0; i < phases.length; i++) {
 		if (i > 0) out.push("");
-		// Passive is the only kind worth persisting (absent means continuing), so
-		// the marker rides in a trailing HTML comment: invisible in rendered
-		// markdown and unambiguous to parse back, exactly like the blocker note.
-		const kindNote = phases[i].kind === "passive" ? " <!-- kind: passive -->" : "";
-		out.push(`# ${phases[i].name}${kindNote}`);
+		out.push(`# ${phases[i].name}`);
 		for (const task of phases[i].tasks) {
-			out.push(`- [${STATUS_TO_MARKER[task.status]}] ${task.content}`);
+			const [firstLine, ...continuations] = task.content.split("\n");
+			out.push(`- [${STATUS_TO_MARKER[task.status]}] ${firstLine}`);
+			for (const line of continuations) {
+				// Escape heading/list prefixes and mark blank lines that belong to the task.
+				const escaped = line.replace(/^(\s*)(?=[#*+\\-]|$)/, "$1\\");
+				out.push(`${TODO_CONTINUATION_INDENT}${escaped}`);
+			}
 		}
 	}
 	return `${out.join("\n")}\n`;
@@ -609,6 +652,10 @@ const MARKER_TO_STATUS: Record<string, TodoStatus> = {
 	"~": "abandoned",
 };
 
+const TODO_HEADING_PATTERN = /^#{1,6}\s+(.+?)\s*$/;
+// Some editors and Markdown serializers escape the checkbox brackets.
+const TODO_CHECKBOX_PATTERN = /^[-*+]\s*\\?\[(.?)\\?\](?:\s(.*))?$/s;
+
 /** Parse a Markdown checklist back into todo phases. */
 export function markdownToPhases(md: string): { phases: TodoPhase[]; errors: string[] } {
 	const errors: string[] = [];
@@ -622,55 +669,53 @@ export function markdownToPhases(md: string): { phases: TodoPhase[]; errors: str
 		const trimmed = raw.trim();
 		if (!trimmed) continue;
 
-		const headingMatch = /^#{1,6}\s+(.+?)\s*$/.exec(trimmed);
+		const headingMatch = TODO_HEADING_PATTERN.exec(trimmed);
 		if (headingMatch) {
-			// Recover a phase's kind from its trailing HTML comment (see
-			// phasesToMarkdown). A comment that is not the kind marker stays part of
-			// the name, exactly as before kinds existed.
-			const phaseAttribute = /^(.*?)\s*<!--\s*kind:\s*(continuing|passive)\s*-->\s*$/.exec(headingMatch[1]);
-			const name = (phaseAttribute?.[1] ?? headingMatch[1]).trim();
-			const kind = phaseAttribute?.[2] as TodoPhaseKind | undefined;
-			currentPhase = { name, ...(kind !== undefined ? { kind } : {}), tasks: [] };
+			currentPhase = { name: headingMatch[1].trim(), tasks: [] };
 			phases.push(currentPhase);
 			continue;
 		}
 
-		// Tolerate backslash-escaped brackets (`- \[x\]`): some editors and
-		// markdown serializers escape `[` (and `]`) when round-tripping, yet the
-		// line still renders as a normal `[x]` checkbox. Accept either form.
-		const taskMatch = /^[-*+]\s*\\?\[(.?)\\?\]\s+(.+?)\s*$/.exec(trimmed);
-		if (taskMatch) {
-			if (!currentPhase) {
-				currentPhase = { name: "Todos", tasks: [] };
-				phases.push(currentPhase);
-			}
-			const marker = taskMatch[1];
-			const status = MARKER_TO_STATUS[marker];
-			if (!status) {
-				errors.push(`Line ${lineNum + 1}: unknown status marker "[${marker}]" (use [ ], [x], [/], [-])`);
-				continue;
-			}
-			currentPhase.tasks.push({ content: taskMatch[2].trim(), status });
+		const taskMatch = TODO_CHECKBOX_PATTERN.exec(raw.trimStart());
+		const taskLine = lineNum + 1;
+		if (!taskMatch) {
+			errors.push(`Line ${taskLine}: unrecognized syntax "${trimmed}"`);
 			continue;
 		}
 
-		errors.push(`Line ${lineNum + 1}: unrecognized syntax "${trimmed}"`);
+		const contentLines = [taskMatch[2] ?? ""];
+		while (lines[lineNum + 1]?.startsWith(TODO_CONTINUATION_INDENT)) {
+			const line = lines[lineNum + 1].slice(TODO_CONTINUATION_INDENT.length);
+			// Preserve blank separators and indented headings and checkboxes.
+			const trimmedLine = line.trim();
+			if (!trimmedLine || TODO_HEADING_PATTERN.test(trimmedLine) || TODO_CHECKBOX_PATTERN.test(trimmedLine)) break;
+			contentLines.push(line.replace(/^(\s*)\\(?=[#*+\\-]|$)/, "$1"));
+			lineNum++;
+		}
+		const content = contentLines.length === 1 ? contentLines[0].trim() : contentLines.join("\n");
+		if (!content) {
+			errors.push(`Line ${taskLine}: unrecognized syntax "${trimmed}"`);
+			continue;
+		}
+		if (!currentPhase) {
+			currentPhase = { name: "Todos", tasks: [] };
+			phases.push(currentPhase);
+		}
+		const marker = taskMatch[1];
+		const status = MARKER_TO_STATUS[marker];
+		if (!status) {
+			errors.push(`Line ${taskLine}: unknown status marker "[${marker}]" (use [ ], [x], [/], [-])`);
+			continue;
+		}
+		currentPhase.tasks.push({ content, status });
 	}
 
 	normalizeInProgressTask(phases);
 	return { phases, errors };
 }
 
-/**
- * Display-only phase name: `Reference (passive)`. Passive is the sole kind the
- * model or the human needs to see spelled out; absent/continuing stays bare so
- * the default surface is byte-identical to before kinds existed.
- */
-function phaseLabel(phase: Pick<TodoPhase, "name" | "kind">): string {
-	return phase.kind === "passive" ? `${phase.name} (passive)` : phase.name;
-}
-
-function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false): string {
+/** The model-facing summary of a todo list (remaining items, then progress); imported foreign plans reuse it. */
+export function formatTodoSummary(phases: TodoPhase[], errors: string[], readOnly = false): string {
 	const tasks = phases.flatMap(phase => phase.tasks);
 	if (tasks.length === 0) {
 		if (errors.length > 0) return `Errors: ${errors.join("; ")}`;
@@ -679,15 +724,18 @@ function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false):
 
 	const remainingByPhase = phases
 		.map(phase => ({
-			name: phaseLabel(phase),
+			name: phase.name,
 			tasks: phase.tasks.filter(task => task.status === "pending" || task.status === "in_progress"),
 		}))
 		.filter(phase => phase.tasks.length > 0);
 	const remainingTasks = remainingByPhase.flatMap(phase => phase.tasks.map(task => ({ ...task, phase: phase.name })));
 
-	let currentIdx = phases.findIndex(phase =>
-		phase.tasks.some(task => task.status === "pending" || task.status === "in_progress"),
-	);
+	// The active phase holds the in-progress task (`start` can pick one in any phase); without one, the earliest
+	// phase with open work.
+	let currentIdx = phases.findIndex(phase => phase.tasks.some(task => task.status === "in_progress"));
+	if (currentIdx === -1) {
+		currentIdx = phases.findIndex(phase => phase.tasks.some(task => task.status === "pending"));
+	}
 	if (currentIdx === -1) currentIdx = phases.length - 1;
 	const current = phases[currentIdx];
 	const done = current.tasks.filter(task => task.status === "completed" || task.status === "abandoned").length;
@@ -704,8 +752,7 @@ function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false):
 	}
 	// Closed = completed + abandoned, mirroring the per-phase `done` count.
 	const closedAll = tasks.filter(task => task.status === "completed" || task.status === "abandoned").length;
-	// The active phase is the EARLIEST one still holding open work, so the
-	// in-progress pointer can sit in a phase whose successors already have
+	// The in-progress pointer can sit in a phase whose successors already have
 	// completed tasks. Detect that "worked ahead" case to explain the
 	// otherwise-surprising backward pointer instead of letting it read as a
 	// completed task reverting to pending.
@@ -715,15 +762,14 @@ function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false):
 	);
 	lines.push(`Overall: ${closedAll}/${tasks.length} done, ${remainingTasks.length} open.`);
 	lines.push(
-		`Active phase ${currentIdx + 1}/${phases.length} "${phaseLabel(current)}" (${done}/${current.tasks.length})${
+		`Active phase ${currentIdx + 1}/${phases.length} "${current.name}" (${done}/${current.tasks.length})${
 			workedAhead
-				? " — earliest phase with open tasks; the in-progress pointer auto-advances to the earliest open task on each completion, so it can sit behind out-of-order work (nothing was un-completed)."
+				? " — the in-progress pointer auto-advances to the earliest open task on each completion, so it can sit behind out-of-order work (nothing was un-completed)."
 				: "."
 		}`,
 	);
 	for (const phase of phases) {
-		const phaseLabel = phase.kind === "passive" ? `${phase.name} (passive)` : phase.name;
-		lines.push(`  ${phaseLabel}:`);
+		lines.push(`  ${phase.name}:`);
 		for (const task of phase.tasks) {
 			const checkbox = task.status === "completed" ? "[X]" : "[ ]";
 			const tag = task.status === "in_progress" ? " (in progress)" : task.status === "abandoned" ? " (dropped)" : "";
@@ -737,14 +783,17 @@ function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false):
 // Tool Class
 // =============================================================================
 
-export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails> {
+export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, FileTouchingTool {
 	readonly name = "todo";
 	readonly approval = "read" as const;
+	/** Touches no file: later edits and reads need not wait for it. */
+	touchedFiles(): readonly string[] {
+		return [];
+	}
 	readonly label = "Todo";
 	readonly summary = "Write a structured todo list to track progress within a session";
 	readonly description: string;
 	readonly parameters = todoSchema;
-	readonly concurrency = "exclusive";
 	readonly strict = true;
 	// Raw args reach execute() on schema failure; resolveTodoParams re-validates
 	// and repairs the one recoverable shape (missing `op`, unambiguous payload).
@@ -758,10 +807,16 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails> {
 	async execute(
 		_toolCallId: string,
 		params: TodoParams,
-		_signal?: AbortSignal,
+		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<TodoToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<TodoToolDetails>> {
+		// After every earlier call of the batch: each todo call rewrites the list the one before it left, and a
+		// backend's `apply` sees the work the calls before it did (a `done` after the command that finished it).
+		// It touches no file, so only later calls that follow every earlier call wait for it: this holds no other
+		// call up.
+		const earlier = earlierCalls(context, signal, everyCall);
+		if (earlier) await earlier;
 		const previousPhases = clonePhases(this.session.getTodoPhases?.() ?? []);
 		const storage = this.session.getSessionFile() ? "session" : "memory";
 		const resolved = resolveTodoParams(params, previousPhases.length > 0);
@@ -779,18 +834,34 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails> {
 		const { phases: updated, errors } = readOnly
 			? { phases: previousPhases, errors: [] as string[] }
 			: applyParams(clonePhases(previousPhases), entry);
+		let current = previousPhases;
+		let uncommitted: TodoToolDetails["uncommitted"];
+		if (op !== "view" && errors.length === 0) {
+			const commit = () => this.session.setTodoPhases?.(updated);
+			const asked = this.session.applyTodoChange?.({ op, previous: previousPhases, next: updated }, commit, signal);
+			if (!asked) commit();
+			else {
+				// A decider that commits does so before returning, so awaiting a plain result adds no delay to the commit.
+				const outcome = await asked;
+				if (outcome.kind !== "committed") {
+					errors.push(outcome.message);
+					uncommitted = outcome.kind;
+					current = clonePhases(this.session.getTodoPhases?.() ?? []);
+				}
+			}
+		}
 		// A batch with any error is discarded wholesale: persisting a
 		// half-applied batch makes the natural retry hit "already exists" for
-		// the ops that did land. State and rendered summary stay at previous.
+		// the ops that did land. State and rendered summary stay as they are.
 		const failed = errors.length > 0;
-		const effective = failed ? previousPhases : updated;
+		const effective = failed ? current : updated;
 		const completedTasks = readOnly || failed ? [] : getCompletionTransitions(previousPhases, updated);
-		if (!readOnly && !failed) this.session.setTodoPhases?.(updated);
 		const details: TodoToolDetails = { op, phases: effective, storage };
+		if (uncommitted) details.uncommitted = uncommitted;
 		if (completedTasks.length > 0) details.completedTasks = completedTasks;
 
 		return {
-			content: [{ type: "text", text: formatSummary(effective, errors, readOnly) }],
+			content: [{ type: "text", text: formatTodoSummary(effective, errors, readOnly) }],
 			details,
 			isError: errors.length > 0 ? true : undefined,
 		};

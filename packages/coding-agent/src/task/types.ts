@@ -1,25 +1,13 @@
-import type { AgentSource } from "@oh-my-pi/pi-tui/tools/task";
-export {
-	TASK_SUBAGENT_PROGRESS_CHANNEL,
-	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
-} from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-export type {
-	SubagentProgressPayload,
-	SubagentLifecyclePayload,
-} from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+import type { AgentSource } from "./task-details";
+export { TASK_SUBAGENT_PROGRESS_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "./session-observer-registry";
+export type { SubagentProgressPayload, SubagentLifecyclePayload, SubagentRunEnd } from "./session-observer-registry";
 import { type BaseType, type FluentType, type } from "@oh-my-pi/omptype";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 
+import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { AgentSessionEvent } from "../session/agent-session";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentCompactionPolicy } from "./agent-compaction";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import type { NamedLoadSet } from "./tool-load-spec";
-
-/** Durable automation-authoring grant carried by a root AgentDefinition. Independent from `spawns`. */
-export interface AutomationAuthorPolicy {
-	allowedAgents: string[] | "*";
-	jurisdiction: "descendants" | "scope";
-}
 
 const parseNumber = (value: string | undefined, defaultValue: number): number => {
 	if (value) {
@@ -303,30 +291,30 @@ export interface AgentDefinition {
 	description: string;
 	systemPrompt: string;
 	tools?: string[];
-	toolLoad?: NamedLoadSet;
-	mcps?: string[];
-	mcpLoad?: NamedLoadSet;
 	spawns?: string[] | "*";
-	/** Root-only durable authoring grant. Absent means no `automation_author` authority. */
-	automationAuthor?: AutomationAuthorPolicy;
-
+	/**
+	 * MCP servers (names as configured) whose tools, instructions and resources spawned sessions see,
+	 * narrowed by the spawner's own. Absent = every server the spawner sees; empty = none.
+	 */
+	mcp?: string[];
 	model?: string[];
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** Service tier the user tagged on a model mention (`^model:fast`); outranks `task.agentServiceTierOverrides`. */
+	serviceTier?: ServiceTierInheritSettingValue;
 	output?: unknown;
 	blocking?: boolean;
-	/** Omit this definition from ambient agent rosters while preserving exact-name resolution. */
-	hide?: boolean;
-	/** `true` = task spawns keep the `yield` tool and this agent's `output` schema even when `task.structured` is off. */
+	/** `true` = task spawns keep this agent's `output` schema, and with it the `yield` tool, even when `task.structured` is off. */
 	structured?: boolean;
 	autoloadSkills?: string[];
 	/**
-	 * Rules this profile always applies, in declared order. Present (even empty) means the
-	 * profile owns its always-apply set and rule `agents` globs are not consulted; absent
-	 * keeps the legacy `agents`-scoped bucketing.
+	 * Allowlist of parent skills this agent's subagents receive: exact names or `Bun.Glob` patterns, matched like
+	 * `skills.includeSkills`. Absent = every parent skill; empty = none. `autoloadSkills` load regardless, unlisted.
 	 */
-	rules?: string[];
+	skills?: string[];
 	/** When `false`, the agent's `read` tool returns verbatim file content instead of structural summaries. */
 	readSummarize?: boolean;
+	/** When `false`, spawned sessions get no memory recall, memory tools, or autolearn, so they neither read nor write the memory bank. */
+	memory?: boolean;
 	/** Prewalk hand-off for the spawned session: `true` = switch to the default prewalk target at the first edit/write, string = custom target model pattern. */
 	prewalk?: boolean | string;
 	/** Advisor for spawned sessions of this agent: `true` = advise with the default advisor-role model, string = advise with that model pattern (optional `:level` suffix). Absent/`false` = no advisor. */

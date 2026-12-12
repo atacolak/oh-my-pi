@@ -11,48 +11,24 @@
  */
 
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import type { SessionEntry } from "../session/session-entries";
+import { type SessionEntry, type SessionHeader, TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../session/session-entries";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
 
-export interface ReadonlySessionManagerLike {
-	getEntries(): SessionEntry[];
-	/** Active root→leaf path. Prefer this over getEntries(), which includes abandoned branches. */
-	getBranch?: (fromId?: string) => SessionEntry[];
-}
-
-/** Latest `/clear` marker on the active branch, if any. */
-export function latestResetBoundaryId(sessionManager: ReadonlySessionManagerLike): string | undefined {
-	const branch = sessionManager.getBranch?.() ?? sessionManager.getEntries();
-	let id: string | undefined;
-	for (const entry of branch) {
-		if (entry?.type === "reset_boundary") id = entry.id;
-	}
-	return id;
+/** Finds the first retainable entry, skipping the transcript copied into this `/tan` fork. */
+export function retentionStart(entries: readonly SessionEntry[], header?: SessionHeader | null): number {
+	if (!header?.parentSession) return 0;
+	return (
+		entries.findLastIndex(
+			entry =>
+				entry.type === "custom" && entry.customType === TAN_FORK_BOUNDARY_CUSTOM_TYPE && entry.data === header.id,
+		) + 1
+	);
 }
 
 /**
- * Retention document overlay for a live conversation. `/clear` keeps the
- * persisted session id, so post-reset retains use `sessionId:resetId` until
- * a later identity change. Resume reconstructs the same overlay from the
- * persisted reset boundary.
- */
-export function hindsightDocumentIdForSession(
-	persistedSessionId: string | undefined,
-	sessionManager: ReadonlySessionManagerLike,
-): string | undefined {
-	if (!persistedSessionId) return undefined;
-	const resetId = latestResetBoundaryId(sessionManager);
-	return resetId ? `${persistedSessionId}:${resetId}` : undefined;
-}
-
-/**
- * Walk the active branch (root→leaf) top-to-bottom. `getEntries()` includes
- * abandoned `/tree` suffixes; using `getBranch()` keeps retain transcripts and
- * prefix-cache keys aligned with the conversation the user is actually in.
+ * Walk session entries top-to-bottom, returning a flat user/assistant list.
  *
  * Implementation choices:
- * - Start after the latest `reset_boundary` (`/clear`). Pre-clear history stays
- *   on disk but is not part of the live conversation Hindsight should retain.
  * - Skip entries whose type isn't `"message"` (compaction, branch_summary,
  *   custom_message, tool exec records, ...). Those don't represent a
  *   conversational turn, only the LLM's plain-text utterances do.
@@ -63,21 +39,12 @@ export function hindsightDocumentIdForSession(
  *   toolCall blocks are intentionally dropped: the user never saw them, so
  *   retaining them would prime recall on internal monologue.
  */
-export function countRetainableUserTurns(sessionManager: ReadonlySessionManagerLike): number {
-	return extractMessages(sessionManager).filter(message => message.role === "user").length;
-}
-
-export function extractMessages(sessionManager: ReadonlySessionManagerLike): HindsightMessage[] {
+export function extractMessages(entries: readonly SessionEntry[], start = 0): HindsightMessage[] {
 	const messages: HindsightMessage[] = [];
-	const branch = sessionManager.getBranch?.() ?? sessionManager.getEntries();
-	let start = 0;
-	for (let i = 0; i < branch.length; i++) {
-		if (branch[i]?.type === "reset_boundary") start = i + 1;
-	}
 
-	for (let i = start; i < branch.length; i++) {
-		const entry = branch[i];
-		if (entry === undefined || entry.type !== "message") continue;
+	for (let i = start; i < entries.length; i++) {
+		const entry = entries[i]!;
+		if (entry.type !== "message") continue;
 		const msg = entry.message;
 		const role = msg.role;
 		if (role !== "user" && role !== "assistant") continue;
@@ -91,13 +58,14 @@ export function extractMessages(sessionManager: ReadonlySessionManagerLike): Hin
 }
 
 /**
- * Count user turns exactly as `extractMessages(sessionManager).filter(m => m.role === "user").length`,
+ * Count user turns exactly as `extractMessages(entries, start).filter(m => m.role === "user").length`,
  * without extracting assistant text or allocating the message list. Not memoized: messages may be
  * rewritten in place (e.g. image stripping), so each call re-inspects current content.
  */
-export function countUserTurns(sessionManager: ReadonlySessionManagerLike): number {
+export function countUserTurns(entries: readonly SessionEntry[], start = 0): number {
 	let count = 0;
-	for (const entry of sessionManager.getEntries()) {
+	for (let i = start; i < entries.length; i++) {
+		const entry = entries[i]!;
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
 		if (hasSubstantiveContent(extractUserText(entry.message))) count++;
 	}

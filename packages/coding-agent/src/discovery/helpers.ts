@@ -399,8 +399,9 @@ export function parseAgentFields(rawFrontmatter: Record<string, unknown>): Parse
 	const names = (value: unknown): string[] => [
 		...new Set((parseArrayOrCSV(value) ?? []).map(name => name.trim()).filter(Boolean)),
 	];
-	const autoloadSkills = names(frontmatter.autoloadSkills);
-	const eager = [...new Set([...autoloadSkills, ...names(skillFields?.eager)])];
+	const autoloadNames = names(frontmatter.autoloadSkills);
+	const autoloadSkills = autoloadNames.length > 0 ? autoloadNames : undefined;
+	const eager = [...new Set([...autoloadNames, ...names(skillFields?.eager)])];
 	const skills: SkillLoadPolicy | undefined = skillFields
 		? {
 				eager,

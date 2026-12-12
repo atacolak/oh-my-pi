@@ -48,6 +48,7 @@ import {
 	isSessionLeaseHeld,
 	SessionReservationBusyError,
 	SessionReservationUnavailableError,
+	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	getConfigRootDir,
@@ -664,6 +665,25 @@ describe("native session identity catalog", () => {
 		await expect(resolveSessionIdentity("before-rename")).rejects.toBeInstanceOf(SessionIdentityNotFoundError);
 		expect((await resolveSessionIdentity(created.id)).actorHandle).toBe("after-rename");
 		expect((await resolveSessionIdentity("after-rename")).sessionId).toBe(created.id);
+	});
+
+	it("keeps a named session uniquely addressable when a competing writer continues under a new UUID", async () => {
+		const parent = await create("games");
+		await parent.manager.close();
+		const writer = await SessionManager.open(parent.file, path.dirname(parent.file));
+		managers.push(writer);
+		const lease = tryAcquireSessionLease(parent.id);
+		if (!lease) throw new Error("fixture could not reserve the original journal");
+		try {
+			writer.appendMessage({ role: "user", content: "continue here", timestamp: 1 });
+			await writer.rewriteEntries();
+			expect(writer.getHeader()?.continuationOf).toBe(parent.id);
+			expect((await resolveSessionIdentity("GAMES")).sessionId).toBe(parent.id);
+			expect((await resolveSessionIdentity(writer.getSessionId())).actorHandle).toBeNull();
+			expect(writer.getBranch().some(entry => entry.type === "message" && entry.message.role === "user")).toBe(true);
+		} finally {
+			lease.release();
+		}
 	});
 
 	it("strips exclusive identity entries from forks", async () => {

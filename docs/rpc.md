@@ -187,6 +187,19 @@ Important edge behavior from runtime:
 - `{ id?, type: "cancel_subagent", subagentId: string }`
 - `{ id?, type: "steer_subagent", subagentId: string, message: string }`
 
+### Agent mail
+
+Mail is deposited and read; no command here wakes, steers, queues or starts peer input.
+
+- `{ id?, type: "agent_mail_post_consented", to: string, message: string, threadId?: string, replyTo?: string }` — post from the connected, mail-enabled sender with existing recipient consent. No wire argument can authorize a send or open the terminal review dialog. Never fall back to a pre-consent command.
+- `{ id?, type: "agent_mail_restrict", peer: string, rule: "block" | "reset" }` — block future mail or reset to default deny. The authenticated recipient attachment is scoped to that session; it cannot grant permission through this command.
+- `{ id?, type: "agent_mail_list", threadId?: string, limit?: number, folder?: "inbox" | "requests", before?: string }` — deliberate bounded read, newest last; `requests` is historical only.
+- Internal live handshake: `agent_mail_policy` reads one rule and its revision for an exact journal and boot without transmitting the message. `agent_mail_deliver_consented` verifies the exact envelope through `agent_mail_verify_send`, then checks current recipient policy at storage. Offline storage uses the same policy under the journal lease without waking an owner.
+
+An accepted send receipt is `{ messageId, threadId, admission: "stored", recipient, target }` with `target.bootId` `null` only for offline journal storage. It reports durable journal admission, not a read or a run, and carries no busy flag. `status: "unknown"` means the outcome is unproved; do not automatically resend.
+
+`agent_mail_list` returns `{ messages, total, truncated, nextBefore? }`. `total` counts all matches for the folder/thread and is stable across pages; `truncated` means older matches remain before the returned page; when `nextBefore` is present, pass it as `before` with the same folder/thread. Records keep historical `delivery`/`admission` values for old journals, and a missing `folder` means inbox.
+
 ### Model
 
 - `{ id?, type: "set_model", provider: string, modelId: string }`

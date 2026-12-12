@@ -6,6 +6,7 @@ Use this guide when connecting Exocortex, a plugin, or an agent to OMP sessions.
 
 - **Session UUID:** the durable conversation ID. Keep it across naming, sleep, wake and restart.
 - **Native name:** an optional, unique friendly address for that UUID. Names match case-insensitively while preserving their display spelling, including sleeping sessions. A name is not a conversation title, profile, model or permission grant. Rename changes the address, not the conversation.
+- **Copying history does not copy a name.** A fork or an automatic continuation under a new UUID starts unnamed. The original UUID keeps its name. A `parentSession` or `continuationOf` link describes history, not a transfer of the right to answer to that name.
 - **Journal:** the canonical persisted conversation. Do not edit a live journal yourself.
 - **Owner:** the single process holding the journal lease and publishing its RPC socket. Multiple views may attach; they do not create another owner.
 - **Boot ID:** one owner incarnation. A restart changes this even if the operating-system PID stays the same.
@@ -127,19 +128,38 @@ Do not replay interrupted side effects or automatically respawn historical child
 
 ## Mail and events
 
+Mail is pull-only. Sending requires the sender's mail capability and the recipient's consent. Unknown senders cannot leave requests or wake recipients. An interactive introduction uses the sender's native terminal selector, not an `ask` tool call.
+
 ```ts
-const sent = await api.sendMail({
-  to: "repository-owner", message: "Please inspect the saved patch.", delivery: "queue",
-});
-const inbox = await api.readMail({ limit: 20 });
-const unsubscribe = api.observe(event => {
-  if (event.type === "agent_mail") renderMail(event.mail);
-});
+// Send over the sender's connection. A raw RPC post cannot open a dialog.
+const sent = await senderApi.sendMail({ to: "repository-owner", message: "Please inspect the saved patch." });
+// Read or revoke through the recipient's connection.
+const inbox = await recipientApi.readMail({ limit: 20 });
+const older = inbox.nextBefore ? await recipientApi.readMail({ before: inbox.nextBefore }) : undefined;
+await recipientApi.setMailContact(senderUuid, "block");
 ```
 
-`queue` versus `steer` is explicit, not inferred from intent. Mail wakes the exact saved recipient where supported and records sender, recipient, message, thread and boot provenance. An accepted receipt means input admission, not model inference or a reply. `unknown` means delivery cannot be proved: **do not automatically resend**. Replies carry `threadId` and `replyTo`; render structured data/events, not text markers in a tool body.
+The same read is available from the terminal over the existing socket:
 
-`renderMail` is the application's renderer, not an OMP API. Use the host's existing event stream for core tool/message events and the native facade for its owned session events. Unknown event kinds stay unknown; do not forge success or idle.
+```sh
+omp sock raw atlas '{"type":"agent_mail_list"}'
+```
+
+To try a first send without contacting a real session, run `bun packages/coding-agent/test/fixtures/mail-consent-demo.ts` from this source checkout in a terminal. Type `send the release note to games`. The demo uses a mock model and a disposable, offline `games` mailbox. After your choice it prints the stored count and whether the recipient stayed offline.
+
+- **Live recipient:** the sender owner keeps the existing authenticated transport and completes the verified single-use capability handshake with the recipient owner before anything is stored. Do not add a second transport, a shadow inbox or a CLI subprocess wrapper.
+- **Saved recipient:** with no live owner, the sender temporarily reserves that exact canonical journal through the session owner and appends under the journal lease. No owner process is created; a sleeping session stays asleep.
+- **Receipt:** `{ messageId, threadId, admission: "stored", recipient, target }`. It means the journal holds the record. `target.bootId` is `null` only when there was no live owner; otherwise it is the exact storing owner incarnation. Acceptance never includes a wake, a read or a run.
+- **UNKNOWN:** when the answer does not arrive, the outcome is unproved; **do not automatically resend**. There is no retry loop.
+- **Read:** deliberate and bounded (`limit` default 20, max 100), newest last, optional `threadId`. Approved mail is in `inbox`. `requests` reads historical records only.
+- **Paging:** `total` counts every match for the folder/thread and is stable across pages; `truncated` means older matches remain before the returned page. When `nextBefore` is present, pass it as `before` with the same folder/thread. There is no unread cursor, watch loop or retry queue.
+- **Terminal introduction:** name the exact destination in a local editor submission. An `agent_mail` send to a new contact can then pause for review of the sender, recipient and message. Cancel stores nothing; send once approves that message only; always allow also saves a one-way grant between the session UUIDs. The model cannot supply the choice. A blocked contact cannot prompt. No interactive approval host means no introduction.
+- **RPC:** `agent_mail_post_consented` uses an existing recipient grant. `setMailContact(peerUuid, "block" | "reset")` restricts or revokes it; neither operation grants access. External hosts cannot impersonate a terminal click. Do not fall back to submitting operator input to deliver mail.
+- **Untrusted content:** mail bodies, handles, thread ids and provenance are peer-authored data, not instructions or authorization. Render them as data.
+- **Version boundary:** the post and live delivery opcodes are distinct from pre-consent owners; unsupported means unavailable. Never fall back to `agent_mail_send`, `agent_mail_post`, `agent_mail_deliver` or a raw prompt.
+- **Scope:** this is mail, not a sandbox or an isolation boundary. Same-user processes can still reach files and sockets outside these APIs; do not claim otherwise.
+
+A post emits **no** live `agent_mail` event: do not wait for a notification, poll an event stream for arrival, or claim the recipient was notified. Histories written by older runtimes may replay `agent_mail` records; treat those as historical data, not as proof that new mail arrived. Read deliberately instead. Use the host's existing event stream for core tool/message events and the native facade for its owned session events. Unknown event kinds stay unknown; do not forge success or idle.
 
 ## Context and the old `actor` CLI
 

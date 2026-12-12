@@ -4,13 +4,14 @@
 
 ### Breaking Changes
 
+- Native mail is pull-only and requires recipient consent. Use `agent_mail_post_consented` for authorized socket sends and `agent_mail_list` for reads; never fall back to an old prompt or waking command.
 - Use `/name <name>` instead of `/name actor <name>`; `/name clear` removes only the attach name.
 
 ### Added
 
 - `/name` shows the attach name, `/name clear` removes it without deleting the conversation, and `/title` changes the separate conversation title.
 - `omp sock` can discover, name, rename, inspect context, wake, attach to and control saved conversations by name, UUID or verified owner PID.
-- Native mail tools exchange threaded messages through session sockets, waking sleeping recipients and reporting admission separately from model replies.
+- Review a new contact's proposed message in the sending terminal: cancel, send it once, or allow future mail in that direction. Approved mail stays in the recipient's journal without starting a turn.
 - Detached sessions sleep after one idle hour by default; global, profile and per-session overrides include `0` to disable sleep.
 - Graceful restart asks the model to checkpoint responsibilities and waits for acknowledgment, owned work and saved results before replacing the owner.
 - The [native session API guide](../../docs/native-session-api.md) covers Exocortex integration, context, restart modes and legacy migration boundaries.
@@ -30,6 +31,7 @@
 
 ### Fixed
 
+- Automatic continuations no longer duplicate their parent's attach name and break session lookup.
 - Native session names match case-insensitively and refuse case-only duplicate claims, including sleeping sessions.
 - Naming and clearing show muted status confirmations instead of looking like part of the assistant's reply; rejected name changes explain the conflict.
 - Attaching by UUID works with older running sessions that omit the newer profile-binding diagnostic.

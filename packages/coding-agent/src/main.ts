@@ -153,6 +153,8 @@ import {
 } from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
 import type { SessionHeader } from "./session/session-entries";
+import { withMailApprovalContext } from "./session/mail-approval-context";
+import type { AgentMailApproval, AgentMailApprovalRequest } from "./session/session-mail";
 import {
 	findSessionContinuation,
 	type PickerListing,
@@ -480,8 +482,15 @@ export async function submitInteractiveInput(
 		| "optimisticSkillMessagePending"
 		| "restoreDroppedPrompt"
 	> &
-		Partial<Pick<InteractiveMode, "loopPrompt" | "pauseLoop">>,
-	session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage" | "resume" | "isStreaming">,
+		Partial<Pick<InteractiveMode, "loopPrompt" | "pauseLoop">> & {
+			/** Only a real local TUI supplies this; other callers leave mail approval unavailable. */
+			requestMailSendApproval?(
+				request: AgentMailApprovalRequest,
+				signal?: AbortSignal,
+			): Promise<AgentMailApproval>;
+		},
+	session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage" | "resume" | "isStreaming"> &
+		Partial<Pick<AgentSession, "sessionId">>,
 	input: SubmittedUserInput,
 ): Promise<void> {
 	if (input.cancelled) {
@@ -541,11 +550,25 @@ export async function submitInteractiveInput(
 		} else {
 			let forwarded = false;
 			try {
-				forwarded = await session.prompt(input.text, {
-					images: input.images,
-					streamingBehavior,
-					followUps: input.followUps,
-				});
+				const promptTurn = () =>
+					session.prompt(input.text, {
+						images: input.images,
+						streamingBehavior,
+						followUps: input.followUps,
+					});
+				const operatorText = input.operatorText?.trim() ? input.operatorText : undefined;
+				const approve = mode.requestMailSendApproval;
+				const sourceSessionId = session.sessionId;
+				if (operatorText !== undefined && approve !== undefined && sourceSessionId !== undefined) {
+					forwarded = await withMailApprovalContext(
+						operatorText,
+						(request, signal) => approve.call(mode, request, signal),
+						promptTurn,
+						{ sourceSessionId },
+					);
+				} else {
+					forwarded = await promptTurn();
+				}
 			} catch (error: unknown) {
 				mode.showError(error instanceof Error ? error.message : "Unknown error occurred");
 			}

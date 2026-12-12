@@ -4,28 +4,39 @@ import * as path from "node:path";
 import { glob } from "@oh-my-pi/pi-natives";
 import {
 	isEnoent,
+	isRecord,
 	logger,
+	pathIsWithinLexical,
 	postmortem,
 	ptree,
-	resolveEquivalentPath,
 	stableStringifyJson,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
-import { encodeMessageFrame, MessageFramer } from "../jsonrpc/message-framing";
-import {
-	isLexicallyWithin,
-	normalizeSessionWorkspace,
-	workspaceContainsPath,
-	workspaceRootForPath,
-} from "../session/session-workspace";
-import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
+import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-framing";
+import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { resolveSyscallTarget } from "../tools/path-utils";
 import { findRepoRoot } from "../capability/fs";
-import { configCache, findServerRoot, loadConfig, resolveCommand, type LspConfig } from "./config";
+import { getIdleTimeoutMs } from "./config";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
-import { connectSharedLspTransport } from "./mux/daemon";
-import { MUX_RESTART_METHOD } from "./mux/protocol";
+import { daemonClient } from "../daemon/client";
+import type { DaemonTunnel } from "../daemon/protocol";
+import { workerEnvFromParent } from "../subprocess/worker-client";
+import { isTimeoutError } from "../utils/fetch-timeout";
+import {
+	LSP_ACQUIRE_METHOD,
+	LSP_MODULE_KIND,
+	LSP_MODULE_VERSION,
+	LSP_STARTUP_MAX_MS,
+	LSP_UNRESERVE_METHOD,
+	type LspAcquireResult,
+	type LspIdentitySplit,
+	type LspUnitParams,
+	MUX_RESTART_METHOD,
+	MUX_SERVER_EXIT_STDERR_BYTES,
+	type MuxServerExit,
+	parseMuxServerExit,
+} from "./mux/protocol";
 import {
 	type DocumentBuildStatus,
 	FileChangeType,
@@ -35,20 +46,14 @@ import {
 	type LspJsonRpcRequest,
 	type LspJsonRpcResponse,
 	type LspTransport,
+	type LspWorkProgress,
 	type LspWriteSink,
 	type PublishDiagnosticsParams,
 	type ServerConfig,
 	type WorkspaceEdit,
 } from "./types";
-import {
-	detectLanguageId,
-	equivalentDocumentUri,
-	EquivalentUriMap,
-	fileToUri,
-	mergeDiagnosticLists,
-	readTextFromDisk,
-	uriToFile,
-} from "./utils";
+import { detectLanguageId, mergeDiagnosticLists, readTextFromDisk } from "./utils";
+import { EquivalentUriMap, fileToUri, uriToFile } from "./uri";
 import { WATCHED_FILES_METHOD, WatchedFilesForwarder } from "./watched-files";
 
 /**
@@ -82,545 +87,16 @@ export class LspRequestTimeoutError extends Error {
 // =============================================================================
 
 const clients = new Map<string, LspClient>();
+const clientExitErrors = new WeakMap<LspClient, Error>();
 interface PendingClient {
 	promise: Promise<LspClient>;
 	cwd: string;
 	config: ServerConfig;
 	token: symbol;
-	owners: Set<LspClientOwner>;
 }
 const clientLocks = new Map<string, PendingClient>();
 const invalidatedClientKeys = new Set<string>();
 const clientReloadBarriers = new Map<string, Promise<unknown>>();
-const clientIdentityReloadBarriers = new Map<string, Promise<unknown>>();
-export type LspClientOwner = symbol;
-const clientOwners = new Map<string, Set<LspClientOwner>>();
-const ownerClientKeys = new Map<LspClientOwner, Set<string>>();
-const ownerClientRoots = new Map<LspClientOwner, Map<string, Set<string>>>();
-const ownerClientRouting = new Map<LspClientOwner, Map<string, { command: string; fileTypes: string[] }>>();
-const ownerReloadGeneration = new Map<LspClientOwner, number>();
-const configReloadGenerations = new Map<LspClientOwner, WeakMap<ServerConfig, number>>();
-const ownerReleasedKeyGenerations = new Map<LspClientOwner, Map<string, number>>();
-const ownerReloadRootGenerations = new Map<LspClientOwner, Map<string, number>>();
-
-export function createLspClientOwner(): LspClientOwner {
-	return Symbol("lsp-client-owner");
-}
-
-const releasedLspClientOwners = new WeakSet<LspClientOwner>();
-
-const sessionFallbackOwners = new WeakMap<object, LspClientOwner>();
-
-/** Reuse one fallback owner for public ToolSession callers that omit both ownership fields. */
-export function fallbackLspClientOwner(session: object): LspClientOwner {
-	const existing = sessionFallbackOwners.get(session);
-	if (existing) return existing;
-	const owner = createLspClientOwner();
-	sessionFallbackOwners.set(session, owner);
-	if ("registerDisposeCallback" in session && typeof session.registerDisposeCallback === "function") {
-		session.registerDisposeCallback(() => releaseLspClientOwner(owner));
-	}
-	return owner;
-}
-
-function addOwnerRoutedRoot(key: string, owner: LspClientOwner, routedRoot: string): void {
-	const root = path.resolve(routedRoot);
-	let byKey = ownerClientRoots.get(owner);
-	if (!byKey) {
-		byKey = new Map();
-		ownerClientRoots.set(owner, byKey);
-	}
-	let roots = byKey.get(key);
-	if (!roots) {
-		roots = new Set();
-		byKey.set(key, roots);
-	}
-	roots.add(root);
-}
-
-function registerClientOwner(
-	key: string,
-	owner: LspClientOwner | undefined,
-	routedRoot?: string | readonly string[],
-): void {
-	if (!owner) return;
-	let owners = clientOwners.get(key);
-	if (!owners) {
-		owners = new Set();
-		clientOwners.set(key, owners);
-	}
-	owners.add(owner);
-	let keys = ownerClientKeys.get(owner);
-	if (!keys) {
-		keys = new Set();
-		ownerClientKeys.set(owner, keys);
-	}
-	keys.add(key);
-	if (!routedRoot) return;
-	const roots = typeof routedRoot === "string" ? [routedRoot] : routedRoot;
-	for (const root of roots) addOwnerRoutedRoot(key, owner, root);
-}
-
-function setOwnerClientRouting(
-	owner: LspClientOwner,
-	key: string,
-	routing: { command: string; fileTypes: string[] },
-): void {
-	let byKey = ownerClientRouting.get(owner);
-	if (!byKey) {
-		byKey = new Map();
-		ownerClientRouting.set(owner, byKey);
-	}
-	byKey.set(key, { command: routing.command, fileTypes: [...routing.fileTypes] });
-}
-
-function forgetOwnerClientRouting(owner: LspClientOwner, key: string): void {
-	const byKey = ownerClientRouting.get(owner);
-	byKey?.delete(key);
-	if (byKey?.size === 0) ownerClientRouting.delete(owner);
-}
-
-function ownerClientFileTypes(owner: LspClientOwner | undefined, key: string, fallback: string[]): string[] {
-	if (!owner) return fallback;
-	return ownerClientRouting.get(owner)?.get(key)?.fileTypes ?? fallback;
-}
-
-function ownerClientCommand(owner: LspClientOwner | undefined, key: string, fallback: string): string {
-	if (!owner) return fallback;
-	return ownerClientRouting.get(owner)?.get(key)?.command ?? fallback;
-}
-
-function releaseClientOwnerKey(key: string, owner: LspClientOwner): boolean {
-	const owners = clientOwners.get(key);
-	owners?.delete(owner);
-	if (owners?.size === 0) clientOwners.delete(key);
-	const keys = ownerClientKeys.get(owner);
-	keys?.delete(key);
-	if (keys?.size === 0) ownerClientKeys.delete(owner);
-	const byKey = ownerClientRoots.get(owner);
-	byKey?.delete(key);
-	if (byKey?.size === 0) ownerClientRoots.delete(owner);
-	forgetOwnerClientRouting(owner, key);
-	forgetIdleTimeoutOwner(key, owner);
-	reconcileIdleChecker();
-	return !clientOwners.has(key);
-}
-function dropClientOwnership(key: string): void {
-	const owners = clientOwners.get(key);
-	if (!owners) {
-		dropIdleTimeoutOrigins(key);
-		return;
-	}
-	for (const owner of owners) {
-		const keys = ownerClientKeys.get(owner);
-		keys?.delete(key);
-		if (keys?.size === 0) ownerClientKeys.delete(owner);
-		const byKey = ownerClientRoots.get(owner);
-		byKey?.delete(key);
-		if (byKey?.size === 0) ownerClientRoots.delete(owner);
-		forgetOwnerClientRouting(owner, key);
-	}
-	clientOwners.delete(key);
-	dropIdleTimeoutOrigins(key);
-}
-
-const OWNERLESS_IDLE_ORIGIN: unique symbol = Symbol("ownerless-idle-origin");
-type IdleOriginOwner = LspClientOwner | typeof OWNERLESS_IDLE_ORIGIN;
-
-interface UnpublishedClientOwnership {
-	owners: LspClientOwner[];
-	roots: Map<LspClientOwner, string[]>;
-	routing: Map<LspClientOwner, { command: string; fileTypes: string[] }>;
-	idleOrigins: Map<IdleOriginOwner, string[]>;
-}
-
-const unpublishedClientOwnership = new WeakMap<LspClient, UnpublishedClientOwnership>();
-
-function snapshotIdleTimeoutOrigins(key: string): Map<IdleOriginOwner, string[]> {
-	const origins = clientIdleTimeoutOrigins.get(key);
-	if (!origins) return new Map();
-	return new Map(Array.from(origins, ([owner, cwds]) => [owner, Array.from(cwds)]));
-}
-
-function restoreIdleTimeoutOrigins(key: string, snapshot: Map<IdleOriginOwner, string[]>): void {
-	if (snapshot.size === 0) {
-		clientIdleTimeoutOrigins.delete(key);
-		return;
-	}
-	clientIdleTimeoutOrigins.set(key, new Map(Array.from(snapshot, ([owner, cwds]) => [owner, new Set(cwds)])));
-}
-
-function dropIdleTimeoutOrigins(key: string): void {
-	clientIdleTimeoutOrigins.delete(key);
-}
-
-function forgetIdleTimeoutOwner(key: string, owner: LspClientOwner): void {
-	const origins = clientIdleTimeoutOrigins.get(key);
-	if (!origins) return;
-	origins.delete(owner);
-	if (origins.size === 0) clientIdleTimeoutOrigins.delete(key);
-}
-
-function snapshotClientOwnership(key: string): UnpublishedClientOwnership {
-	const owners = Array.from(clientOwners.get(key) ?? []);
-	return {
-		owners,
-		roots: new Map(owners.map(owner => [owner, Array.from(ownerClientRoots.get(owner)?.get(key) ?? [])])),
-		routing: new Map(
-			owners.flatMap(owner => {
-				const routing = ownerClientRouting.get(owner)?.get(key);
-				return routing ? [[owner, { command: routing.command, fileTypes: [...routing.fileTypes] }] as const] : [];
-			}),
-		),
-		idleOrigins: snapshotIdleTimeoutOrigins(key),
-	};
-}
-
-function restoreClientOwnership(key: string, snapshot: UnpublishedClientOwnership): void {
-	const owners = snapshot.owners.filter(owner => !releasedLspClientOwners.has(owner));
-	const idleOrigins = new Map(
-		Array.from(snapshot.idleOrigins).filter(
-			([origin]) => origin === OWNERLESS_IDLE_ORIGIN || !releasedLspClientOwners.has(origin),
-		),
-	);
-	restoreIdleTimeoutOrigins(key, idleOrigins);
-	for (const owner of owners) {
-		registerClientOwner(key, owner, snapshot.roots.get(owner));
-		const routing = snapshot.routing.get(owner);
-		if (routing) setOwnerClientRouting(owner, key, routing);
-	}
-}
-
-function unpublishClient(key: string, client: LspClient): boolean {
-	if (clients.get(key) !== client) return false;
-	unpublishedClientOwnership.set(client, snapshotClientOwnership(key));
-	clients.delete(key);
-	dropClientOwnership(key);
-	return true;
-}
-
-function releaseOwnerIfUnpublished(key: string, owner: LspClientOwner | undefined): void {
-	if (!owner || clients.has(key)) return;
-	releaseClientOwnerKey(key, owner);
-}
-
-/**
- * Release this session's ownership of language servers started under a
- * workspace root that is no longer in the session. `/remove-dir` calls this
- * even when the model-facing LSP tool is not registered, so write/edit
- * writethrough clients do not remain owned after the root is removed.
- *
- * Clients still covered by `sessionCwd` or `remainingWorkspaceRoots` are left
- * alone: an additional root may be nested under, an ancestor of, or a symlink
- * alias of a retained workspace. Tearing those clients down would drop a
- * still-valid nested server or tombstone the primary root. Owner route
- * spellings under the removed root are still pruned so `lsp status` reports
- * a remaining alias instead of the vanished extra-root path.
- */
-export async function releaseRemovedWorkspaceRoots(
-	sessionCwd: string,
-	removedRoot: string,
-	owner: LspClientOwner | undefined,
-	signal?: AbortSignal,
-	remainingWorkspaceRoots: readonly string[] = [sessionCwd],
-): Promise<string[]> {
-	if (!owner) return [];
-	const roots = [path.resolve(removedRoot)];
-	const retainClient = (clientCwd: string) =>
-		clientCoveredByRemainingWorkspace(clientCwd, sessionCwd, remainingWorkspaceRoots);
-	try {
-		const stopped = await shutdownStaleClients(sessionCwd, [], signal, roots, owner, retainClient);
-		pruneUncoveredOwnerRoots(owner, sessionCwd, remainingWorkspaceRoots, removedRoot);
-		clearWorkspaceInitializationFailures(roots, owner, retainClient);
-		return stopped;
-	} catch (error) {
-		// The directory is already gone. Keep this session from remaining a
-		// phantom owner of a process it can no longer clean up, even when
-		// force-kill could not confirm exit.
-		for (const key of Array.from(ownerClientKeys.get(owner) ?? [])) {
-			const live = clients.get(key);
-			const pending = clientLocks.get(key);
-			const cwds = live
-				? clientWorkspaceCwds(key, live, owner)
-				: pending
-					? clientWorkspaceCwds(key, pending, owner)
-					: Array.from(ownerClientRoots.get(owner)?.get(key) ?? []);
-			if (cwds.length > 0) {
-				if (cwds.some(cwd => retainClient(cwd))) continue;
-				if (!roots.some(root => cwds.some(cwd => workspaceContainsPath(root, cwd)))) continue;
-			}
-			releaseClientOwnerKey(key, owner);
-		}
-		pruneUncoveredOwnerRoots(owner, sessionCwd, remainingWorkspaceRoots, removedRoot);
-		clearWorkspaceInitializationFailures(roots, owner, retainClient);
-		throw error;
-	}
-}
-
-/** True when a remaining workspace root still contains this client. */
-function clientCoveredByRemainingWorkspace(
-	clientCwd: string,
-	sessionCwd: string,
-	remainingWorkspaceRoots: readonly string[],
-): boolean {
-	const remaining = normalizeSessionWorkspace({
-		cwd: sessionCwd,
-		directories: remainingWorkspaceRoots.filter(root => path.resolve(root) !== path.resolve(sessionCwd)),
-	});
-	return workspaceRootForPath(clientCwd, remaining) !== null;
-}
-
-/** Drop owner aliases that remaining workspace roots no longer cover.
- *  Equivalent-path containment keeps an extra-root symlink of a retained
- *  workspace, so also drop aliases spelled under `removedRoot` unless a
- *  remaining root still contains that spelling. If that was the last route
- *  and the client is still covered, register a remaining workspace path so
- *  status/reload do not fall back to the vanished extra-root `resolvedRoot`. */
-function pruneUncoveredOwnerRoots(
-	owner: LspClientOwner,
-	sessionCwd: string,
-	remainingWorkspaceRoots: readonly string[],
-	removedRoot?: string,
-): void {
-	const byKey = ownerClientRoots.get(owner);
-	if (!byKey) return;
-	const removed = removedRoot ? path.resolve(removedRoot) : undefined;
-	const remaining = remainingWorkspaceRoots.map(root => path.resolve(root));
-	for (const [key, roots] of byKey) {
-		for (const root of Array.from(roots)) {
-			const remainingLexical = remaining.some(workspace => isLexicallyWithin(workspace, root));
-			if (removed && isLexicallyWithin(removed, root) && !remainingLexical) {
-				if (clientCoveredByRemainingWorkspace(root, sessionCwd, remainingWorkspaceRoots)) {
-					const covering = workspaceRootForPath(
-						root,
-						normalizeSessionWorkspace({
-							cwd: sessionCwd,
-							directories: remainingWorkspaceRoots.filter(
-								workspace => path.resolve(workspace) !== path.resolve(sessionCwd),
-							),
-						}),
-					);
-					roots.add(path.resolve(covering ?? sessionCwd));
-				}
-				roots.delete(root);
-				continue;
-			}
-			if (!clientCoveredByRemainingWorkspace(root, sessionCwd, remainingWorkspaceRoots)) {
-				roots.delete(root);
-			}
-		}
-		if (roots.size === 0) byKey.delete(key);
-	}
-	if (byKey.size === 0) ownerClientRoots.delete(owner);
-}
-
-/**
- * Release this session's ownership of language servers that the current
- * workspace no longer covers. `/move`, `/wt`, and interactive `!cd` keep
- * additional roots that still exist, but the previous cwd is otherwise a
- * dropped workspace.
- *
- * Equivalent-path containment treats a previous symlink alias of the new
- * cwd as still covered, so also process previous roots that remaining
- * workspaces do not contain lexically. `releaseRemovedWorkspaceRoots()`
- * keeps those clients running and rebinds owner routes onto a remaining
- * spelling; otherwise status and reload keep the vanished alias.
- *
- * Retained extra-root clients rebind idle-timeout origins to the settled
- * workspace and retire identities absent from the new session catalog, so a
- * previous cwd timeout or command/args/settings cannot leak onto the move.
- */
-export async function releaseUncoveredWorkspaceRoots(
-	previousWorkspaceRoots: readonly string[],
-	remainingWorkspaceRoots: readonly string[],
-	owner: LspClientOwner | undefined,
-	signal?: AbortSignal,
-): Promise<void> {
-	if (!owner) return;
-	const remainingCwd = remainingWorkspaceRoots[0];
-	if (!remainingCwd) return;
-	const remainingResolved = remainingWorkspaceRoots.map(root => path.resolve(root));
-	const droppedRoots = previousWorkspaceRoots.filter(
-		root => !remainingResolved.some(workspace => isLexicallyWithin(workspace, path.resolve(root))),
-	);
-	for (const removedRoot of droppedRoots) {
-		try {
-			await releaseRemovedWorkspaceRoots(remainingCwd, removedRoot, owner, signal, remainingWorkspaceRoots);
-		} catch (error) {
-			logger.warn("Failed to stop language servers for a dropped workspace root", {
-				removedRoot,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
-	}
-	rebindIdleTimeoutOrigins(owner, [remainingCwd]);
-	try {
-		await retireRetainedClientsAbsentFromSessionConfig(
-			remainingCwd,
-			remainingResolved,
-			previousWorkspaceRoots,
-			owner,
-			signal,
-		);
-	} catch (error) {
-		logger.warn("Failed to stop language servers whose identity left the session catalog", {
-			remainingCwd,
-			error: error instanceof Error ? error.message : String(error),
-		});
-	}
-}
-
-/**
- * Shut down language servers whose routed root was moved or recursively
- * deleted. `rename_file` and generic workspace edits both use this: remaining
- * session workspace roots still contain the old path string, so `/remove-dir`
- * retention would keep the vanished-root process alive.
- *
- * `movedRootIdentity` is the equivalent path captured before the filesystem
- * mutation. A workspace symlink is keyed by its canonical target, and after
- * the alias moves `movedRoot` no longer resolves to that identity, so failure
- * cache lookup still needs the pre-move root. When `owner` is omitted, every
- * session's matching client is retired — workspace edits do not send
- * `didRenameFiles` to overlapping owners. A moved directory symlink is an
- * exception: only routes through that alias are pruned, so a session that
- * still reaches the unchanged physical target — including the same owner
- * through another equivalent route — keeps its live client. Ordinary
- * directories reached through a symlink parent still physically move, so
- * they take the full retirement path even when lexical and canonical paths
- * differ.
- */
-export async function releaseMovedWorkspaceRoots(
-	sessionCwd: string,
-	movedRoot: string,
-	owner: LspClientOwner | undefined,
-	signal?: AbortSignal,
-	movedRootIdentity = movedRoot,
-	leafSymlink = false,
-): Promise<string[]> {
-	const lexical = path.resolve(movedRoot);
-	const equivalent = path.resolve(movedRootIdentity);
-	const roots = [lexical];
-	if (!leafSymlink && !roots.includes(equivalent)) roots.push(equivalent);
-	const failureRoots = roots.includes(equivalent) ? roots : [...roots, equivalent];
-	if (leafSymlink) {
-		const stopped = await releaseMovedSymlinkAlias(lexical, signal, owner);
-		if (owner) clearWorkspaceInitializationFailures(failureRoots, owner);
-		return stopped;
-	}
-	try {
-		const stopped = await shutdownStaleClients(sessionCwd, [], signal, roots, owner);
-		clearWorkspaceInitializationFailures(failureRoots, owner);
-		return stopped;
-	} catch (error) {
-		if (owner) {
-			for (const key of Array.from(ownerClientKeys.get(owner) ?? [])) {
-				const live = clients.get(key);
-				const pending = clientLocks.get(key);
-				const cwds = live
-					? clientWorkspaceCwds(key, live, owner)
-					: pending
-						? clientWorkspaceCwds(key, pending, owner)
-						: Array.from(ownerClientRoots.get(owner)?.get(key) ?? []);
-				if (cwds.length > 0 && !roots.some(root => cwds.some(cwd => workspaceContainsPath(root, cwd)))) {
-					continue;
-				}
-				releaseClientOwnerKey(key, owner);
-			}
-		}
-		clearWorkspaceInitializationFailures(failureRoots, owner);
-		throw error;
-	}
-}
-
-/** Drop routes through a vanished directory symlink without tearing down
- *  sessions that still reach the same physical client through another path.
- *  Pass `owner` to prune only that session; omit it for workspace-edit
- *  retirement across every owner. */
-async function releaseMovedSymlinkAlias(
-	movedRoot: string,
-	signal?: AbortSignal,
-	owner?: LspClientOwner,
-): Promise<string[]> {
-	const staleKeys = new Set<string>();
-	const pruneOwner = (key: string, item: LspClientOwner): void => {
-		const routes = ownerClientRoots.get(item)?.get(key);
-		if (!routes) return;
-		let moved = false;
-		for (const route of Array.from(routes)) {
-			if (!isLexicallyWithin(movedRoot, route)) continue;
-			routes.delete(route);
-			moved = true;
-		}
-		if (!moved) return;
-		staleKeys.add(key);
-		if (routes.size === 0) {
-			releaseClientOwnerKey(key, item);
-			clientLocks.get(key)?.owners.delete(item);
-		}
-	};
-	if (owner) {
-		const keys = new Set(ownerClientKeys.get(owner) ?? []);
-		for (const [key, pending] of clientLocks) {
-			if (pending.owners.has(owner)) keys.add(key);
-		}
-		for (const key of keys) pruneOwner(key, owner);
-		const generation = (ownerReloadGeneration.get(owner) ?? 0) + 1;
-		ownerReloadGeneration.set(owner, generation);
-		let coveredRoots = ownerReloadRootGenerations.get(owner);
-		if (!coveredRoots) {
-			coveredRoots = new Map();
-			ownerReloadRootGenerations.set(owner, coveredRoots);
-		}
-		coveredRoots.set(path.resolve(movedRoot), generation);
-		let released = ownerReleasedKeyGenerations.get(owner);
-		if (!released) {
-			released = new Map();
-			ownerReleasedKeyGenerations.set(owner, released);
-		}
-		for (const key of staleKeys) {
-			if (clientOwners.get(key)?.has(owner)) continue;
-			released.set(key, generation);
-		}
-	} else {
-		for (const [key, owners] of clientOwners) {
-			for (const item of Array.from(owners)) pruneOwner(key, item);
-		}
-		for (const [key, pending] of clientLocks) {
-			for (const item of Array.from(pending.owners)) pruneOwner(key, item);
-		}
-	}
-	const stopped: string[] = [];
-	for (const key of staleKeys) {
-		if (clientOwners.has(key)) continue;
-		const live = clients.get(key);
-		if (live) {
-			if (await shutdownClientInstance(live)) stopped.push(live.config.command);
-			continue;
-		}
-		const pending = clientLocks.get(key);
-		if (!pending) continue;
-		try {
-			await untilAborted(signal, pending.promise);
-		} catch {
-			throwIfAborted(signal);
-		}
-		const started = clients.get(key);
-		if (started && !clientOwners.has(key) && (await shutdownClientInstance(started))) {
-			stopped.push(started.config.command);
-		}
-	}
-	return stopped;
-}
-
-/** Release all client identities associated with a disposed tool session. */
-export function releaseLspClientOwner(owner: LspClientOwner): void {
-	releasedLspClientOwners.add(owner);
-	for (const key of Array.from(ownerClientKeys.get(owner) ?? [])) releaseClientOwnerKey(key, owner);
-	ownerReloadGeneration.delete(owner);
-	ownerReleasedKeyGenerations.delete(owner);
-	ownerReloadRootGenerations.delete(owner);
-	configReloadGenerations.delete(owner);
-}
 const fileOperationLocks = new Map<string, Promise<void>>();
 /**
  * URIs whose server overlay OMP has intentionally advanced ahead of the on-disk
@@ -634,20 +110,18 @@ const pendingDiskWrites = new Map<string, number>();
 
 /** Negative cache of recent init failures so a broken server fails fast instead of re-spawning per call. */
 const INIT_FAILURE_BACKOFF_MS = 3 * 60 * 1000;
-const initFailures = new Map<string, { at: number; message: string; cwd: string; owners?: Set<LspClientOwner> }>();
+const initFailures = new Map<string, { at: number; message: string }>();
 const READER_EXIT_GRACE_MS = 100;
 
 // Idle timeout configuration (disabled by default)
 let idleTimeoutMs: number | null = null;
 let idleCheckInterval: NodeJS.Timeout | null = null;
 const IDLE_CHECK_INTERVAL_MS = 60 * 1000;
-/** Live-acquisition session/request cwds whose config may supply idleTimeoutMs after nested-root rewrite. */
-const clientIdleTimeoutOrigins = new Map<string, Map<IdleOriginOwner, Set<string>>>();
 
-// Broker-shared server mode: language servers hosted by the per-project LSP mux
-// daemon, one per connection; a released server lingers for reuse while the mux runs.
+// Shared server mode: language servers hosted by the omp daemon's `lsp` module, one
+// per attached client; a released server lingers for reuse until its idle policy stops it.
 // The newest hold decides; with none it is off, so embedders and tests that drive
-// getOrCreateClient directly never touch the daemon broker. Each process-binding SDK
+// getOrCreateClient directly never touch the daemon. Each process-binding SDK
 // session holds it from its `lsp.shared` setting until disposed, then hands it back to
 // the previous holder. Only consulted at cold-start, so running clients keep their transport.
 interface SharedLspHold {
@@ -656,7 +130,7 @@ interface SharedLspHold {
 const sharedLspHolds: SharedLspHold[] = [];
 const sharedLspListeners = new Set<(enabled: boolean) => void>();
 
-/** Whether a client cold start attaches to a broker-shared language server. */
+/** Whether a client cold start attaches to a daemon-shared language server. */
 export function isSharedLspEnabled(): boolean {
 	return sharedLspHolds.at(-1)?.enabled ?? false;
 }
@@ -710,145 +184,151 @@ function updateSharedLspHolds(mutate: () => void): void {
 	}
 }
 
+/** Final tunnel bytes kept to find the daemon's server-exit frame; well above its size. */
+const EXIT_TAIL_BYTES = 4 * MUX_SERVER_EXIT_STDERR_BYTES;
+
+/**
+ * Wrap an attached `lsp` unit tunnel as an {@link LspTransport}. Tunnel close
+ * maps to a "process exit" so the crash-recovery path treats a dead daemon
+ * exactly like a dead server: with the server's real exit code and stderr
+ * when the final frame reports them, else code 0 (the daemon went away).
+ * `release` drops the unit lease once the tunnel is gone.
+ */
+function tunnelTransport(
+	tunnel: DaemonTunnel,
+	release: () => void,
+	identitySplit: LspIdentitySplit | undefined,
+): LspTransport {
+	const exited = Promise.withResolvers<number>();
+	let exitCode: number | null = null;
+	let serverExit: MuxServerExit | undefined;
+	let needDrain = false;
+	let closed = false;
+	const tail: Uint8Array[] = [];
+	let tailBytes = 0;
+	const stdout = new ReadableStream<Uint8Array>({
+		start(controller) {
+			tunnel.start(
+				chunk => {
+					controller.enqueue(chunk);
+					tail.push(chunk);
+					tailBytes += chunk.byteLength;
+					while (tail.length > 1 && tailBytes - tail[0]!.byteLength >= EXIT_TAIL_BYTES) {
+						tailBytes -= tail.shift()!.byteLength;
+					}
+				},
+				() => {
+					closed = true;
+					try {
+						controller.close();
+					} catch {
+						// already errored/closed
+					}
+					serverExit = parseMuxServerExit(Buffer.concat(tail).toString("utf-8"));
+					tail.length = 0;
+					release();
+					exitCode = serverExit?.code ?? 0;
+					exited.resolve(exitCode);
+				},
+			);
+		},
+	});
+	const stdin: LspWriteSink = {
+		write(data) {
+			needDrain = !tunnel.send(data);
+			return typeof data === "string" ? Buffer.byteLength(data, "utf-8") : data.byteLength;
+		},
+		flush() {
+			if (!needDrain || closed) return;
+			return tunnel.drained().then(() => {
+				needDrain = false;
+			});
+		},
+	};
+	return {
+		stdin,
+		stdout,
+		exited: exited.promise,
+		get exitCode() {
+			return exitCode;
+		},
+		pid: tunnel.unit.pids[0],
+		sharedMux: true,
+		identitySplit,
+		kill() {
+			tunnel.close();
+		},
+		peekStderr() {
+			return serverExit?.stderr ?? "";
+		},
+	};
+}
+
+/**
+ * Attach to a daemon-shared language server: reserve a free instance of the
+ * server identity, open (find-or-start) its unit, and tunnel to it. Returns
+ * null (after a debug log) when the daemon is unavailable or lacks the `lsp`
+ * module, so the caller falls back to a process-local spawn.
+ */
+async function connectSharedLspTransport(opts: {
+	command: string;
+	args: string[];
+	cwd: string;
+	env?: Record<string, string>;
+	initializationOptions: unknown;
+	signal?: AbortSignal;
+}): Promise<LspTransport | null> {
+	try {
+		const daemon = await daemonClient();
+		if (daemon.welcome.caps[LSP_MODULE_KIND] !== LSP_MODULE_VERSION) return null;
+		const params: LspUnitParams = {
+			command: opts.command,
+			args: opts.args,
+			cwd: opts.cwd,
+			env: opts.env,
+			initializationOptions: opts.initializationOptions,
+			spawnEnv: workerEnvFromParent(opts.env),
+		};
+		// `acquire` and `open` are quick and not abortable: an abandoned answer would leave a
+		// reservation or lease this process can never drop. Abort is checked between steps.
+		const reservation = await daemon.call<LspAcquireResult>(LSP_MODULE_KIND, LSP_ACQUIRE_METHOD, params);
+		const { scope, key, token, identitySplit } = reservation;
+		let lease: string | undefined;
+		const release = () => {
+			if (lease) void daemon.release(lease).catch(() => {});
+			lease = undefined;
+		};
+		try {
+			opts.signal?.throwIfAborted();
+			const opened = await daemon.open({ kind: LSP_MODULE_KIND, scope, key, params });
+			lease = opened.lease;
+			opts.signal?.throwIfAborted();
+			return tunnelTransport(await daemon.attach(opened.unit.id, token, opts.signal), release, identitySplit);
+		} catch (error) {
+			release();
+			// Without this the instance stays reserved and the next acquire starts a duplicate server.
+			void daemon.call(LSP_MODULE_KIND, LSP_UNRESERVE_METHOD, reservation).catch(() => {});
+			throw error;
+		}
+	} catch (error) {
+		if (opts.signal?.aborted) throw error;
+		logger.debug("Shared LSP transport unavailable; falling back to local spawn", {
+			command: opts.command,
+			cwd: opts.cwd,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return null;
+	}
+}
+
 /**
  * Configure the global fallback idle timeout for LSP clients (used in tests/overrides).
- * When unset, each client evaluates against its spawn cwd and any originating
- * session/request cwds recorded before nested-root rewrite.
+ * When unset, each client evaluates against its workspace config (`getIdleTimeoutMs(client.cwd)`).
  * @param ms - Timeout in milliseconds, or null/undefined to disable global override
  */
 export function setIdleTimeout(ms: number | null | undefined): void {
 	idleTimeoutMs = ms ?? null;
 	reconcileIdleChecker();
-}
-
-function rebindIdleTimeoutOrigins(owner: LspClientOwner, cwds: readonly string[]): void {
-	const rebound = new Set(cwds.map(cwd => path.resolve(cwd)));
-	for (const origins of clientIdleTimeoutOrigins.values()) {
-		if (!origins.has(owner)) continue;
-		origins.set(owner, new Set(rebound));
-	}
-	reconcileIdleChecker();
-}
-
-function peekCachedConfig(cwd: string): LspConfig | undefined {
-	return configCache.get(cwd) ?? configCache.get(path.resolve(cwd));
-}
-
-function sessionCatalogConfigs(cwd: string): ServerConfig[] {
-	const catalog = peekCachedConfig(cwd) ?? loadConfig(cwd);
-	if (!catalog) return [];
-	return Object.values(catalog.definitions ?? catalog.servers);
-}
-
-function withResolvedCatalogCommand(definition: ServerConfig, cwd: string): ServerConfig {
-	const resolvedCommand = resolveCommand(definition.command, cwd) ?? definition.resolvedCommand;
-	return resolvedCommand ? { ...definition, resolvedCommand } : definition;
-}
-
-function isEquivalentWorkspaceRoot(left: string, right: string): boolean {
-	return workspaceContainsPath(left, right) && workspaceContainsPath(right, left);
-}
-
-async function retireRetainedClientsAbsentFromSessionConfig(
-	remainingCwd: string,
-	remainingWorkspaceRoots: readonly string[],
-	previousWorkspaceRoots: readonly string[],
-	owner: LspClientOwner,
-	signal?: AbortSignal,
-): Promise<void> {
-	const extraRemaining = remainingWorkspaceRoots.filter(root => !isEquivalentWorkspaceRoot(remainingCwd, root));
-	const previousCwd = previousWorkspaceRoots[0];
-	const promotedRemaining = remainingWorkspaceRoots.filter(root => {
-		if (!isEquivalentWorkspaceRoot(remainingCwd, root)) return false;
-		return !previousCwd || !isEquivalentWorkspaceRoot(previousCwd, root);
-	});
-	const catalogRoots = [...extraRemaining, ...promotedRemaining];
-	if (catalogRoots.length === 0) return;
-	const catalog = sessionCatalogConfigs(remainingCwd);
-	const freshConfigs: ServerConfig[] = [];
-	const consider = (key: string, entry: { cwd: string; config: ServerConfig }): void => {
-		const owners = clientOwners.get(key);
-		if (!owners?.has(owner) && clientLocks.get(key)?.owners.has(owner) !== true) return;
-		const cwds = clientWorkspaceCwds(key, entry, owner);
-		if (!catalogRoots.some(root => cwds.some(clientCwd => workspaceContainsPath(root, clientCwd)))) {
-			return;
-		}
-		const match = catalog.find(definition => {
-			const resolved = withResolvedCatalogCommand(definition, entry.cwd);
-			const selectedRoot = selectedRootForCatalogDefinition(resolved, entry.cwd, remainingWorkspaceRoots);
-			if (!selectedRoot || !isEquivalentWorkspaceRoot(selectedRoot, entry.cwd)) return false;
-			return clientKey({ ...resolved, resolvedRoot: selectedRoot }, selectedRoot) === key;
-		});
-		if (match) {
-			freshConfigs.push({ ...withResolvedCatalogCommand(match, entry.cwd), resolvedRoot: entry.cwd });
-		}
-	};
-	for (const [key, client] of clients) consider(key, client);
-	for (const [key, pending] of clientLocks) consider(key, pending);
-	await shutdownStaleClients(remainingCwd, freshConfigs, signal, catalogRoots, owner, () => false);
-}
-
-function selectedRootForCatalogDefinition(
-	definition: ServerConfig,
-	clientCwd: string,
-	workspaceRoots: readonly string[],
-): string | null {
-	const markers = definition.rootMarkers;
-	if (markers.length === 0 || markers.includes(".")) return clientCwd;
-	return findServerRoot(path.join(clientCwd, "file"), markers, workspaceRoots);
-}
-
-function rememberIdleTimeoutOrigins(key: string, owner: LspClientOwner | undefined, ...cwds: string[]): void {
-	const originOwner: IdleOriginOwner = owner ?? OWNERLESS_IDLE_ORIGIN;
-	let origins = clientIdleTimeoutOrigins.get(key);
-	if (!origins) {
-		origins = new Map();
-		clientIdleTimeoutOrigins.set(key, origins);
-	}
-	let cwdsForOwner = origins.get(originOwner);
-	if (!cwdsForOwner) {
-		cwdsForOwner = new Set();
-		origins.set(originOwner, cwdsForOwner);
-	}
-	for (const cwd of cwds) cwdsForOwner.add(path.resolve(cwd));
-}
-
-function configuredIdleTimeoutMs(cwd: string): number | undefined {
-	const timeoutMs = peekCachedConfig(cwd)?.idleTimeoutMs;
-	return timeoutMs && timeoutMs > 0 ? timeoutMs : undefined;
-}
-
-function idleTimeoutOriginCwds(client: LspClient): string[] {
-	const origins = clientIdleTimeoutOrigins.get(client.name);
-	const owners = clientOwners.get(client.name);
-	const cwds = new Set<string>();
-	if (owners && owners.size > 0) {
-		for (const owner of owners) {
-			const ownerCwds = origins?.get(owner);
-			if (ownerCwds) for (const cwd of ownerCwds) cwds.add(cwd);
-		}
-	}
-	const ownerless = origins?.get(OWNERLESS_IDLE_ORIGIN);
-	if (ownerless) for (const cwd of ownerless) cwds.add(cwd);
-	// Spawn cwd is an origin only for ownerless processes (or an explicit
-	// ownerless stamp). Remaining owners use the session/request cwds they
-	// recorded; a released nested owner must not leave its spawn-root
-	// timeout on a sibling that never configured one.
-	if (!owners || owners.size === 0 || ownerless) {
-		cwds.add(client.cwd);
-	}
-	return Array.from(cwds);
-}
-
-function idleTimeoutForClient(client: LspClient): number | undefined {
-	if (idleTimeoutMs && idleTimeoutMs > 0) return idleTimeoutMs;
-	let found: number | undefined;
-	for (const cwd of idleTimeoutOriginCwds(client)) {
-		const timeoutMs = configuredIdleTimeoutMs(cwd);
-		if (timeoutMs === undefined) continue;
-		found = found === undefined ? timeoutMs : Math.min(found, timeoutMs);
-	}
-	return found;
 }
 
 /**
@@ -872,9 +352,13 @@ export function isIdleClient(client: LspClient, now: number, timeoutMs: number):
 
 function hasConfiguredIdleTimeout(client?: LspClient): boolean {
 	if (idleTimeoutMs && idleTimeoutMs > 0) return true;
-	if (client && idleTimeoutForClient(client)) return true;
+	if (client) {
+		const timeoutMs = getIdleTimeoutMs(client.cwd);
+		if (timeoutMs && timeoutMs > 0) return true;
+	}
 	for (const c of clients.values()) {
-		if (idleTimeoutForClient(c)) return true;
+		const timeoutMs = getIdleTimeoutMs(c.cwd);
+		if (timeoutMs && timeoutMs > 0) return true;
 	}
 	return false;
 }
@@ -883,14 +367,6 @@ function maybeStartIdleChecker(client?: LspClient): void {
 	if (hasConfiguredIdleTimeout(client)) {
 		startIdleChecker();
 	}
-}
-
-/**
- * Whether the background idle checker interval is currently active.
- * Exported for tests.
- */
-export function isIdleCheckerRunning(): boolean {
-	return idleCheckInterval !== null;
 }
 
 /**
@@ -919,7 +395,7 @@ function maybeStopIdleChecker(): void {
 export async function checkIdleClients(): Promise<void> {
 	const now = Date.now();
 	for (const [key, client] of Array.from(clients.entries())) {
-		const timeoutMs = idleTimeoutForClient(client);
+		const timeoutMs = idleTimeoutMs ?? getIdleTimeoutMs(client.cwd);
 		if (timeoutMs && timeoutMs > 0 && isIdleClient(client, now, timeoutMs)) {
 			await shutdownClient(key);
 		}
@@ -1136,7 +612,7 @@ async function writeMessage(
  * callers do not grab the corpse before `proc.exited` cleans up.
  */
 function teardownWedgedClient(client: LspClient): void {
-	unpublishClient(client.name, client);
+	if (clients.get(client.name) === client) clients.delete(client.name);
 	try {
 		client.proc.kill();
 	} catch {
@@ -1201,122 +677,131 @@ async function startMessageReader(client: LspClient): Promise<void> {
 
 	const reader = (client.proc.stdout as ReadableStream<Uint8Array>).getReader();
 
-	const framer = new MessageFramer(Buffer.alloc(0));
-
 	let readerFailed = false;
 	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
+		for await (const messageText of readFramedMessages(reader, headerText => {
+			// Non-protocol bytes on stdout (e.g. a wrapper script printing).
+			// Drop past the bogus terminator and resync instead of stalling
+			// on the same junk header forever.
+			logger.warn("LSP framing resync: header block without Content-Length", {
+				server: client.name,
+				header: headerText.slice(0, 200),
+			});
+		})) {
+			// A malformed message or a throwing server-request handler must not
+			// kill the reader — later messages are still well-framed.
+			try {
+				const message: LspJsonRpcResponse | LspJsonRpcNotification = JSON.parse(messageText);
 
-			framer.push(value);
-
-			// Drain every complete message currently buffered.
-			for (const messageText of framer.drain(headerText => {
-				// Non-protocol bytes on stdout (e.g. a wrapper script printing).
-				// Drop past the bogus terminator and resync instead of stalling
-				// on the same junk header forever.
-				logger.warn("LSP framing resync: header block without Content-Length", {
-					server: client.name,
-					header: headerText.slice(0, 200),
-				});
-			})) {
-				// A malformed message or a throwing server-request handler must not
-				// kill the reader — later messages are still well-framed.
-				try {
-					const message: LspJsonRpcResponse | LspJsonRpcNotification = JSON.parse(messageText);
-
-					// Route message. A JSON-RPC message carrying a `method` is always
-					// server-originated: a request when it also has an `id`, a
-					// notification otherwise. A message with only an `id` is a response
-					// to one of our requests. Disambiguate on `method` FIRST: a
-					// server's request ids live in its own id space and routinely
-					// collide with our in-flight client request ids (e.g. a
-					// basedpyright `workspace/configuration` pull arriving while a
-					// `documentSymbol` request with the same id is pending). Matching
-					// pending requests first would swallow that pull as a bogus
-					// response -- dropping the config answer the server blocks on and
-					// resolving our request with `undefined`, wedging the lazy
-					// cold-start handshake (#3001).
-					if ("method" in message) {
-						if ("id" in message && message.id !== undefined) {
-							// Server-initiated request: must be answered.
-							await handleServerRequest(client, message as LspJsonRpcRequest);
-						} else {
-							// Server notification
-							if (message.method === "textDocument/publishDiagnostics" && message.params) {
-								const params = message.params as PublishDiagnosticsParams;
-								const record = {
-									diagnostics: params.diagnostics,
-									version: params.version ?? null,
-								};
-								client.publishedDiagnostics.set(params.uri, record);
-								if (supportsDocumentDiagnostics(client)) {
-									const pulled = client.pulledDiagnostics.get(params.uri)?.diagnostics ?? [];
-									const combined = mergeDiagnosticLists(pulled, params.diagnostics);
-									client.diagnostics.set(params.uri, {
-										diagnostics: combined,
-										version: record.version,
-									});
-								} else {
-									client.diagnostics.set(params.uri, record);
-								}
-								client.diagnosticsVersion += 1;
-								if (typeof params.version === "number") client.publishesDocumentVersions = true;
-							} else if (message.method === "$/progress" && message.params) {
-								const params = message.params as { token: string | number; value?: { kind?: string } };
-								if (params.value?.kind === "begin") {
-									client.activeProgressTokens.add(params.token);
-									countFolderLoad(client, -1);
-								} else if (params.value?.kind === "end") {
-									client.activeProgressTokens.delete(params.token);
-									// After a folder add, only progress that began since ends the load.
-									if (
-										client.activeProgressTokens.size === 0 &&
-										!workspaceFolderStates.get(client)?.pendingLoads
-									) {
-										client.resolveProjectLoaded();
-									}
-								}
-							} else if (message.method === "textDocument/clangd.fileStatus" && message.params) {
-								const params = message.params as { uri: string; state?: string };
-								const buildStatus = (client.buildStatus ??= new EquivalentUriMap<DocumentBuildStatus>());
-								const status = buildStatus.get(params.uri) ?? { busySeq: 0, idleSeq: 0 };
-								const seq = (client.buildStatusSeq ?? 0) + 1;
-								client.buildStatusSeq = seq;
-								if (params.state === "idle") status.idleSeq = seq;
-								else status.busySeq = seq;
-								buildStatus.set(params.uri, status);
-							}
-						}
-					} else if ("id" in message && message.id !== undefined) {
-						// Response to one of our requests.
-						const pending = client.pendingRequests.get(message.id);
-						if (pending) {
-							client.pendingRequests.delete(message.id);
-							if ("error" in message && message.error) {
-								// Include the JSON-RPC error code: `isMethodNotFoundError` matches
-								// `-32601` by substring, so method-not-found is recognized even when
-								// the server's message text is nonstandard (e.g. "Unknown request").
-								const { code, data } = message.error;
-								pending.reject(
-									new LspResponseError(
-										typeof code === "number" ? code : undefined,
-										data,
-										message.error.message,
-									),
-								);
+				// Route message. A JSON-RPC message carrying a `method` is always
+				// server-originated: a request when it also has an `id`, a
+				// notification otherwise. A message with only an `id` is a response
+				// to one of our requests. Disambiguate on `method` FIRST: a
+				// server's request ids live in its own id space and routinely
+				// collide with our in-flight client request ids (e.g. a
+				// basedpyright `workspace/configuration` pull arriving while a
+				// `documentSymbol` request with the same id is pending). Matching
+				// pending requests first would swallow that pull as a bogus
+				// response -- dropping the config answer the server blocks on and
+				// resolving our request with `undefined`, wedging the lazy
+				// cold-start handshake (#3001).
+				if ("method" in message) {
+					if ("id" in message && message.id !== undefined) {
+						// Server-initiated request: must be answered.
+						await handleServerRequest(client, message as LspJsonRpcRequest);
+					} else {
+						// Server notification
+						if (message.method === "textDocument/publishDiagnostics" && message.params) {
+							const params = message.params as PublishDiagnosticsParams;
+							const record = {
+								diagnostics: params.diagnostics,
+								version: params.version ?? null,
+							};
+							client.publishedDiagnostics.set(params.uri, record);
+							if (supportsDocumentDiagnostics(client)) {
+								const pulled = client.pulledDiagnostics.get(params.uri)?.diagnostics ?? [];
+								const combined = mergeDiagnosticLists(pulled, params.diagnostics);
+								client.diagnostics.set(params.uri, {
+									diagnostics: combined,
+									version: record.version,
+								});
 							} else {
-								pending.resolve(message.result);
+								client.diagnostics.set(params.uri, record);
+							}
+							client.diagnosticsVersion += 1;
+							if (typeof params.version === "number") client.publishesDocumentVersions = true;
+						} else if (message.method === "$/progress" && message.params) {
+							const params = message.params as {
+								token: string | number;
+								value?: { kind?: string; title?: unknown; message?: unknown; percentage?: unknown };
+							};
+							if (params.value?.kind === "begin") {
+								progressReportingClients.add(client);
+								const progress: LspWorkProgress = {
+									title: typeof params.value.title === "string" ? params.value.title : "",
+								};
+								updateWorkProgress(progress, params.value);
+								client.activeProgressTokens.set(params.token, progress);
+								clearTimeout(projectQuietTimers.get(client));
+								countFolderLoad(client, -1);
+							} else if (params.value?.kind === "report") {
+								const progress = client.activeProgressTokens.get(params.token);
+								if (progress) updateWorkProgress(progress, params.value);
+							} else if (params.value?.kind === "end") {
+								client.activeProgressTokens.delete(params.token);
+								if (client.activeProgressTokens.size === 0) settleProjectLoadWhenQuiet(client);
+							}
+						} else if (message.method === "textDocument/clangd.fileStatus" && message.params) {
+							const params = message.params as { uri: string; state?: string };
+							const buildStatus = (client.buildStatus ??= new EquivalentUriMap<DocumentBuildStatus>());
+							const status = buildStatus.get(params.uri) ?? { busySeq: 0, idleSeq: 0 };
+							const seq = (client.buildStatusSeq ?? 0) + 1;
+							client.buildStatusSeq = seq;
+							if (params.state === "idle") status.idleSeq = seq;
+							else status.busySeq = seq;
+							buildStatus.set(params.uri, status);
+						} else if (message.method === "window/logMessage" && isTypeScriptLanguageServerClient(client)) {
+							const params = message.params;
+							// The wrapper may stay alive and return empty success after tsserver exits.
+							// Its error notification distinguishes that from a healthy empty response.
+							if (
+								isRecord(params) &&
+								params.type === 1 &&
+								typeof params.message === "string" &&
+								TSSERVER_EXIT_LOG.test(params.message)
+							) {
+								client.status = "error";
+								recordClientExit(
+									client,
+									new Error(`${params.message} Run lsp reload to restart TypeScript analysis.`),
+								);
+								client.resolveProjectLoaded();
 							}
 						}
 					}
-				} catch (err) {
-					logger.warn("LSP message handling failed", {
-						server: client.name,
-						error: err instanceof Error ? err.message : String(err),
-					});
+				} else if ("id" in message && message.id !== undefined) {
+					// Response to one of our requests.
+					const pending = client.pendingRequests.get(message.id);
+					if (pending) {
+						client.pendingRequests.delete(message.id);
+						if ("error" in message && message.error) {
+							// Include the JSON-RPC error code: `isMethodNotFoundError` matches
+							// `-32601` by substring, so method-not-found is recognized even when
+							// the server's message text is nonstandard (e.g. "Unknown request").
+							const { code, data } = message.error;
+							pending.reject(
+								new LspResponseError(typeof code === "number" ? code : undefined, data, message.error.message),
+							);
+						} else {
+							pending.resolve(message.result);
+						}
+					}
 				}
+			} catch (err) {
+				logger.warn("LSP message handling failed", {
+					server: client.name,
+					error: err instanceof Error ? err.message : String(err),
+				});
 			}
 		}
 	} catch (err) {
@@ -1337,7 +822,9 @@ async function startMessageReader(client: LspClient): Promise<void> {
 		// so tear the client down — the next call respawns instead of timing out.
 		if (client.proc.exitCode === null) {
 			client.status = "error";
-			unpublishClient(client.name, client);
+			if (clients.get(client.name) === client) {
+				clients.delete(client.name);
+			}
 			const teardownErr = new Error("LSP reader stopped; client torn down");
 			for (const pending of client.pendingRequests.values()) {
 				pending.reject(teardownErr);
@@ -1347,6 +834,26 @@ async function startMessageReader(client: LspClient): Promise<void> {
 			client.proc.kill();
 		}
 	}
+}
+
+function updateWorkProgress(progress: LspWorkProgress, value: { message?: unknown; percentage?: unknown }): void {
+	if (typeof value.message === "string") progress.message = value.message;
+	if (typeof value.percentage === "number") progress.percentage = value.percentage;
+}
+
+/**
+ * Describe the server's open work-done progress (project import, indexing), e.g.
+ * `importing Gradle project (45%)`; `undefined` when the server reports none.
+ */
+export function describeActiveProgress(client: LspClient): string | undefined {
+	if (client.activeProgressTokens.size === 0) return undefined;
+	const parts: string[] = [];
+	for (const { title, message, percentage } of client.activeProgressTokens.values()) {
+		let text = [title, message].filter(Boolean).join(": ") || "working";
+		if (percentage !== undefined) text += ` (${Math.round(percentage)}%)`;
+		parts.push(text);
+	}
+	return parts.join("; ");
 }
 
 /** Workspace folders a client gained after `initialize`. */
@@ -1377,10 +884,63 @@ function workspaceFolder(folder: string): { uri: string; name: string } {
  * `workspace/workspaceFolders` server requests.
  */
 function currentWorkspaceFolders(client: LspClient): Array<{ uri: string; name: string }> {
-	return [client.cwd, ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(folder => ({
-		uri: fileToUri(folder, client.cwd),
-		name: path.basename(folder) || "workspace",
-	}));
+	return [client.cwd, ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(workspaceFolder);
+}
+
+/**
+ * How long a server must report no progress after its last task ends before its
+ * project load counts as done. Indexers run in phases (rust-analyzer: fetching,
+ * loading, indexing; clangd: background index) with gaps between them, and
+ * the first gap is not the end of the load.
+ */
+const PROJECT_LOAD_QUIET_MS = 500;
+const projectQuietTimers = new WeakMap<LspClient, NodeJS.Timeout>();
+
+function settleProjectLoadWhenQuiet(client: LspClient): void {
+	clearTimeout(projectQuietTimers.get(client));
+	const timer = setTimeout(() => {
+		projectQuietTimers.delete(client);
+		// After a folder add, only progress that began since ends the load.
+		if (client.activeProgressTokens.size === 0 && !workspaceFolderStates.get(client)?.pendingLoads) {
+			client.resolveProjectLoaded();
+		}
+	}, PROJECT_LOAD_QUIET_MS);
+	timer.unref?.();
+	projectQuietTimers.set(client, timer);
+}
+
+/**
+ * How long a server may stay silent after its first opened document (or a folder add)
+ * before its project load counts as done. Servers that report loads begin `$/progress`
+ * almost at once after that trigger (measured: gopls 0 ms, rust-analyzer 14 ms,
+ * `tsc --lsp` ~270 ms after its first open). pyright, ty, ruff, and
+ * typescript-language-server never report it, so without this every first project-aware
+ * wait on them ran into the 15 s fallback below, pushing the first edit's diagnostics
+ * past its inline budget and timing out `lsp diagnostics`.
+ *
+ * The window deliberately does not start at `initialized`: warmed-up clients are
+ * initialized long before the first tool call, and servers such as `tsc --lsp` and
+ * clangd only begin loading once a file is open, so an `initialized`-anchored window
+ * would end their load before it started.
+ */
+const PROJECT_LOAD_NO_PROGRESS_MS = 2_000;
+/** Clients that have begun at least one `$/progress`; their loads end only through progress. */
+const progressReportingClients = new WeakSet<LspClient>();
+/** Clients whose first document open already started the silent window. */
+const silentLoadOpenedClients = new WeakSet<LspClient>();
+const silentLoadTimers = new WeakMap<LspClient, NodeJS.Timeout>();
+
+function settleProjectLoadWithoutProgress(client: LspClient): void {
+	clearTimeout(silentLoadTimers.get(client));
+	const timer = setTimeout(() => {
+		silentLoadTimers.delete(client);
+		// A server that ever reported progress may be between load phases; its own
+		// progress (or the fallback) ends the load. Folder adds count as pending loads
+		// only until progress begins, which a silent server never sends.
+		if (!progressReportingClients.has(client)) client.resolveProjectLoaded();
+	}, PROJECT_LOAD_NO_PROGRESS_MS);
+	timer.unref?.();
+	silentLoadTimers.set(client, timer);
 }
 
 function countFolderLoad(client: LspClient, delta: number): void {
@@ -1388,27 +948,75 @@ function countFolderLoad(client: LspClient, delta: number): void {
 	if (state) state.pendingLoads = Math.max(0, state.pendingLoads + delta);
 }
 
-async function realPathOf(filePath: string): Promise<string> {
+/** `filePath` with symlinks resolved, a missing tail kept; lexical when it cannot be resolved. */
+export async function realPathOf(filePath: string): Promise<string> {
 	return (await resolveSyscallTarget(filePath, true)) ?? path.resolve(filePath);
 }
 
-async function workspaceFolderToAdd(client: LspClient, filePath: string): Promise<string | undefined> {
+/**
+ * The checkout to add to `client`'s workspace before it opens `filePath`: the one holding
+ * the file (symlinks resolved), when it is not the checkout holding the client's root.
+ * Some servers do not load another checkout on their own (rust-analyzer finds no
+ * references there), nested worktrees and checkouts included. Only servers that
+ * accept `workspace/didChangeWorkspaceFolders` get one.
+ */
+async function workspaceFolderToAdd(
+	client: LspClient,
+	filePath: string,
+	canonical = false,
+): Promise<string | undefined> {
 	if (!client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
-	const checkout = await findRepoRoot(path.dirname(await realPathOf(filePath)));
-	if (!checkout || checkout === (await findRepoRoot(await realPathOf(client.cwd)))) return undefined;
-	if (workspaceContainsPath(checkout, await realPathOf(os.homedir()))) return undefined;
+	return canonical ? foreignCheckoutForRealPath(client.cwd, filePath) : foreignCheckout(client, filePath);
+}
+
+/**
+ * The checkout holding `filePath` when the server cannot be told about it: it is
+ * not the checkout of the client's root and the server does not accept
+ * `workspace/didChangeWorkspaceFolders`. The server may still discover the
+ * checkout's project when it opens the file.
+ */
+export async function unservedCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
+	if (client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
+	return foreignCheckout(client, filePath);
+}
+
+/** The checkout holding `filePath` when it differs from the one holding the client's root. */
+export async function foreignCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
+	return foreignCheckoutForRealPath(client.cwd, await realPathOf(filePath));
+}
+
+async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Promise<string | undefined> {
+	const checkout = await findRepoRoot(path.dirname(realFilePath));
+	if (!checkout || checkout === (await findRepoRoot(await realPathOf(cwd)))) return undefined;
+	// A repository at or above the home directory (a dotfiles checkout) would have the
+	// server index everything under it.
+	if (isPathInsideWorkspace(await realPathOf(os.homedir()), checkout)) return undefined;
 	return checkout;
 }
 
+/** Use the resolved spelling for foreign documents, with or without workspace-folder support. Leave other paths as supplied. */
+export async function workspaceDocumentPath(cwd: string, filePath: string): Promise<string> {
+	const resolved = await realPathOf(filePath);
+	return resolved !== filePath && (await foreignCheckoutForRealPath(cwd, resolved)) ? resolved : filePath;
+}
+
+/**
+ * Add the checkouts holding `filePaths` to `client`'s workspace where the server would
+ * otherwise not load them ({@link workspaceFolderToAdd}), in one notification, and return
+ * once the server has them. Concurrent callers for one checkout share its delivery, which
+ * a caller's abort does not cancel. The server re-indexes, so the client's project-load
+ * wait covers that load too.
+ */
 export async function ensureWorkspaceFolders(
 	client: LspClient,
 	filePaths: readonly string[],
 	signal?: AbortSignal,
+	options?: { canonical?: boolean },
 ): Promise<void> {
 	const wanted = new Set<string>();
 	for (const filePath of filePaths) {
 		throwIfAborted(signal);
-		const folder = await workspaceFolderToAdd(client, filePath);
+		const folder = await workspaceFolderToAdd(client, filePath, options?.canonical);
 		if (folder) wanted.add(folder);
 	}
 	if (wanted.size === 0) return;
@@ -1421,6 +1029,7 @@ export async function ensureWorkspaceFolders(
 	const folders = state.added;
 	const missing = [...wanted].filter(folder => !folders.has(folder));
 	if (missing.length > 0) {
+		// One delivery at a time, so a failed write rolls back only its own add's load.
 		const current = state;
 		const delivery = current.lastDelivery.catch(() => {}).then(() => addWorkspaceFolders(client, missing, current));
 		delivery.catch(() => {});
@@ -1430,6 +1039,7 @@ export async function ensureWorkspaceFolders(
 	await untilAborted(signal, Promise.all([...wanted].map(folder => folders.get(folder))));
 }
 
+/** {@link ensureWorkspaceFolders} for one file. */
 export function ensureWorkspaceFolder(client: LspClient, filePath: string, signal?: AbortSignal): Promise<void> {
 	return ensureWorkspaceFolders(client, [filePath], signal);
 }
@@ -1440,6 +1050,7 @@ async function addWorkspaceFolders(
 	state: WorkspaceFolderState,
 ): Promise<void> {
 	const undoLoad = restartProjectLoad(client);
+	// Progress already running when the add arrives says nothing about the new folders.
 	state.pendingLoads++;
 	try {
 		await sendNotification(
@@ -1455,15 +1066,17 @@ async function addWorkspaceFolders(
 		throw err;
 	}
 	void client.watchedFiles?.refresh();
+	settleProjectLoadWithoutProgress(client);
 	rustAnalyzerReadyClients.delete(client);
 }
 
+/** Whether a change to `filePath` concerns `client`: inside its root or a checkout added to it. */
 async function clientServesPath(client: LspClient, filePath: string): Promise<boolean> {
-	if (workspaceContainsPath(path.resolve(client.cwd), filePath)) return true;
+	if (isPathInsideWorkspace(filePath, path.resolve(client.cwd))) return true;
 	const folders = workspaceFolderStates.get(client)?.added;
 	if (!folders?.size) return false;
 	const file = await realPathOf(filePath);
-	return [...folders.keys()].some(folder => workspaceContainsPath(folder, file));
+	return [...folders.keys()].some(folder => isPathInsideWorkspace(file, folder));
 }
 
 /**
@@ -1500,28 +1113,10 @@ async function handleApplyEditRequest(client: LspClient, message: LspJsonRpcRequ
 		);
 		return;
 	}
+
 	try {
-		const result = await applyAndReconcileWorkspaceEdit(params.edit, client.cwd);
-		if (result.error && !result.committed) {
-			await sendResponse(
-				client,
-				message.id,
-				{ applied: false, failureReason: String(result.error) },
-				"workspace/applyEdit",
-			);
-		} else {
-			await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
-		}
-		// Retirement sends `shutdown` and waits for the reply. That reply can only
-		// be read after this handler returns to `startMessageReader()`, so do not
-		// await teardown here.
-		void releaseExecutedMovedDirectoryRoots(
-			result.executed,
-			result.capturedMovedRoots,
-			result.cwd,
-			undefined,
-			result.deferredOverwriteDestinationClients,
-		);
+		await applyWorkspaceEditWithLsp(params.edit, client.cwd);
+		await sendResponse(client, message.id, { applied: true }, "workspace/applyEdit");
 	} catch (err) {
 		await sendResponse(client, message.id, { applied: false, failureReason: String(err) }, "workspace/applyEdit");
 	}
@@ -1564,289 +1159,37 @@ function uriIsWithin(uri: string, root: string): boolean {
 	return uri === root || uri.startsWith(root.endsWith("/") ? root : `${root}/`);
 }
 
-/** Open overlay URIs for an edit URI, including every equivalent symlink alias. */
-function openDocumentUrisForChange(client: LspClient, uri: string): string[] {
-	const matches: string[] = [];
-	const seen = new Set<string>();
-	const add = (candidate: string | undefined) => {
-		if (!candidate || seen.has(candidate) || !client.openFiles.has(candidate)) return;
-		seen.add(candidate);
-		matches.push(candidate);
-	};
-	add(uri);
-	add(fileToUri(uriToFile(uri), client.cwd));
-	for (const openUri of client.openFiles.keys()) {
-		if (equivalentDocumentUri(openUri, uri)) add(openUri);
-	}
-	return matches;
-}
-
-function openDocumentMatchesDeletedRoot(uri: string, deletedRoot: string): boolean {
-	if (uriIsWithin(uri, deletedRoot)) return true;
-	return workspaceContainsPath(uriToFile(deletedRoot), uriToFile(uri));
-}
-
-type CapturedMovedDirectoryRoot = {
-	root: string;
-	identity: string;
-	leafSymlink: boolean;
-	overwriteDestination?: boolean;
-};
-
-/** Directory roots a workspace edit may move or delete, captured before apply. */
-async function captureDirectoryRoot(
-	uri: string,
-	captured: Array<CapturedMovedDirectoryRoot>,
-	seen: Set<string>,
-	overwriteDestination = false,
-): Promise<void> {
-	const root = path.resolve(uriToFile(uri));
-	if (seen.has(root)) {
-		if (overwriteDestination) {
-			const existing = captured.find(item => item.root === root);
-			if (existing) existing.overwriteDestination = true;
-		}
-		return;
-	}
-	try {
-		const st = await fs.lstat(root);
-		const leafSymlink = st.isSymbolicLink();
-		const isDirectory = st.isDirectory() || (leafSymlink && (await fs.stat(root)).isDirectory());
-		if (!isDirectory) return;
-		seen.add(root);
-		captured.push({ root, identity: resolveEquivalentPath(root), leafSymlink, overwriteDestination });
-	} catch {
-		// Missing paths are not live project roots.
-	}
-}
-
-async function captureMovedDirectoryRoots(edit: WorkspaceEdit): Promise<CapturedMovedDirectoryRoot[]> {
-	const captured: CapturedMovedDirectoryRoot[] = [];
-	const seen = new Set<string>();
-	for (const change of edit.documentChanges ?? []) {
-		if (!("kind" in change)) continue;
-		if (change.kind === "rename") {
-			await captureDirectoryRoot(change.oldUri, captured, seen);
-			// overwrite:true displaces and deletes the destination inode
-			// before the source moves onto that path.
-			if (change.options?.overwrite) {
-				await captureDirectoryRoot(change.newUri, captured, seen, true);
-			}
-			continue;
-		}
-		if (change.kind === "delete") {
-			await captureDirectoryRoot(change.uri, captured, seen);
-		}
-	}
-	return captured;
-}
-
-function executedMovedDirectoryRoots(
-	executed: ExecutedWorkspaceChange[],
-	captured: ReadonlyArray<CapturedMovedDirectoryRoot>,
-): CapturedMovedDirectoryRoot[] {
-	if (captured.length === 0 || executed.length === 0) return [];
-	const executedPaths = new Set<string>();
-	for (const change of executed) {
-		if (change.kind === "rename") {
-			executedPaths.add(path.resolve(uriToFile(change.oldUri)));
-			executedPaths.add(path.resolve(uriToFile(change.newUri)));
-		} else if (change.kind === "delete") executedPaths.add(path.resolve(uriToFile(change.uri)));
-	}
-	return captured.filter(item => executedPaths.has(path.resolve(item.root)));
-}
-
-function overwriteDestinationMatchesEntry(
-	item: CapturedMovedDirectoryRoot,
-	key: string,
-	entry: { cwd: string; config: ServerConfig },
-): boolean {
-	const cwds = clientWorkspaceCwds(key, entry);
-	const lexical = path.resolve(item.root);
-	if (item.leafSymlink) return cwds.some(cwd => isLexicallyWithin(lexical, cwd));
-	const roots = [lexical];
-	const equivalent = path.resolve(item.identity);
-	if (!roots.includes(equivalent)) roots.push(equivalent);
-	return roots.some(root => cwds.some(cwd => workspaceContainsPath(root, cwd)));
-}
-
-/** Drop owner routes spelled under an overwritten destination symlink.
- *  Returns true when no owner still reaches the identity, so the displaced
- *  alias process can be unpublished without touching a physical-target session. */
-function pruneOverwriteDestinationAliasOwners(item: CapturedMovedDirectoryRoot, key: string): boolean {
-	const lexical = path.resolve(item.root);
-	const owners = new Set<LspClientOwner>([
-		...Array.from(clientOwners.get(key) ?? []),
-		...Array.from(clientLocks.get(key)?.owners ?? []),
-	]);
-	for (const owner of owners) {
-		const routes = ownerClientRoots.get(owner)?.get(key);
-		if (!routes) continue;
-		for (const route of Array.from(routes)) {
-			if (!isLexicallyWithin(lexical, route)) continue;
-			routes.delete(route);
-		}
-		if (routes.size === 0) {
-			releaseClientOwnerKey(key, owner);
-			clientLocks.get(key)?.owners.delete(owner);
-		}
-	}
-	return !clientOwners.has(key) && (clientLocks.get(key)?.owners.size ?? 0) === 0;
-}
-
-const OVERWRITE_DESTINATION_WAIT_MS = 2_000;
-
-/** Unpublish overwritten destination clients so another session cannot reuse
- *  the displaced process, but keep the instance alive until the originating
- *  applyEdit / code-action command finishes. Pending initializers at that
- *  destination are tombstoned immediately so they cannot publish during
- *  overlay reconciliation. Overwriting a directory symlink only retires
- *  alias routes; a session using the unchanged physical target keeps the process. */
-async function unpublishExecutedOverwriteDestinationClients(
-	executed: ExecutedWorkspaceChange[],
-	captured: ReadonlyArray<CapturedMovedDirectoryRoot>,
-): Promise<LspClient[]> {
-	const deferred: LspClient[] = [];
-	const seen = new Set<LspClient>();
-	const pending = new Map<string, PendingClient>();
-	for (const item of executedMovedDirectoryRoots(executed, captured)) {
-		if (!item.overwriteDestination) continue;
-		if (captured.some(other => other !== item && !other.overwriteDestination && other.identity === item.identity)) {
-			continue;
-		}
-		for (const [key, lock] of clientLocks) {
-			if (!overwriteDestinationMatchesEntry(item, key, lock)) continue;
-			if (item.leafSymlink && !pruneOverwriteDestinationAliasOwners(item, key)) continue;
-			invalidatedClientKeys.add(key);
-			pending.set(key, lock);
-			clientLocks.delete(key);
-		}
-		for (const [key, client] of clients) {
-			if (seen.has(client)) continue;
-			if (!overwriteDestinationMatchesEntry(item, key, client)) continue;
-			if (item.leafSymlink && !pruneOverwriteDestinationAliasOwners(item, key)) continue;
-			if (!unpublishClient(key, client)) continue;
-			seen.add(client);
-			deferred.push(client);
-		}
-	}
-	for (const [key, lock] of pending) {
-		const tracked = lock.promise.finally(() => {
-			invalidatedClientKeys.delete(key);
-		});
-		try {
-			await untilAborted(AbortSignal.timeout(OVERWRITE_DESTINATION_WAIT_MS), tracked);
-		} catch {
-			// Init may fail or exceed the independent cleanup budget. Still
-			// unpublish if it published; never inherit the caller's expired
-			// tool signal or skip later moved-root retirement. The tombstone
-			// stays until this initializer settles so a late publish still
-			// throws superseded, then drops so a replacement can start.
-		}
-		const started = clients.get(key);
-		if (!started || seen.has(started)) continue;
-		if (!unpublishClient(key, started)) continue;
-		seen.add(started);
-		deferred.push(started);
-	}
-	return deferred;
-}
-
-export async function releaseExecutedMovedDirectoryRoots(
-	executed: ExecutedWorkspaceChange[],
-	captured: ReadonlyArray<CapturedMovedDirectoryRoot>,
-	sessionCwd: string,
-	signal?: AbortSignal,
-	deferredOverwriteDestinationClients: readonly LspClient[] = [],
-): Promise<void> {
-	for (const item of executedMovedDirectoryRoots(executed, captured)) {
-		if (item.overwriteDestination) continue;
-		try {
-			await releaseMovedWorkspaceRoots(sessionCwd, item.root, undefined, signal, item.identity, item.leafSymlink);
-		} catch (error) {
-			logger.warn("Failed to stop language servers for a renamed project root", {
-				movedRoot: item.root,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
-	}
-	for (const client of deferredOverwriteDestinationClients) {
-		try {
-			await shutdownClientInstance(client);
-		} catch (error) {
-			logger.warn("Failed to stop language servers for an overwritten project root", {
-				movedRoot: client.cwd,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
-	}
-}
-
 /** Reconcile open overlays and file watchers with the ops a workspace edit actually performed. */
-export async function reconcileExecutedChanges(
+async function reconcileExecutedChanges(
 	executed: ExecutedWorkspaceChange[],
-	workspace: string | readonly string[],
+	cwd: string,
 	signal?: AbortSignal,
-	deferredClients: readonly LspClient[] = [],
 ): Promise<void> {
 	if (executed.length === 0) return;
 	const { finalUris, deletedRoots, watchedFiles } = workspaceEditChanges(executed);
-	const workspaceRoots = (typeof workspace === "string" ? [workspace] : workspace).map(root => path.resolve(root));
-	const seenClients = new Set<LspClient>();
-	const candidateClients: LspClient[] = [];
-	for (const client of [...clients.values(), ...deferredClients]) {
-		if (seenClients.has(client)) continue;
-		seenClients.add(client);
-		candidateClients.push(client);
-	}
-	const activeClients = candidateClients.filter(client => {
-		if (client.status !== "ready") return false;
-		if (workspaceRoots.some(root => clientIsInsideWorkspace(client.name, client, root))) return true;
-		if (
-			watchedFiles.some(change =>
-				clientWorkspaceCwds(client.name, client).some(cwd => workspaceContainsPath(cwd, change.filePath)),
-			)
-		) {
-			return true;
-		}
-		if (Array.from(finalUris).some(uri => openDocumentUrisForChange(client, uri).length > 0)) return true;
-		for (const uri of client.openFiles.keys()) {
-			for (const root of deletedRoots) {
-				if (openDocumentMatchesDeletedRoot(uri, root)) return true;
-			}
-		}
-		return false;
-	});
+	const workspace = path.resolve(cwd);
+	const activeClients = Array.from(clients.values()).filter(
+		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
+	);
 
 	for (const activeClient of activeClients) {
 		for (const uri of Array.from(activeClient.openFiles.keys())) {
 			let deleted = false;
 			for (const root of deletedRoots) {
-				if (openDocumentMatchesDeletedRoot(uri, root)) {
+				if (uriIsWithin(uri, root)) {
 					deleted = true;
 					break;
-				}
-			}
-			if (!deleted) {
-				try {
-					await fs.stat(uriToFile(uri));
-				} catch (err) {
-					if (isEnoent(err)) deleted = true;
 				}
 			}
 			if (!deleted) continue;
 			await closeDocument(activeClient, uri, signal);
 		}
 		for (const uri of finalUris) {
-			for (const openUri of openDocumentUrisForChange(activeClient, uri)) {
-				await refreshDocument(activeClient, uriToFile(openUri), "resync", signal);
-			}
+			if (!activeClient.openFiles.has(uri)) continue;
+			await refreshFile(activeClient, uriToFile(uri), signal);
 		}
 	}
-	const notifyRoots = Array.from(
-		new Set([...workspaceRoots, ...activeClients.flatMap(client => clientWorkspaceCwds(client.name, client))]),
-	);
-	await notifyWorkspaceWatchedFiles(notifyRoots, watchedFiles, signal, deferredClients);
+	await notifyWorkspaceWatchedFiles(cwd, watchedFiles, signal);
 }
 
 /**
@@ -1856,102 +1199,30 @@ export async function reconcileExecutedChanges(
  * `ignoreIfExists`/`ignoreIfNotExists` neither closes overlays nor notifies watchers, and
  * when the edit fails partway the already-executed prefix is still reconciled before the
  * error propagates so mutated files never keep stale overlays.
- *
- * `workspace` is the session cwd or the full session workspace-root list. Relative edit
- * paths resolve against the first root. Overlay and watcher reconciliation covers every
- * ready client inside those roots, plus any ready client that owns an overlay or watched
- * path the edit actually touched, so a nested `workspace/applyEdit` still refreshes
- * sibling and session-root clients. Directory rename/delete ops then retire nested
- * clients whose routed root vanished, matching `rename_file`. Overwrite
- * destinations are unpublished after a committed apply and before overlay
- * reconciliation, so another session cannot reuse the displaced-root process,
- * while the originating client stays alive through a follow-up command or
- * applyEdit response. Overlay reconciliation failures after a successful apply
- * still return the executed prefix so remaining moved-root retirement can run.
  */
 export async function applyWorkspaceEditWithLsp(
 	edit: WorkspaceEdit,
-	workspace: string | readonly string[],
+	cwd: string,
 	signal?: AbortSignal,
 ): Promise<string[]> {
-	const { applied, executed, capturedMovedRoots, cwd, error, deferredOverwriteDestinationClients } =
-		await applyAndReconcileWorkspaceEdit(edit, workspace, signal);
-	await releaseExecutedMovedDirectoryRoots(
-		executed,
-		capturedMovedRoots,
-		cwd,
-		undefined,
-		deferredOverwriteDestinationClients,
-	);
-	if (error) throw error;
-	return applied;
-}
-
-export async function applyAndReconcileWorkspaceEdit(
-	edit: WorkspaceEdit,
-	workspace: string | readonly string[],
-	signal?: AbortSignal,
-): Promise<{
-	applied: string[];
-	executed: ExecutedWorkspaceChange[];
-	capturedMovedRoots: CapturedMovedDirectoryRoot[];
-	cwd: string;
-	deferredOverwriteDestinationClients: LspClient[];
-	committed: boolean;
-	error?: unknown;
-}> {
-	const workspaceRoots = (typeof workspace === "string" ? [workspace] : workspace).map(root => path.resolve(root));
-	const cwd = workspaceRoots[0] ?? path.resolve(".");
-	const capturedMovedRoots = await captureMovedDirectoryRoots(edit);
 	const executed: ExecutedWorkspaceChange[] = [];
-	let applied: string[] = [];
+	let applied: string[];
 	try {
 		({ applied } = await applyWorkspaceEdit(edit, cwd, change => executed.push(change)));
 	} catch (err) {
 		// Best-effort: overlays for the mutated prefix must not stay stale, but
 		// reconciliation problems must not mask the original apply failure.
-		const deferredOverwriteDestinationClients = await unpublishExecutedOverwriteDestinationClients(
-			executed,
-			capturedMovedRoots,
-		);
 		try {
-			await reconcileExecutedChanges(executed, workspaceRoots, signal, deferredOverwriteDestinationClients);
+			await reconcileExecutedChanges(executed, cwd, signal);
 		} catch (reconcileErr) {
 			logger.warn("LSP overlay reconciliation after failed workspace edit failed", {
 				error: reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr),
 			});
 		}
-		return {
-			applied,
-			executed,
-			capturedMovedRoots,
-			cwd,
-			committed: false,
-			deferredOverwriteDestinationClients,
-			error: err,
-		};
+		throw err;
 	}
-	const deferredOverwriteDestinationClients = await unpublishExecutedOverwriteDestinationClients(
-		executed,
-		capturedMovedRoots,
-	);
-	try {
-		await reconcileExecutedChanges(executed, workspaceRoots, signal, deferredOverwriteDestinationClients);
-	} catch (reconcileErr) {
-		logger.warn("LSP overlay reconciliation after workspace edit failed", {
-			error: reconcileErr instanceof Error ? reconcileErr.message : String(reconcileErr),
-		});
-		return {
-			applied,
-			executed,
-			capturedMovedRoots,
-			cwd,
-			committed: true,
-			deferredOverwriteDestinationClients,
-			error: reconcileErr,
-		};
-	}
-	return { applied, executed, capturedMovedRoots, cwd, committed: true, deferredOverwriteDestinationClients };
+	await reconcileExecutedChanges(executed, cwd, signal);
+	return applied;
 }
 
 interface DynamicCapabilityRegistration {
@@ -1976,8 +1247,11 @@ function ownWatchedFiles(client: LspClient): WatchedFilesForwarder | undefined {
 	if (client.proc.sharedMux || client.config.watchFiles === false) return undefined;
 	client.watchedFiles ??= new WatchedFilesForwarder({
 		roots: () => currentWorkspaceFolders(client).map(folder => uriToFile(folder.uri)),
+		// Changes made by other processes keep the server current but are not use
+		// of it: stamping `lastActivity` here would let any busy workspace pin an
+		// otherwise idle server past `idleTimeoutMs` (issue #20451).
 		send: changes =>
-			sendNotification(
+			writeNotification(
 				client,
 				WATCHED_FILES_METHOD,
 				{ changes },
@@ -2019,17 +1293,23 @@ function updateDynamicCapabilities(client: LspClient, message: LspJsonRpcRequest
 	}
 }
 
-/** Whether the server advertised LSP 3.17 document diagnostic pulls statically or through registration. */
-export function supportsDocumentDiagnostics(client: LspClient): boolean {
-	const staticProvider = client.serverCapabilities?.diagnosticProvider;
-	if (staticProvider) return true;
-
+/**
+ * Whether the server handles `method`: its `capability` provider is set in the
+ * initialize result, or it registered the method dynamically.
+ */
+export function supportsMethod(client: LspClient, capability: string, method: string): boolean {
+	if (client.serverCapabilities?.[capability]) return true;
 	const registrations = client.dynamicCapabilityRegistrations;
 	if (!registrations) return false;
-	for (const method of registrations.values()) {
-		if (method === "textDocument/diagnostic") return true;
+	for (const registered of registrations.values()) {
+		if (registered === method) return true;
 	}
 	return false;
+}
+
+/** Whether the server advertised LSP 3.17 document diagnostic pulls statically or through registration. */
+export function supportsDocumentDiagnostics(client: LspClient): boolean {
+	return supportsMethod(client, "diagnosticProvider", "textDocument/diagnostic");
 }
 
 /**
@@ -2158,6 +1438,28 @@ export function isRustAnalyzerClient(client: LspClient): boolean {
 	);
 }
 
+const TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE = /^typescript-language-server(?:\.cmd|\.exe)?$/i;
+
+/** `typescript-language-server`'s error log line when its tsserver child exits. */
+const TSSERVER_EXIT_LOG = /^\[tsclient\] \[tsserver\] Exited(?:\. Code: | with error\. )/;
+
+export function isTypeScriptLanguageServerClient(client: LspClient): boolean {
+	const { command, resolvedCommand } = client.config;
+	return (
+		TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE.test(commandBasename(command)) ||
+		(resolvedCommand !== undefined && TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE.test(commandBasename(resolvedCommand)))
+	);
+}
+
+function recordClientExit(client: LspClient, error: Error): void {
+	const failure = clientExitErrors.get(client) ?? error;
+	clientExitErrors.set(client, failure);
+	for (const pending of client.pendingRequests.values()) {
+		pending.reject(failure);
+	}
+	client.pendingRequests.clear();
+}
+
 const CLANGD_BASENAME_RE = /^clangd(?:-\d+)?(?:\.exe)?$/i;
 
 /** True when the configured or resolved binary is clangd (`clangd`, `clangd-18`, `clangd.exe`). */
@@ -2277,396 +1579,85 @@ const EXIT_TIMEOUT_MS = 1_000;
  * (`resolvedCommand ?? command`), so two configs naming the same binary
  * differently still share, while the same name resolving to different binaries
  * does not. JSON-encoded so no value can forge the separator.
- *
- * Path-like executables are canonicalized: a nested `.venv/bin/server` reached
- * through a symlink workspace must not mint a second client beside the same
- * physical binary addressed by its real path. Bare PATH names stay as names.
  */
-export function canonicalSpawnCommand(config: Pick<ServerConfig, "command" | "resolvedCommand">): string {
-	const spawnCommand = config.resolvedCommand ?? config.command;
-	return spawnCommand.includes("/") || spawnCommand.includes("\\") || path.isAbsolute(spawnCommand)
-		? resolveEquivalentPath(spawnCommand)
-		: spawnCommand;
-}
-
-/** Workspace membership paths for a live or pending client, including per-owner aliases. */
-function clientWorkspaceCwds(
-	key: string,
-	entry: { cwd: string; config: ServerConfig },
-	owner?: LspClientOwner,
-): string[] {
-	const roots = new Set<string>([path.resolve(entry.config.resolvedRoot ?? entry.cwd)]);
-	const owners = owner ? [owner] : Array.from(clientOwners.get(key) ?? []);
-	for (const item of owners) {
-		for (const root of ownerClientRoots.get(item)?.get(key) ?? []) roots.add(root);
-	}
-	return Array.from(roots);
-}
-
-function clientIsInsideWorkspace(
-	key: string,
-	entry: { cwd: string; config: ServerConfig },
-	workspace: string,
-	owner?: LspClientOwner,
-): boolean {
-	return clientWorkspaceCwds(key, entry, owner).some(cwd => workspaceContainsPath(workspace, cwd));
-}
-
 function clientKey(config: ServerConfig, cwd: string): string {
+	const spawnCommand = config.resolvedCommand ?? config.command;
 	const identity = stableStringifyJson([
 		config.args ?? [],
 		config.initOptions ?? null,
 		config.settings ?? null,
 		config.languageId ?? null,
 	]);
-	return `${canonicalSpawnCommand(config)}:${resolveEquivalentPath(cwd)}:${identity}`;
+	return `${spawnCommand}:${cwd}:${identity}`;
 }
 
 /**
- * `clientKey()` omits routing-only fields such as `fileTypes` and the raw
- * `command` spelling so a process is reused when only those change. Store them
- * per owner so overlapping sessions with different catalogs keep their own
- * status matching, and copy onto the live client only when no sibling owner
- * already published routing metadata.
- */
-function refreshReusableClientRouting(
-	key: string,
-	entry: { config: ServerConfig },
-	config: ServerConfig,
-	owner?: LspClientOwner,
-): void {
-	if (owner) setOwnerClientRouting(owner, key, { command: config.command, fileTypes: config.fileTypes });
-	const siblings = clientOwners.get(key);
-	if (owner && siblings && Array.from(siblings).some(item => item !== owner)) {
-		return;
-	}
-	entry.config.fileTypes = config.fileTypes;
-	entry.config.command = config.command;
-	if (config.resolvedCommand !== undefined) {
-		entry.config.resolvedCommand = config.resolvedCommand;
-	}
-}
-
-function clientServerRootKey(config: ServerConfig, cwd: string): string {
-	return `${canonicalSpawnCommand(config)}:${resolveEquivalentPath(cwd)}`;
-}
-
-/**
- * Shut down clients in `workspaceRoots` whose identity is absent from `configs`,
- * and return the server commands torn down.
+ * Shut down clients for `cwd` whose identity is absent from `configs`, and
+ * return the server commands torn down.
  *
  * `reload *` re-reads config from disk. Identity-aware keys make a changed
  * server resolve to a fresh client, but the process spawned from the old
  * config would stay registered and running — the idle checker that would
- * eventually reap it is opt-in and off by default. Nested clients discovered
- * lazily are part of the session lifecycle even though they are absent from
- * cwd-only startup discovery, so workspace reload tears them down too.
+ * eventually reap it is opt-in and off by default.
  */
 export function shutdownStaleClients(
 	cwd: string,
 	configs: readonly ServerConfig[],
 	signal?: AbortSignal,
-	workspaceRoots: readonly string[] = [cwd],
-	owner?: LspClientOwner,
-	retainClient?: (clientCwd: string) => boolean,
-	contains: (root: string, cwd: string) => boolean = workspaceContainsPath,
 ): Promise<string[]> {
-	const fresh = new Set(configs.map(config => clientKey(config, config.resolvedRoot ?? cwd)));
-	const roots = workspaceRoots.map(root => path.resolve(root));
-	const isRelevant = (key: string, entry: { cwd: string; config: ServerConfig }) => {
-		const cwds = clientWorkspaceCwds(key, entry, owner);
-		return (
-			roots.some(root => cwds.some(clientCwd => contains(root, clientCwd))) &&
-			!cwds.some(clientCwd => retainClient?.(clientCwd))
-		);
-	};
-	const collectRelevantEntries = () => {
-		const nextPending = Array.from(clientLocks.entries()).filter(([key, pending]) => {
-			const owners = clientOwners.get(key);
-			return (!owner || !owners || owners.has(owner)) && isRelevant(key, pending);
-		});
-		const nextClients = Array.from(clients.entries()).filter(([key, client]) => {
-			const owners = clientOwners.get(key);
-			return (!owner || !owners || owners.has(owner)) && isRelevant(key, client);
-		});
-		return { relevantPending: nextPending, relevantClients: nextClients };
-	};
-	let { relevantPending, relevantClients } = collectRelevantEntries();
-	const refreshFreshRouting = (key: string, entry: { cwd: string; config: ServerConfig }): void => {
-		if (!fresh.has(key)) return;
-		const match = configs.find(definition => clientKey(definition, definition.resolvedRoot ?? cwd) === key);
-		if (match) refreshReusableClientRouting(key, entry, match, owner);
-	};
-	for (const [key, pending] of relevantPending) refreshFreshRouting(key, pending);
-	for (const [key, client] of relevantClients) refreshFreshRouting(key, client);
-	const staleOwnedKeys = new Set([
-		...relevantPending.filter(([key]) => !fresh.has(key)).map(([key]) => key),
-		...relevantClients.filter(([key]) => !fresh.has(key)).map(([key]) => key),
-	]);
-	const releasedOwnerRoots = new Map<string, string[]>();
-	const previousReleasedGenerations = new Map<string, number | undefined>();
-	const previousCoveredRootGenerations = new Map<string, number | undefined>();
-	const previousConfigStamps = new Map<ServerConfig, number | undefined>();
-	let previousOwnerGeneration: number | undefined;
-	let thisReloadGeneration: number | undefined;
-	if (owner) {
-		for (const key of staleOwnedKeys) {
-			releasedOwnerRoots.set(key, Array.from(ownerClientRoots.get(owner)?.get(key) ?? []));
-		}
-		// `/remove-dir` passes `retainClient` for leftover workspace coverage.
-		// Advancing unused-identity generations there would reject captured
-		// configs still inside a remaining root. `reload *` and moved-root
-		// teardown omit that callback, so unused nested identities captured
-		// before reload cannot start after barriers drop.
-		const invalidateUnusedIdentities = retainClient === undefined;
-		if (invalidateUnusedIdentities || staleOwnedKeys.size > 0) {
-			previousOwnerGeneration = ownerReloadGeneration.get(owner);
-			const generation = (previousOwnerGeneration ?? 0) + 1;
-			thisReloadGeneration = generation;
-			ownerReloadGeneration.set(owner, generation);
-			let released = ownerReleasedKeyGenerations.get(owner);
-			if (!released) {
-				released = new Map();
-				ownerReleasedKeyGenerations.set(owner, released);
-			}
-			for (const key of staleOwnedKeys) {
-				previousReleasedGenerations.set(key, released.get(key));
-				released.set(key, generation);
-			}
-			const stamps = ownerConfigStamps(owner);
-			for (const config of configs) {
-				previousConfigStamps.set(config, stamps.get(config));
-				stamps.set(config, generation);
-			}
-			if (invalidateUnusedIdentities) {
-				let coveredRoots = ownerReloadRootGenerations.get(owner);
-				if (!coveredRoots) {
-					coveredRoots = new Map();
-					ownerReloadRootGenerations.set(owner, coveredRoots);
-				}
-				for (const root of roots) {
-					previousCoveredRootGenerations.set(root, coveredRoots.get(root));
-					coveredRoots.set(root, generation);
-				}
-			}
-		}
-	}
-	const unownedStaleKeys = owner
-		? new Set(Array.from(staleOwnedKeys).filter(key => releaseClientOwnerKey(key, owner)))
-		: staleOwnedKeys;
-	const retainedOwnedKeys = owner
-		? new Set(Array.from(staleOwnedKeys).filter(key => !unownedStaleKeys.has(key)))
-		: new Set<string>();
-	let stalePending = relevantPending.filter(([key]) => unownedStaleKeys.has(key));
-	let staleClients = relevantClients.filter(([key]) => unownedStaleKeys.has(key));
-	// Barrier the roots this cleanup actually covers while teardown is in
-	// flight. `/remove-dir` passes the retained session cwd as `cwd` while
-	// `workspaceRoots` is the removed directory; including `cwd` here would
-	// block unrelated clients under the remaining workspace. After a mixed
-	// failure, leftover barriers stay on command+cwd identities that did not
-	// exit so a sibling server at the same root is not stuck behind that
-	// teardown, while a replacement for the stuck command still waits.
-	const barrierRoots = new Set([
-		...roots,
-		...stalePending.flatMap(([key, pending]) => clientWorkspaceCwds(key, pending, owner)),
-		...staleClients.flatMap(([key, client]) => clientWorkspaceCwds(key, client, owner)),
-	]);
-	const leftoverKeys = new Set([
-		...stalePending.map(([, pending]) => clientServerRootKey(pending.config, pending.cwd)),
-		...staleClients.map(([, client]) => clientServerRootKey(client.config, client.cwd)),
-	]);
-	const previousBarriers: Promise<unknown>[] = [];
-	const rememberPreviousBarrier = (barrier?: Promise<unknown>): void => {
-		if (barrier && !previousBarriers.includes(barrier)) previousBarriers.push(barrier);
-	};
-	for (const root of barrierRoots) rememberPreviousBarrier(clientReloadBarriers.get(root));
-	for (const leftoverKey of leftoverKeys) rememberPreviousBarrier(clientIdentityReloadBarriers.get(leftoverKey));
-	const cleanupHolder: { promise?: Promise<string[]> } = {};
-	const dropThisCleanupBarriers = (keepIdentityKeys?: ReadonlySet<string>): void => {
-		const cleanupPromise = cleanupHolder.promise;
-		for (const root of barrierRoots) {
-			if (clientReloadBarriers.get(root) === cleanupPromise) clientReloadBarriers.delete(root);
-		}
-		for (const leftoverKey of leftoverKeys) {
-			if (clientIdentityReloadBarriers.get(leftoverKey) !== cleanupPromise) continue;
-			if (keepIdentityKeys?.has(leftoverKey)) continue;
-			clientIdentityReloadBarriers.delete(leftoverKey);
-		}
-	};
+	const fresh = new Set(configs.map(config => clientKey(config, cwd)));
+	const resolvedCwd = path.resolve(cwd);
+	const previousBarrier = clientReloadBarriers.get(resolvedCwd);
 	const cleanup = (async (): Promise<string[]> => {
-		const restoreReleasedOwners = (): void => {
-			if (!owner) return;
-			for (const key of staleOwnedKeys) {
-				if (clients.has(key) || clientLocks.has(key)) {
-					registerClientOwner(key, owner, releasedOwnerRoots.get(key));
-				}
+		if (previousBarrier) {
+			try {
+				await untilAborted(signal, previousBarrier);
+			} catch {
+				throwIfAborted(signal);
+				// A later explicit reload retries teardown after an earlier one
+				// failed; ordinary client creation remains blocked in between.
 			}
-		};
-		const clearTemporaryNestedTombstones = (entries: Iterable<[string, { cwd: string }]>): void => {
-			const primaryCwd = path.resolve(cwd);
-			for (const [key, entry] of entries) {
-				if (path.resolve(entry.cwd) !== primaryCwd) invalidatedClientKeys.delete(key);
+		}
+		for (const key of fresh) invalidatedClientKeys.delete(key);
+		// Tombstone stale identities before awaiting initialization. Existing
+		// callers keep sharing their in-flight promise; later callers cannot spawn
+		// another stale process while reload is blocked on teardown.
+		const stalePending = Array.from(clientLocks.entries()).filter(
+			([key, pending]) => path.resolve(pending.cwd) === resolvedCwd && !fresh.has(key),
+		);
+		for (const [key] of stalePending) invalidatedClientKeys.add(key);
+		for (const client of clients.values()) {
+			if (path.resolve(client.cwd) === resolvedCwd && !fresh.has(client.name)) {
+				invalidatedClientKeys.add(client.name);
 			}
-		};
-		try {
-			for (const previousBarrier of previousBarriers) {
+		}
+		await Promise.all(
+			stalePending.map(async ([, pending]) => {
 				try {
-					await untilAborted(signal, previousBarrier);
+					await untilAborted(signal, pending.promise);
 				} catch {
 					throwIfAborted(signal);
-					// A later explicit reload retries teardown after an earlier one
-					// failed; ordinary client creation remains blocked in between.
 				}
-			}
-			// An earlier overlapping reload can restore this owner after this
-			// cleanup snapshotted relevance. Re-evaluate before teardown so a
-			// cancelled predecessor cannot leave us attached to a superseded
-			// client while we start the replacement.
-			if (owner) {
-				({ relevantPending, relevantClients } = collectRelevantEntries());
-				for (const key of [
-					...relevantPending.filter(([ownedKey]) => !fresh.has(ownedKey)).map(([ownedKey]) => ownedKey),
-					...relevantClients.filter(([ownedKey]) => !fresh.has(ownedKey)).map(([ownedKey]) => ownedKey),
-				]) {
-					if (staleOwnedKeys.has(key)) continue;
-					staleOwnedKeys.add(key);
-					releasedOwnerRoots.set(key, Array.from(ownerClientRoots.get(owner)?.get(key) ?? []));
-					if (thisReloadGeneration !== undefined) {
-						let released = ownerReleasedKeyGenerations.get(owner);
-						if (!released) {
-							released = new Map();
-							ownerReleasedKeyGenerations.set(owner, released);
-						}
-						previousReleasedGenerations.set(key, released.get(key));
-						released.set(key, thisReloadGeneration);
-					}
-					if (releaseClientOwnerKey(key, owner)) unownedStaleKeys.add(key);
-					else retainedOwnedKeys.add(key);
-				}
-				stalePending = relevantPending.filter(([key]) => unownedStaleKeys.has(key));
-				staleClients = relevantClients.filter(([key]) => unownedStaleKeys.has(key));
-				const cleanupPromise = cleanupHolder.promise;
-				for (const [key, pending] of stalePending) {
-					for (const workspaceCwd of clientWorkspaceCwds(key, pending, owner)) barrierRoots.add(workspaceCwd);
-					leftoverKeys.add(clientServerRootKey(pending.config, pending.cwd));
-				}
-				for (const [key, client] of staleClients) {
-					for (const workspaceCwd of clientWorkspaceCwds(key, client, owner)) barrierRoots.add(workspaceCwd);
-					leftoverKeys.add(clientServerRootKey(client.config, client.cwd));
-				}
-				if (cleanupPromise) {
-					for (const root of barrierRoots) {
-						if (!clientReloadBarriers.has(root)) clientReloadBarriers.set(root, cleanupPromise);
-					}
-					for (const leftoverKey of leftoverKeys) {
-						if (!clientIdentityReloadBarriers.has(leftoverKey)) {
-							clientIdentityReloadBarriers.set(leftoverKey, cleanupPromise);
-						}
-					}
-				}
-			}
-			for (const key of fresh) invalidatedClientKeys.delete(key);
-			// Tombstone stale identities before awaiting initialization. Existing
-			// callers keep sharing their in-flight promise; later callers cannot spawn
-			// another stale process while reload is blocked on teardown.
-			for (const [key] of stalePending) invalidatedClientKeys.add(key);
-			for (const [key] of staleClients) invalidatedClientKeys.add(key);
-			await Promise.all(
-				stalePending.map(async ([, pending]) => {
-					try {
-						await untilAborted(signal, pending.promise);
-					} catch {
-						throwIfAborted(signal);
-					}
-				}),
-			);
-			for (const key of unownedStaleKeys) initFailures.delete(key);
+			}),
+		);
 
-			const stale = Array.from(clients.entries()).filter(
-				([key, client]) => unownedStaleKeys.has(key) && isRelevant(key, client),
+		const stale = Array.from(clients.values()).filter(
+			client => path.resolve(client.cwd) === resolvedCwd && !fresh.has(client.name),
+		);
+		const results = await Promise.all(stale.map(client => shutdownClientServer(client)));
+		const failed = stale.filter((_client, index) => results[index] !== true);
+		if (failed.length > 0) {
+			throw new Error(
+				"Failed to stop LSP server(s) with superseded configuration: " +
+					failed.map(client => client.config.command).join(", "),
 			);
-			const results = await Promise.all(stale.map(([, client]) => shutdownClientServer(client)));
-			const failed = stale.filter((_entry, index) => results[index] !== true);
-			if (failed.length > 0) {
-				restoreReleasedOwners();
-				// Confirmed-exited identities are gone from the registry.
-				// Drop their tombstones even at the shared primary root, and drop
-				// this cleanup's root barriers, so a later start of that identity
-				// or another server in the same project is not stuck behind the
-				// survivor. Identities that did not exit keep a tombstone plus an
-				// identity-scoped leftover barrier until teardown succeeds.
-				const gone = [
-					...stale.filter(([key]) => !clients.has(key) && !clientLocks.has(key)),
-					...stalePending.filter(([key]) => !clients.has(key) && !clientLocks.has(key)),
-				];
-				for (const [key] of gone) invalidatedClientKeys.delete(key);
-				const failedLeftoverKeys = new Set(
-					failed.map(([, client]) => clientServerRootKey(client.config, client.cwd)),
-				);
-				dropThisCleanupBarriers(failedLeftoverKeys);
-				throw new Error(
-					"Failed to stop LSP server(s) with superseded configuration: " +
-						failed.map(([, client]) => client.config.command).join(", "),
-				);
-			}
-			for (const key of retainedOwnedKeys) invalidatedClientKeys.delete(key);
-			// Nested identities are rediscovered lazily from a concrete file after
-			// reload. Their temporary tombstones prevent reuse during teardown, but
-			// must not permanently block the same valid identity from starting again.
-			clearTemporaryNestedTombstones(stalePending);
-			clearTemporaryNestedTombstones(stale);
-			return stale.map(([, client]) => client.config.command);
-		} catch (error) {
-			if (signal?.aborted) {
-				restoreReleasedOwners();
-				clearTemporaryNestedTombstones(stalePending);
-				clearTemporaryNestedTombstones(staleClients);
-				if (owner && thisReloadGeneration !== undefined) {
-					const currentGeneration = ownerReloadGeneration.get(owner);
-					if (currentGeneration === thisReloadGeneration) {
-						if (previousOwnerGeneration === undefined) ownerReloadGeneration.delete(owner);
-						else ownerReloadGeneration.set(owner, previousOwnerGeneration);
-					}
-					const released = ownerReleasedKeyGenerations.get(owner);
-					if (released) {
-						for (const [key, previous] of previousReleasedGenerations) {
-							if (released.get(key) !== thisReloadGeneration) continue;
-							if (previous === undefined) released.delete(key);
-							else released.set(key, previous);
-						}
-						if (released.size === 0) ownerReleasedKeyGenerations.delete(owner);
-					}
-					const stamps = ownerConfigStamps(owner);
-					for (const [config, previous] of previousConfigStamps) {
-						if (stamps.get(config) !== thisReloadGeneration) continue;
-						if (previous === undefined) stamps.delete(config);
-						else stamps.set(config, previous);
-					}
-					const coveredRoots = ownerReloadRootGenerations.get(owner);
-					if (coveredRoots) {
-						for (const [root, previous] of previousCoveredRootGenerations) {
-							if (coveredRoots.get(root) !== thisReloadGeneration) continue;
-							if (previous === undefined) coveredRoots.delete(root);
-							else coveredRoots.set(root, previous);
-						}
-						if (coveredRoots.size === 0) ownerReloadRootGenerations.delete(owner);
-					}
-				}
-				// Cancellation rolls the owner and tombstones back, so this
-				// cleanup's rejected barriers must not remain. A later unused
-				// nested identity under the same workspace would otherwise
-				// collect the aborted promise and fail until another reload.
-				dropThisCleanupBarriers();
-			}
-			throw error;
 		}
+		return stale.map(client => client.config.command);
 	})();
-	cleanupHolder.promise = cleanup;
-	for (const root of barrierRoots) clientReloadBarriers.set(root, cleanup);
-	for (const leftoverKey of leftoverKeys) clientIdentityReloadBarriers.set(leftoverKey, cleanup);
+	clientReloadBarriers.set(resolvedCwd, cleanup);
 	void cleanup.then(
 		() => {
-			dropThisCleanupBarriers();
+			if (clientReloadBarriers.get(resolvedCwd) === cleanup) clientReloadBarriers.delete(resolvedCwd);
 		},
 		() => {},
 	);
@@ -2675,199 +1666,75 @@ export function shutdownStaleClients(
 
 /** Allow an explicit user reload to retry a matching initialization failure immediately. */
 export function clearInitializationFailure(config: ServerConfig, cwd: string): void {
-	initFailures.delete(clientKey(config, config.resolvedRoot ?? cwd));
+	initFailures.delete(clientKey(config, cwd));
 }
 
-export function clearWorkspaceInitializationFailures(
-	workspaceRoots: readonly string[],
-	owner?: LspClientOwner,
-	retainFailure?: (cwd: string) => boolean,
-): void {
-	const roots = workspaceRoots.map(root => path.resolve(root));
-	const ownedKeys = owner ? ownerClientKeys.get(owner) : undefined;
-	for (const [key, failure] of initFailures) {
-		if (owner && !ownedKeys?.has(key) && !failure.owners?.has(owner)) continue;
-		if (retainFailure?.(failure.cwd)) continue;
-		if (roots.some(root => workspaceContainsPath(root, failure.cwd))) initFailures.delete(key);
+/**
+ * Environment that activates the Python virtual environment in `dir` (`.venv` or
+ * `venv`), as `source <venv>/bin/activate` would. Python servers analyze against the
+ * interpreter they find on PATH; pyright does not look for a project venv on its own.
+ */
+async function virtualEnvOverlay(dir: string): Promise<Record<string, string> | undefined> {
+	for (const name of [".venv", "venv"]) {
+		const venv = path.join(dir, name);
+		if (!(await Bun.file(path.join(venv, "pyvenv.cfg")).exists())) continue;
+		const bin = path.join(venv, process.platform === "win32" ? "Scripts" : "bin");
+		return { VIRTUAL_ENV: venv, PATH: [bin, Bun.env.PATH].filter(Boolean).join(path.delimiter) };
 	}
-}
-
-function collectReloadBarriers(config: ServerConfig, cwd: string): Promise<unknown>[] {
-	const reloadBarriers: Promise<unknown>[] = [];
-	const leftoverBarrier = clientIdentityReloadBarriers.get(clientServerRootKey(config, cwd));
-	if (leftoverBarrier) reloadBarriers.push(leftoverBarrier);
-	const membershipCwd = config.resolvedRoot ?? cwd;
-	for (const [root, barrier] of clientReloadBarriers) {
-		if (!workspaceContainsPath(root, membershipCwd) || reloadBarriers.includes(barrier)) continue;
-		reloadBarriers.push(barrier);
-	}
-	return reloadBarriers;
-}
-
-export function ownerConfigGeneration(owner?: LspClientOwner): number {
-	return owner ? (ownerReloadGeneration.get(owner) ?? 0) : 0;
-}
-
-function ownerConfigStamps(owner: LspClientOwner): WeakMap<ServerConfig, number> {
-	let stamps = configReloadGenerations.get(owner);
-	if (!stamps) {
-		stamps = new WeakMap();
-		configReloadGenerations.set(owner, stamps);
-	}
-	return stamps;
-}
-
-export function stampOwnerConfigGeneration(config: ServerConfig, owner?: LspClientOwner, generation?: number): number {
-	if (!owner) return generation ?? 0;
-	const stamps = ownerConfigStamps(owner);
-	const stamped = stamps.get(config);
-	if (stamped !== undefined) return stamped;
-	const resolved = generation ?? ownerConfigGeneration(owner);
-	stamps.set(config, resolved);
-	return resolved;
-}
-
-function capturedBeforeOwnerReload(config: ServerConfig, key: string, cwd: string, owner?: LspClientOwner): boolean {
-	if (!owner) return false;
-	const stamp = stampOwnerConfigGeneration(config, owner);
-	const releasedAt = ownerReleasedKeyGenerations.get(owner)?.get(key);
-	if (releasedAt !== undefined && stamp < releasedAt) return true;
-	const coveredRoots = ownerReloadRootGenerations.get(owner);
-	if (!coveredRoots) return false;
-	for (const [root, generation] of coveredRoots) {
-		if (stamp < generation && workspaceContainsPath(root, cwd)) return true;
-	}
-	return false;
-}
-
-function canReuseClientDuringReload(
-	key: string,
-	owner: LspClientOwner | undefined,
-	reloadBarriers: readonly Promise<unknown>[],
-	config: ServerConfig,
-	cwd: string,
-): boolean {
-	if (!owner) return true;
-	if (clientOwners.get(key)?.has(owner) === true) return true;
-	if (capturedBeforeOwnerReload(config, key, cwd, owner)) return false;
-	return reloadBarriers.length === 0;
+	return undefined;
 }
 
 /**
  * Get or create an LSP client for the given server configuration and working directory.
  * @param config - Server configuration
  * @param cwd - Working directory
- * @param initTimeoutMs - Optional hard deadline for the initialize handshake (warmup / other
- *   short-lived callers). When set it takes precedence over `signal` inside `sendRequest`.
- * @param signal - Optional caller abort signal. Threaded into the initialize `sendRequest`
- *   and the `initialized` notification so a wedged server surfaces the caller's
- *   timeout/cancel instead of falling back to the internal 30s default.
+ * @param initTimeoutMs - Optional startup deadline for warmup or other short-lived callers.
+ * @param signal - Caller cancellation or a shorter deadline, observed throughout the handshake.
  */
 export async function getOrCreateClient(
 	config: ServerConfig,
 	cwd: string,
 	initTimeoutMs?: number,
 	signal?: AbortSignal,
-	owner?: LspClientOwner,
 ): Promise<LspClient> {
-	stampOwnerConfigGeneration(config, owner);
-	const originCwd = path.resolve(cwd);
-	const routedRoot = config.resolvedRoot ?? cwd;
-	cwd = resolveEquivalentPath(routedRoot);
 	const key = clientKey(config, cwd);
-	const reloadBarriers = collectReloadBarriers(config, cwd);
-	const rememberAcquiredIdleTimeout = (client?: LspClient): void => {
-		rememberIdleTimeoutOrigins(key, owner, originCwd);
-		if (client) maybeStartIdleChecker(client);
-	};
 	// Check if client already exists
 	const existingClient = clients.get(key);
-	if (
-		existingClient &&
-		!invalidatedClientKeys.has(key) &&
-		canReuseClientDuringReload(key, owner, reloadBarriers, config, cwd)
-	) {
-		registerClientOwner(key, owner, routedRoot);
+	if (existingClient && !invalidatedClientKeys.has(key)) {
 		existingClient.lastActivity = Date.now();
-		refreshReusableClientRouting(key, existingClient, config, owner);
-		rememberAcquiredIdleTimeout(existingClient);
+		maybeStartIdleChecker(existingClient);
 		return existingClient;
 	}
 
 	// Check if another coroutine is already creating this client
 	const existingLock = clientLocks.get(key);
-	if (existingLock && canReuseClientDuringReload(key, owner, reloadBarriers, config, cwd)) {
-		registerClientOwner(key, owner, routedRoot);
-		if (owner) existingLock.owners.add(owner);
-		try {
-			const client = await existingLock.promise;
-			refreshReusableClientRouting(key, client, config, owner);
-			rememberAcquiredIdleTimeout(client);
-			return client;
-		} catch (error) {
-			releaseOwnerIfUnpublished(key, owner);
-			throw error;
-		}
+	if (existingLock) {
+		return existingLock.promise;
 	}
 	if (invalidatedClientKeys.has(key)) {
 		throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 	}
-	if (capturedBeforeOwnerReload(config, key, cwd, owner)) {
-		throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
-	}
+
 	// Do not start a fresh identity until superseded processes are confirmed stopped.
-	// In-flight workspace reload barriers are keyed by known roots, so a nested
-	// client that was not in the snapshot must still wait on any ancestor
-	// workspace barrier. After a mixed teardown failure, leftover barriers stay
-	// on the command+cwd identities that did not exit rather than their shared
-	// root. After that wait, the captured `config`/`key` may itself be stale —
-	// reject it so the caller re-resolves from the reloaded definition instead
-	// of spawning the pre-reload command/args/settings. Owner-scoped reload
-	// advances this owner's generation even when no client was owned yet, so a
-	// sequential `rename_file` server list captured before `reload *` cannot
-	// start an unused nested identity after barriers drop. Cached reuse above
-	// is also barrier-aware: a reloading owner cannot reattach to a client kept
-	// alive by another session until this wait finishes, and both the post-wait
-	// lookup and a request that arrives after barrier removal still require that
-	// owner to hold the published identity. Otherwise a concurrent old-config
-	// request would rejoin the overlapping process and leave this session
-	// attached to both the superseded client and its replacement.
-	if (reloadBarriers.length > 0) {
+	const reloadBarrier = clientReloadBarriers.get(path.resolve(cwd));
+	if (reloadBarrier) {
 		try {
-			for (const reloadBarrier of reloadBarriers) {
-				await untilAborted(signal, reloadBarrier);
-			}
+			await untilAborted(signal, reloadBarrier);
 		} catch (error) {
 			throwIfAborted(signal);
 			throw error;
 		}
 		const clientAfterReload = clients.get(key);
-		if (
-			clientAfterReload &&
-			!invalidatedClientKeys.has(key) &&
-			canReuseClientDuringReload(key, owner, reloadBarriers, config, cwd)
-		) {
-			registerClientOwner(key, owner, routedRoot);
+		if (clientAfterReload && !invalidatedClientKeys.has(key)) {
 			clientAfterReload.lastActivity = Date.now();
-			refreshReusableClientRouting(key, clientAfterReload, config, owner);
-			rememberAcquiredIdleTimeout(clientAfterReload);
+			maybeStartIdleChecker(clientAfterReload);
 			return clientAfterReload;
 		}
 		const lockAfterReload = clientLocks.get(key);
-		if (lockAfterReload && canReuseClientDuringReload(key, owner, reloadBarriers, config, cwd)) {
-			registerClientOwner(key, owner, routedRoot);
-			if (owner) lockAfterReload.owners.add(owner);
-			try {
-				const client = await lockAfterReload.promise;
-				refreshReusableClientRouting(key, client, config, owner);
-				rememberAcquiredIdleTimeout(client);
-				return client;
-			} catch (error) {
-				releaseOwnerIfUnpublished(key, owner);
-				throw error;
-			}
+		if (lockAfterReload) return lockAfterReload.promise;
+		if (invalidatedClientKeys.has(key)) {
+			throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 		}
-		throw new Error(`LSP configuration was superseded during reload: ${config.command}`);
 	}
 
 	// Fail fast on a recent deterministic init failure instead of re-spawning
@@ -2875,10 +1742,6 @@ export async function getOrCreateClient(
 	const recentFailure = initFailures.get(key);
 	if (recentFailure) {
 		if (Date.now() - recentFailure.at < INIT_FAILURE_BACKOFF_MS) {
-			if (owner) {
-				if (!recentFailure.owners) recentFailure.owners = new Set();
-				recentFailure.owners.add(owner);
-			}
 			throw new Error(`LSP server ${config.command} failed to initialize recently: ${recentFailure.message}`);
 		}
 		initFailures.delete(key);
@@ -2886,13 +1749,11 @@ export async function getOrCreateClient(
 
 	// Create new client with lock
 	const lockToken = Symbol();
-	const pendingOwners = new Set<LspClientOwner>();
-	if (owner) pendingOwners.add(owner);
 	const clientPromise = (async () => {
 		const baseCommand = config.resolvedCommand ?? config.command;
 		const baseArgs = config.args ?? [];
-		// Sent in both the mux handshake and `initialize`: a reused shared server
-		// answers `initialize` from cache, so the mux keys servers on these options.
+		// Sent in both the daemon open params and `initialize`: a reused shared server
+		// answers `initialize` from cache, so the daemon keys servers on these options.
 		// clangd reports per-document build status only when asked; diagnostics waits use it
 		// to tell a finished rebuild from one still running. User options take precedence.
 		const initializationOptions = isClangdConfig(config)
@@ -2900,22 +1761,28 @@ export async function getOrCreateClient(
 			: (config.initOptions ?? {});
 
 		// Wrap with lspmux if available and supported
-		const { command, args, env } = isLspmuxSupported(baseCommand)
+		const wrapped = isLspmuxSupported(baseCommand)
 			? await getLspmuxCommand(baseCommand, baseArgs)
 			: { command: baseCommand, args: baseArgs };
+		const { command, args } = wrapped;
+		const venvEnv = await virtualEnvOverlay(cwd);
+		const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
 
-		// Prefer the broker-shared server unless an external lspmux wrapper is
+		// Prefer the daemon-shared server unless an external lspmux wrapper is
 		// already multiplexing this command. Any shared-path failure falls back
-		// to a private spawn so LSP never regresses on broker trouble.
-		let proc: LspTransport | null = null;
-		if (isSharedLspEnabled() && command === baseCommand) {
-			proc = await connectSharedLspTransport({ command, args, cwd, env, initializationOptions, signal });
-		}
-		proc ??= ptree.spawn([command, ...args], {
-			cwd,
-			stdin: "pipe",
-			env: env ? { ...Bun.env, ...env } : undefined,
-		});
+		// to a private spawn so LSP never regresses on daemon trouble.
+		const sharedProc =
+			isSharedLspEnabled() && command === baseCommand
+				? await connectSharedLspTransport({ command, args, cwd, env, initializationOptions, signal })
+				: null;
+		const proc =
+			sharedProc ??
+			ptree.spawn([command, ...args], {
+				cwd,
+				stdin: "pipe",
+				detached: process.platform !== "win32",
+				env: env ? { ...Bun.env, ...env } : undefined,
+			});
 
 		const projectLoad = createProjectLoad();
 		const client: LspClient = {
@@ -2924,9 +1791,9 @@ export async function getOrCreateClient(
 			proc,
 			config,
 			requestId: 0,
-			diagnostics: new EquivalentUriMap(cwd),
-			publishedDiagnostics: new EquivalentUriMap(cwd),
-			pulledDiagnostics: new EquivalentUriMap(cwd),
+			diagnostics: new EquivalentUriMap(),
+			publishedDiagnostics: new EquivalentUriMap(),
+			pulledDiagnostics: new EquivalentUriMap(),
 			diagnosticsVersion: 0,
 			dynamicCapabilityRegistrations: new Map(),
 			openFiles: new Map(),
@@ -2936,47 +1803,46 @@ export async function getOrCreateClient(
 			lastActivity: Date.now(),
 			startedAt: Date.now(),
 			writeQueue: Promise.resolve(),
-			activeProgressTokens: new Set(),
+			activeProgressTokens: new Map(),
 			...projectLoad.signal,
 		};
 		projectLoadExtenders.set(client, projectLoad.extend);
 
 		// Register crash recovery - remove client on process exit
 		proc.exited.then(() => {
-			if (clients.get(key) === client) {
-				clients.delete(key);
-				dropClientOwnership(key);
-			}
+			// Strip informational log lines (e.g. marksman's [INF]/[DBG] prefix)
+			// — they are startup noise, not actionable errors.
+			const stderr = proc
+				.peekStderr()
+				.trim()
+				.split("\n")
+				.filter(line => !/^\[\d{2}:\d{2}:\d{2} (?:INF|DBG|VRB)\]/.test(line))
+				.join("\n")
+				.trim();
+			const code = proc.exitCode;
+			const err = new Error(
+				stderr ? `LSP server exited (code ${code}): ${stderr}` : `LSP server exited unexpectedly (code ${code})`,
+			);
+			if (clients.get(key) === client) clients.delete(key);
 			maybeStopIdleChecker();
-			if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
 			client.resolveProjectLoaded();
 			client.watchedFiles?.close();
 
-			// Reject any pending requests — the server is gone, they will never complete.
-			if (client.pendingRequests.size > 0) {
-				// Strip informational log lines (e.g. marksman's [INF]/[DBG] prefix)
-				// — they are startup noise, not actionable errors.
-				const rawStderr = proc.peekStderr().trim();
-				const stderr = rawStderr
-					.split("\n")
-					.filter(line => !/^\[\d{2}:\d{2}:\d{2} (?:INF|DBG|VRB)\]/.test(line))
-					.join("\n")
-					.trim();
-				const code = proc.exitCode;
-				const err = new Error(
-					stderr ? `LSP server exited (code ${code}): ${stderr}` : `LSP server exited unexpectedly (code ${code})`,
-				);
-				for (const pending of client.pendingRequests.values()) {
-					pending.reject(err);
-				}
-				client.pendingRequests.clear();
-			}
+			recordClientExit(client, err);
 		});
 
 		// Start background message reader. The client is shared by every session
 		// in the process, so its reader's records name none of them.
 		logger.withoutContext(() => startMessageReader(client));
 
+		const defaultStartupMs = signal ? LSP_STARTUP_MAX_MS : DEFAULT_REQUEST_TIMEOUT_MS;
+		const startupMs = Math.min(initTimeoutMs ?? defaultStartupMs, LSP_STARTUP_MAX_MS);
+		const startup = new AbortController();
+		const startupTimer = setTimeout(
+			() => startup.abort(new LspRequestTimeoutError("initialize", startupMs)),
+			startupMs,
+		);
+		const startupSignal = signal ? AbortSignal.any([signal, startup.signal]) : startup.signal;
 		try {
 			// Send initialize request
 			const initResult = (await sendRequest(
@@ -2984,14 +1850,13 @@ export async function getOrCreateClient(
 				"initialize",
 				{
 					processId: process.pid,
-					rootUri: fileToUri(cwd, cwd),
+					rootUri: fileToUri(cwd),
 					rootPath: cwd,
 					capabilities: client.config.watchFiles === false ? CLIENT_CAPABILITIES : WATCHING_CLIENT_CAPABILITIES,
 					initializationOptions,
 					workspaceFolders: currentWorkspaceFolders(client),
 				},
-				signal,
-				initTimeoutMs,
+				startupSignal,
 			)) as { capabilities?: unknown };
 
 			if (!initResult) {
@@ -3001,12 +1866,12 @@ export async function getOrCreateClient(
 			client.serverCapabilities = initResult.capabilities as LspClient["serverCapabilities"];
 
 			// Finish the initialize handshake before publishing the client as ready.
-			await sendNotification(client, "initialized", {}, signal);
+			await sendNotification(client, "initialized", {}, startupSignal);
 			await sendNotification(
 				client,
 				"workspace/didChangeConfiguration",
 				{ settings: config.settings ?? {} },
-				signal,
+				startupSignal,
 			);
 
 			client.status = "ready";
@@ -3019,46 +1884,37 @@ export async function getOrCreateClient(
 				throw new Error(`LSP configuration was superseded during initialization: ${config.command}`);
 			}
 			clients.set(key, client);
-			rememberAcquiredIdleTimeout(client);
+			maybeStartIdleChecker(client);
 			initFailures.delete(key);
 			return client;
 		} catch (err) {
 			// Clean up on initialization failure
 			client.status = "error";
-			const waitingOwners = pendingOwners.size > 0 ? pendingOwners : clientOwners.get(key);
-			unpublishClient(key, client);
-			proc.kill();
-			const message = err instanceof Error ? err.message : String(err);
-			// Negative-cache deterministic failures. Timeouts under a
-			// caller-shortened deadline (warmup/writethrough) and caller-signal
-			// aborts are transient — the server may simply be slow or the user may
-			// have cancelled, so a later call with a fresh deadline should retry.
-			if (
-				!signal?.aborted &&
-				!message.includes("configuration was superseded") &&
-				!(initTimeoutMs !== undefined && message.includes("timed out"))
-			) {
-				initFailures.set(key, {
-					at: Date.now(),
-					message,
-					cwd,
-					owners:
-						waitingOwners && waitingOwners.size > 0
-							? new Set(waitingOwners)
-							: owner
-								? new Set([owner])
-								: undefined,
-				});
+			if (clients.get(key) === client) clients.delete(key);
+			// An uninitialized launcher has no LSP shutdown handshake. Kill the local
+			// process group immediately, or detach so the daemon kills its group.
+			if (proc instanceof ptree.ChildProcess) proc.kill(undefined, -1);
+			else proc.kill();
+			const cause = err instanceof Error ? err.message : String(err);
+			const message = `Failed to initialize LSP server ${command}: ${cause}`;
+			if (signal?.aborted) {
+				// Preserve explicit caller cancellation. Tool deadlines still need the command
+				// in their reported error, rather than the generic post-start request timeout.
+				if (!isTimeoutError(signal.reason)) throw err;
+				throw new ToolError(message);
 			}
-			releaseOwnerIfUnpublished(key, owner);
-			throw err;
+			// Short warmup/writethrough budgets don't prove the server is broken.
+			if (initTimeoutMs === undefined || !startup.signal.aborted || startupMs === LSP_STARTUP_MAX_MS) {
+				initFailures.set(key, { at: Date.now(), message });
+			}
+			throw new Error(message, { cause: err });
 		} finally {
+			clearTimeout(startupTimer);
 			if (clientLocks.get(key)?.token === lockToken) clientLocks.delete(key);
 		}
 	})();
-	registerClientOwner(key, owner, routedRoot);
-	if (owner) setOwnerClientRouting(owner, key, { command: config.command, fileTypes: config.fileTypes });
-	clientLocks.set(key, { promise: clientPromise, cwd, config, token: lockToken, owners: pendingOwners });
+
+	clientLocks.set(key, { promise: clientPromise, cwd, config, token: lockToken });
 	return clientPromise;
 }
 
@@ -3067,39 +1923,19 @@ export async function getActiveOrPendingClient(
 	config: ServerConfig,
 	cwd: string,
 	signal?: AbortSignal,
-	owner?: LspClientOwner,
 ): Promise<LspClient | undefined> {
-	const originCwd = path.resolve(cwd);
-	const routedRoot = config.resolvedRoot ?? cwd;
-	stampOwnerConfigGeneration(config, owner);
-	cwd = resolveEquivalentPath(routedRoot);
 	throwIfAborted(signal);
-	const key = clientKey(config, cwd);
-	const reloadBarriers = collectReloadBarriers(config, cwd);
-	const rememberAcquiredIdleTimeout = (acquired: LspClient): void => {
-		rememberIdleTimeoutOrigins(key, owner, originCwd);
-		maybeStartIdleChecker(acquired);
-	};
-	const client = clients.get(key);
-	if (client && canReuseClientDuringReload(key, owner, reloadBarriers, config, cwd)) {
-		registerClientOwner(key, owner, routedRoot);
+	const client = clients.get(clientKey(config, cwd));
+	if (client) {
 		client.lastActivity = Date.now();
-		refreshReusableClientRouting(key, client, config, owner);
-		rememberAcquiredIdleTimeout(client);
 		return client;
 	}
 
-	const pending = clientLocks.get(key);
-	if (!pending || !canReuseClientDuringReload(key, owner, reloadBarriers, config, cwd)) return undefined;
-	registerClientOwner(key, owner, routedRoot);
-	if (owner) pending.owners.add(owner);
+	const pending = clientLocks.get(clientKey(config, cwd));
+	if (!pending) return undefined;
 	try {
-		const acquired = await untilAborted(signal, pending.promise);
-		refreshReusableClientRouting(key, acquired, config, owner);
-		rememberAcquiredIdleTimeout(acquired);
-		return acquired;
+		return await untilAborted(signal, pending.promise);
 	} catch {
-		releaseOwnerIfUnpublished(key, owner);
 		throwIfAborted(signal);
 		return undefined;
 	}
@@ -3172,6 +2008,24 @@ function closeIdleFiles(client: LspClient, signal?: AbortSignal): void {
 	}
 }
 
+/** Sends `textDocument/didOpen` for `uri` (its version continuing past an idle close) and tracks it as open. */
+async function openTrackedDocument(
+	client: LspClient,
+	uri: string,
+	languageId: string,
+	content: string,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
+	await sendNotification(
+		client,
+		"textDocument/didOpen",
+		{ textDocument: { uri, languageId, version, text: content } },
+		signal,
+	);
+	trackOpenedFile(client, uri, languageId, version, content);
+}
+
 /**
  * Track a document the server just opened at `version`. A document OMP closed
  * (for idleness, or to reopen it for diagnostics) is marked reopened, so diagnostics
@@ -3187,6 +2041,10 @@ function trackOpenedFile(client: LspClient, uri: string, languageId: string, ver
 		reopenedAt: reopened ? Date.now() : undefined,
 	});
 	client.lastActivity = Date.now();
+	if (!silentLoadOpenedClients.has(client)) {
+		silentLoadOpenedClients.add(client);
+		settleProjectLoadWithoutProgress(client);
+	}
 }
 
 /**
@@ -3195,7 +2053,7 @@ function trackOpenedFile(client: LspClient, uri: string, languageId: string, ver
  */
 export async function ensureFileOpen(client: LspClient, filePath: string, signal?: AbortSignal): Promise<void> {
 	throwIfAborted(signal);
-	const uri = fileToUri(filePath, client.cwd);
+	const uri = fileToUri(filePath);
 	const lockKey = `${client.name}:${uri}`;
 
 	// Check if file is already open
@@ -3233,22 +2091,7 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 		throwIfAborted(signal);
 
 		closeIdleFiles(client, signal);
-		const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
-		await sendNotification(
-			client,
-			"textDocument/didOpen",
-			{
-				textDocument: {
-					uri,
-					languageId,
-					version,
-					text: content,
-				},
-			},
-			signal,
-		);
-
-		trackOpenedFile(client, uri, languageId, version, content);
+		await openTrackedDocument(client, uri, languageId, content, signal);
 	})();
 
 	fileOperationLocks.set(lockKey, openPromise);
@@ -3459,7 +2302,7 @@ export async function syncContent(
 	content: string,
 	signal?: AbortSignal,
 ): Promise<void> {
-	const uri = fileToUri(filePath, client.cwd);
+	const uri = fileToUri(filePath);
 	const lockKey = `${client.name}:${uri}`;
 	throwIfAborted(signal);
 
@@ -3481,21 +2324,7 @@ export async function syncContent(
 			// Open file with provided content instead of reading from disk
 			await ensureWorkspaceFolder(client, filePath, signal);
 			const languageId = client.config.languageId ?? detectLanguageId(filePath);
-			const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
-			await sendNotification(
-				client,
-				"textDocument/didOpen",
-				{
-					textDocument: {
-						uri,
-						languageId,
-						version,
-						text: content,
-					},
-				},
-				signal,
-			);
-			trackOpenedFile(client, uri, languageId, version, content);
+			await openTrackedDocument(client, uri, languageId, content, signal);
 			return;
 		}
 
@@ -3539,7 +2368,7 @@ function saveIncludesText(client: LspClient): boolean {
  * back only for servers that asked for it.
  */
 export async function notifySaved(client: LspClient, filePath: string, signal?: AbortSignal): Promise<void> {
-	const uri = fileToUri(filePath, client.cwd);
+	const uri = fileToUri(filePath);
 	const info = client.openFiles.get(uri);
 	if (!info) return; // File not open, nothing to notify
 	info.lastUsedAt = Date.now();
@@ -3556,6 +2385,10 @@ export async function notifySaved(client: LspClient, filePath: string, signal?: 
 	client.lastActivity = Date.now();
 }
 
+function isPathInsideWorkspace(filePath: string, workspace: string): boolean {
+	return pathIsWithinLexical(workspace, path.resolve(filePath));
+}
+
 /** Budget for the one-way watched-files notification: a wedged server that
  *  stops draining stdin must never hang the filesystem mutation that
  *  triggered it. Failures degrade to a debug log below. */
@@ -3568,54 +2401,42 @@ const WATCHED_FILES_NOTIFY_TIMEOUT_MS = 2_000;
  * open documents, so those overlays are refreshed after the watcher notification.
  * This also covers sibling files that are not open text documents, such as generated
  * CSS modules or type files that another edited document imports immediately.
- * Unpublished overwrite-destination clients stay off the live map but still
- * receive these notifications when passed as `deferredClients`.
  *
  * The underlying stdin write drain is self-bounded by
  * {@link WATCHED_FILES_NOTIFY_TIMEOUT_MS}; only an abort of the caller's
  * `signal` rejects.
  */
 export async function notifyWorkspaceWatchedFiles(
-	workspace: string | readonly string[],
+	cwd: string,
 	changes: readonly WatchedFileChange[],
 	signal?: AbortSignal,
-	deferredClients: readonly LspClient[] = [],
 ): Promise<void> {
 	throwIfAborted(signal);
 	if (changes.length === 0) return;
 
-	const workspaceRoots = (typeof workspace === "string" ? [workspace] : workspace).map(root => path.resolve(root));
-	const seenClients = new Set<LspClient>();
-	const candidateClients: LspClient[] = [];
-	for (const client of [...clients.values(), ...deferredClients]) {
-		if (seenClients.has(client)) continue;
-		seenClients.add(client);
-		candidateClients.push(client);
-	}
-	const activeClients = candidateClients.filter(
-		client =>
-			client.status === "ready" && workspaceRoots.some(root => clientIsInsideWorkspace(client.name, client, root)),
+	const workspace = path.resolve(cwd);
+	const activeClients = Array.from(clients.values()).filter(
+		client => client.status === "ready" && path.resolve(client.cwd) === workspace,
 	);
 	if (activeClients.length === 0) return;
 
+	// Name a file in another checkout the way its documents are opened.
+	const documentPaths = await Promise.all(changes.map(change => workspaceDocumentPath(cwd, change.filePath)));
 	const timeoutSignal = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);
 	const sendSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	const results = await Promise.allSettled(
 		activeClients.map(async client => {
-			const clientRoots = clientWorkspaceCwds(client.name, client);
-			const served = await Promise.all(changes.map(change => clientServesPath(client, change.filePath)));
-			const clientChanges = changes.flatMap((change, index) => {
-				const documentUri = fileToUri(change.filePath, client.cwd);
-				const openUris = openDocumentUrisForChange(client, documentUri);
-				if (
-					!served[index] &&
-					!clientRoots.some(root => workspaceContainsPath(root, change.filePath)) &&
-					openUris.length === 0
-				) {
-					return [];
-				}
-				const uris = openUris.length > 0 ? openUris : [documentUri];
-				return uris.map(uri => {
+			const served = await Promise.all(documentPaths.map(filePath => clientServesPath(client, filePath)));
+			const clientChanges = changes
+				.map((change, index) => ({ change, filePath: documentPaths[index], served: served[index] }))
+				.filter(entry => entry.served)
+				.map(({ change, filePath }) => {
+					const uri = fileToUri(filePath);
+					// Keep a report echoing the open document's version only while OMP's own
+					// write is in flight: the writethrough synced the overlay before writing, so
+					// the report already answers the new disk text, and a publish that beat this
+					// notification must not be lost. Any other write (the ACP bridge, for one)
+					// leaves the overlay on the old text, so its report is stale.
 					const published = client.diagnostics.get(uri);
 					const current =
 						change.type === FileChangeType.Changed &&
@@ -3628,7 +2449,6 @@ export async function notifyWorkspaceWatchedFiles(
 					}
 					return { uri, type: change.type };
 				});
-			});
 			if (clientChanges.length === 0) return;
 			const params = { changes: clientChanges };
 			// The watcher sees these writes too; it skips echoing them (the mux does this for shared servers).
@@ -3641,10 +2461,7 @@ export async function notifyWorkspaceWatchedFiles(
 	throwIfAborted(signal);
 	for (const result of results) {
 		if (result.status === "rejected") {
-			logger.debug("LSP watched-files notification failed", {
-				workspace: workspaceRoots.join(", "),
-				error: String(result.reason),
-			});
+			logger.debug("LSP watched-files notification failed", { cwd, error: String(result.reason) });
 		}
 	}
 }
@@ -3696,7 +2513,7 @@ async function refreshDocument(
 	signal?: AbortSignal,
 ): Promise<boolean> {
 	throwIfAborted(signal);
-	const uri = fileToUri(filePath, client.cwd);
+	const uri = fileToUri(filePath);
 	const lockKey = `${client.name}:${uri}`;
 
 	const existingLock = fileOperationLocks.get(lockKey);
@@ -3853,13 +2670,7 @@ async function waitForExit(client: LspClient, timeoutMs: number): Promise<boolea
  * failed teardown, not a completed restart.
  */
 export async function shutdownClientInstance(client: LspClient): Promise<boolean> {
-	const unpublished = clients.get(client.name) === client;
-	const snapshot = unpublished ? snapshotClientOwnership(client.name) : unpublishedClientOwnership.get(client);
-	if (unpublished) {
-		if (snapshot) unpublishedClientOwnership.set(client, snapshot);
-		clients.delete(client.name);
-		dropClientOwnership(client.name);
-	}
+	if (clients.get(client.name) === client) clients.delete(client.name);
 	maybeStopIdleChecker();
 
 	const err = new Error("LSP client shutdown");
@@ -3868,43 +2679,28 @@ export async function shutdownClientInstance(client: LspClient): Promise<boolean
 	}
 	client.pendingRequests.clear();
 
-	const dropIfStillThisInstance = (): void => {
-		if (clients.get(client.name) === client) dropClientOwnership(client.name);
-		else if (unpublished && !clients.has(client.name)) dropClientOwnership(client.name);
-	};
-
 	const shutdownCompleted = await sendRequest(client, "shutdown", null, undefined, SHUTDOWN_TIMEOUT_MS).then(
 		() => true,
 		() => false,
 	);
 	if (shutdownCompleted) {
 		await sendNotification(client, "exit", undefined).catch(() => {});
-		if (await waitForExit(client, EXIT_TIMEOUT_MS)) {
-			dropIfStillThisInstance();
-			return true;
-		}
+		if (await waitForExit(client, EXIT_TIMEOUT_MS)) return true;
 	}
 
 	client.proc.kill();
 	const exited = await waitForExit(client, EXIT_TIMEOUT_MS);
-	if (!exited) {
-		unpublishedClientOwnership.delete(client);
-		if (!clients.has(client.name)) {
-			clients.set(client.name, client);
-			if (snapshot) restoreClientOwnership(client.name, snapshot);
-			maybeStartIdleChecker(client);
-		}
-		return false;
+	if (!exited && !clients.has(client.name)) {
+		clients.set(client.name, client);
+		maybeStartIdleChecker(client);
 	}
-	unpublishedClientOwnership.delete(client);
-	dropIfStillThisInstance();
-	return true;
+	return exited;
 }
 
 /**
  * Tear down a client together with the language-server process behind it.
  *
- * A broker-shared link's own `shutdown`/`exit` only detaches it: the mux answers
+ * A daemon-shared link's own `shutdown`/`exit` only detaches it: the daemon answers
  * both and keeps the server idle for reuse. When the server must not survive —
  * a restart, or a superseded configuration that no reconnect will ask for —
  * ask the mux to kill the link's server first (best-effort: the link may be the
@@ -3996,13 +2792,15 @@ function sendRequestOnce(
 	signal?: AbortSignal,
 	timeoutMs?: number,
 ): Promise<unknown> {
-	// Atomically increment and capture request ID
-	const id = ++client.requestId;
 	if (signal?.aborted) {
 		const reason = signal.reason instanceof Error ? signal.reason : new ToolAbortError();
 		return Promise.reject(reason);
 	}
+	// A caller can still hold the client after exit cleanup drained its pending requests.
+	const exitError = clientExitErrors.get(client);
+	if (exitError) return Promise.reject(exitError);
 
+	const id = ++client.requestId;
 	const request: LspJsonRpcRequest = {
 		jsonrpc: "2.0",
 		id,
@@ -4085,7 +2883,8 @@ function sendRequestOnce(
 }
 
 /**
- * Send an LSP notification (no response expected).
+ * Send an LSP notification (no response expected) and count it as activity
+ * for the idle timeout.
  * `signal` bounds the underlying `sink.flush()` — without it a server that
  * stops draining stdin blocks every future write on the client's write queue.
  */
@@ -4095,34 +2894,32 @@ export async function sendNotification(
 	params: unknown,
 	signal?: AbortSignal,
 ): Promise<void> {
+	client.lastActivity = Date.now();
+	await writeNotification(client, method, params, signal);
+}
+
+/**
+ * Write an LSP notification without counting it as activity: for traffic omp
+ * relays rather than initiates, such as forwarded watched-file changes.
+ */
+function writeNotification(client: LspClient, method: string, params: unknown, signal?: AbortSignal): Promise<void> {
 	const notification: LspJsonRpcNotification = {
 		jsonrpc: "2.0",
 		method,
 		params,
 	};
-
-	client.lastActivity = Date.now();
-	await queueWriteMessage(client, notification, signal);
+	return queueWriteMessage(client, notification, signal);
 }
 
 /**
  * Shutdown all LSP clients.
- *
- * Ownership stays on each live process until `shutdownClientInstance` confirms
- * exit. Clearing those maps first leaves a force-kill survivor ownerless, so
- * status hides it and an overlapping reload can tear it down.
- *
- * Owner reload generations stay monotonic: per-owner config stamps live in
- * WeakMaps that cannot be reset with the live clients, so zeroing these
- * counters would let a pre-shutdown stamp survive the next reload.
  */
 export async function shutdownAll(): Promise<void> {
 	stopIdleChecker();
 	invalidatedClientKeys.clear();
 	clientReloadBarriers.clear();
-	clientIdentityReloadBarriers.clear();
-	initFailures.clear();
 	const clientsToShutdown = Array.from(clients.values());
+	clients.clear();
 	// Mid-initialize clients live only in clientLocks (publication is deferred
 	// until init succeeds) — without this, their server processes outlive
 	// shutdown. Failed init promises already cleaned up after themselves.
@@ -4146,37 +2943,24 @@ export interface LspServerStatus {
 	name: string;
 	status: "connecting" | "ready" | "error";
 	fileTypes: string[];
-	cwd?: string;
-	/** Routed project root before client-cwd canonicalization. */
-	resolvedRoot?: string;
-	resolvedCommand?: string;
-	args?: string[];
-	initOptions?: Record<string, unknown>;
-	settings?: Record<string, unknown>;
-	languageId?: string;
 	error?: string;
+	/** Open work-done progress (import, indexing) while the server is still analyzing; see {@link describeActiveProgress}. */
+	progress?: string;
+	/** Daemon-shared server started under a new identity although one of the same command ran; see {@link LspIdentitySplit}. */
+	identitySplit?: LspIdentitySplit;
 }
 
 /**
  * Get status of all active LSP clients.
  */
-export function getActiveClients(owner?: LspClientOwner): LspServerStatus[] {
-	return Array.from(clients.entries())
-		.filter(([key]) => !owner || clientOwners.get(key)?.has(owner) === true)
-		.map(([key, client]) => ({
-			name: ownerClientCommand(owner, key, client.config.command),
-			status: client.status,
-			fileTypes: ownerClientFileTypes(owner, key, client.config.fileTypes),
-			cwd: client.cwd,
-			resolvedRoot:
-				(owner ? ownerClientRoots.get(owner)?.get(key)?.values().next().value : undefined) ??
-				client.config.resolvedRoot,
-			resolvedCommand: client.config.resolvedCommand,
-			args: client.config.args,
-			initOptions: client.config.initOptions,
-			settings: client.config.settings,
-			languageId: client.config.languageId,
-		}));
+export function getActiveClients(): LspServerStatus[] {
+	return Array.from(clients.values()).map(client => ({
+		name: client.config.command,
+		status: client.status,
+		fileTypes: client.config.fileTypes,
+		progress: describeActiveProgress(client),
+		identitySplit: client.proc.identitySplit,
+	}));
 }
 
 // =============================================================================

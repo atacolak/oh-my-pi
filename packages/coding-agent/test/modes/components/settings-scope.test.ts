@@ -1,25 +1,20 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { invalidate as invalidateCapabilityFsCache } from "@oh-my-pi/pi-coding-agent/capability/fs";
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
-import { createPluginSettingsHost } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/settings-host";
 import { cfgThemeDark } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgAskEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
-import { cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { SettingsWindow } from "../../../src/ui/overlays/settings/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { SettingsSelectorComponent } from "@oh-my-pi/pi-tui/overlays/settings-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { YAML } from "bun";
+import { mountOverlay } from "../../helpers/overlay-terminal";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../../helpers/settings-test-state";
-
-beforeAll(async () => {
-	await initTheme();
-});
 
 describe("project-scoped /settings persist layer", () => {
 	let settingsState: SettingsTestState | undefined;
@@ -28,6 +23,7 @@ describe("project-scoped /settings persist layer", () => {
 	let agentDir: string;
 	let projectConfigPath: string;
 	let changes: Array<{ path: string; value: unknown }>;
+	let terminals: TestTerminal[];
 
 	beforeEach(async () => {
 		settingsState = beginSettingsTest();
@@ -40,9 +36,11 @@ describe("project-scoped /settings persist layer", () => {
 		await Bun.write(projectConfigPath, YAML.stringify({ ask: { enabled: true }, custom: { keep: true } }, null, 2));
 		await Settings.init({ cwd: projectDir, agentDir });
 		changes = [];
+		terminals = [];
 	});
 
 	afterEach(() => {
+		for (const terminal of terminals) terminal.dispose();
 		vi.restoreAllMocks();
 		restoreSettingsTestState(settingsState);
 		settingsState = undefined;
@@ -50,21 +48,44 @@ describe("project-scoped /settings persist layer", () => {
 		tempDir.removeSync();
 	});
 
-	function createSelector(): SettingsSelectorComponent {
-		return new SettingsSelectorComponent(
-			{
-				availableThinkingLevels: [],
-				thinkingLevel: undefined,
-				availableThemes: ["dark-one", "titanium"],
-				providers: [],
-				settings: createSettingsHost(projectDir),
-				plugins: createPluginSettingsHost(projectDir),
-			},
-			{
-				onChange: (settingPath, value) => changes.push({ path: settingPath, value }),
-				onCancel: () => {},
-			},
+	function mountWindow(): TestTerminal {
+		const terminal = mountOverlay(
+			() =>
+				SettingsWindow({
+					context: {
+						availableThinkingLevels: [],
+						availableThemes: ["dark-one", "titanium"],
+						providers: [],
+						settings: createSettingsHost(projectDir),
+					},
+					callbacks: {
+						onChange: (settingPath, value) => changes.push({ path: settingPath, value }),
+						onCancel: () => {},
+					},
+				}),
+			{ focusKind: "__root__" },
 		);
+		terminals.push(terminal);
+		return terminal;
+	}
+
+	function screenLines(terminal: TestTerminal): string[] {
+		terminal.render();
+		return (terminal.fullscreen() ?? terminal.screen()).map(row => Bun.stripANSI(row));
+	}
+
+	function screen(terminal: TestTerminal): string {
+		return screenLines(terminal).join("\n");
+	}
+
+	/** Clicks setting row `match` twice: the first click selects, the second activates its control. */
+	function activateRow(terminal: TestTerminal, match: RegExp): void {
+		const row = screenLines(terminal).findIndex(line => match.test(line));
+		expect(row).toBeGreaterThanOrEqual(0);
+		for (let click = 0; click < 2; click++) {
+			terminal.mouse({ row, col: 12, button: "left", action: "press", mods: [] });
+			terminal.mouse({ row, col: 12, button: "left", action: "release", mods: [] });
+		}
 	}
 
 	it("writes a project layer value to native .omp/config.yml without copying inherited keys", async () => {
@@ -115,41 +136,45 @@ describe("project-scoped /settings persist layer", () => {
 		expect(YAML.parse(await Bun.file(projectConfigPath).text())).toEqual({ theme: { dark: "anthracite" } });
 	});
 
-	it("keeps a self-disabled provider out of inherited settings after a native project edit", async () => {
-		await Bun.write(
-			path.join(projectDir, ".codex", "config.toml"),
-			'personality = "friendly"\ndisabledProviders = ["codex"]\n',
-		);
-		invalidateCapabilityFsCache(path.join(projectDir, ".codex", "config.toml"));
+	it("keeps a project-provided disabledProviders list out of the native project write", async () => {
+		const projectSettingsPath = path.join(projectDir, ".omp", "settings.json");
+		await Bun.write(projectSettingsPath, JSON.stringify({ disabledProviders: ["codex"] }));
+		invalidateCapabilityFsCache(projectSettingsPath);
 		await settings.reloadFromDisk();
 		expect(cfgDisabledProviders.get(settings)).toEqual(["codex"]);
-		expect(cfgPersonality.get(settings)).toBe("default");
 
 		cfgAskEnabled.setProject(settings, false);
 		await settings.flush();
 
 		expect(cfgDisabledProviders.get(settings)).toEqual(["codex"]);
-		expect(cfgPersonality.get(settings)).toBe("default");
 		expect(YAML.parse(await Bun.file(projectConfigPath).text())).toEqual({
 			ask: { enabled: false },
 			custom: { keep: true },
 		});
 		await settings.reloadFromDisk();
 		expect(cfgDisabledProviders.get(settings)).toEqual(["codex"]);
-		expect(cfgPersonality.get(settings)).toBe("default");
+	});
+
+	it("opens in the project scope and switches to global with Alt+S", () => {
+		const terminal = mountWindow();
+		expect(screen(terminal)).toContain(`Settings · ${path.basename(projectDir)}`);
+
+		terminal.press("alt+s");
+		expect(screen(terminal)).toContain("Settings · global");
+
+		terminal.press("alt+s");
+		expect(screen(terminal)).toContain(`Settings · ${path.basename(projectDir)}`);
 	});
 
 	it("writes the global layer without live callbacks when the project value still wins", async () => {
 		cfgAskEnabled.set(settings, true);
-		const selector = createSelector();
-		expect(selector.render(120).join("\n")).toContain(`Settings · ${path.basename(projectDir)}`);
-		expect(settings.globalLayerValue(cfgAskEnabled)).toBe(true);
-		expect(cfgAskEnabled.get(settings)).toBe(true);
+		const terminal = mountWindow();
 
-		selector.handleInput("\x1bs");
-		expect(selector.render(120).join("\n")).toContain("Settings · global");
-		selector.handleInput("Enable the ask tool");
-		selector.handleInput("\n");
+		terminal.press("alt+s");
+		expect(screen(terminal)).toContain("Settings · global");
+		terminal.type("Enable the ask tool");
+		activateRow(terminal, /Ask\s+(true|false)/);
+
 		expect(settings.globalLayerValue(cfgAskEnabled)).toBe(false);
 		expect(cfgAskEnabled.get(settings)).toBe(true);
 		expect(changes).toEqual([]);
@@ -163,10 +188,11 @@ describe("project-scoped /settings persist layer", () => {
 	});
 
 	it("inherits the global fallback when removing a project override", async () => {
-		const selector = createSelector();
-		selector.handleInput("Enable the ask tool");
-		selector.handleInput("\x1b");
-		selector.handleInput("\x1b[3~");
+		const terminal = mountWindow();
+		terminal.type("Enable the ask tool");
+		activateRow(terminal, /Ask\s+(true|false)/);
+		terminal.press("escape");
+		terminal.press("delete");
 
 		expect(cfgAskEnabled.get(settings)).toBe(false);
 		expect(changes.at(-1)).toEqual({ path: "ask.enabled", value: false });
@@ -178,12 +204,12 @@ describe("project-scoped /settings persist layer", () => {
 
 	it("computes the project label once instead of rediscovering the repo on each render", () => {
 		const repoSpy = vi.spyOn(vcs, "repo");
-		const selector = createSelector();
+		const terminal = mountWindow();
 		const discoveries = repoSpy.mock.calls.length;
 		expect(discoveries).toBeGreaterThan(0);
-		selector.render(120);
-		selector.render(80);
+		terminal.render();
+		terminal.render();
 		expect(repoSpy.mock.calls.length).toBe(discoveries);
-		expect(selector.render(120).join("\n")).toContain(`Settings · ${path.basename(projectDir)}`);
+		expect(screen(terminal)).toContain(`Settings · ${path.basename(projectDir)}`);
 	});
 });

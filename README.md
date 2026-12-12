@@ -5,7 +5,7 @@
 >
 > - **Daily composition:** [`runtime`](https://github.com/atacolak/oh-my-pi/tree/runtime)
 > - **Upstream PR(s):** [#9833](https://github.com/can1357/oh-my-pi/pull/9833) — opt-in auto-start hosting and write-link file
-> - **Upstream base:** [omp 18.18.8 (`679691a781`)](https://github.com/can1357/oh-my-pi/tree/679691a78141de0dd6ba1b7a5d5c1b1d7d967a63)
+> - **Upstream base:** [omp 19.5.1 (`1260b67459`)](https://github.com/can1357/oh-my-pi/tree/1260b67459232c47a4bfacc979d95c929f6e3525)
 >
 > PR heads stay independently reviewable without this banner.
 >

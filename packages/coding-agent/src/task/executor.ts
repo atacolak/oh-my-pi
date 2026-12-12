@@ -5787,7 +5787,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			}
 			// Extension factories can register the configured model during SDK startup.
 			// Require resolution there, after registration, before any child turn starts.
-			const deferredModelPatterns = !model && configuredModelPatterns.length > 0 ? modelPatterns : undefined;
+			// A configured agent selector must resolve after extension registration; a per-call
+			// override keeps upstream's deferred resolution and parent-model fallback instead.
+			const deferredModelPatterns =
+				!model && configuredModelPatterns.length > 0 && modelOverride === undefined ? modelPatterns : undefined;
 			if (modelResolutionWarning) {
 				logger.warn("Subagent model resolution warning", {
 					warning: modelResolutionWarning,

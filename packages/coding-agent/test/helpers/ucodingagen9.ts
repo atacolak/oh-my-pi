@@ -169,6 +169,7 @@ export function fakeModelRegistry(
 	return {
 		authStorage: {},
 		refresh: async () => {},
+		refreshInBackground: () => {},
 		awaitBackgroundRefresh: async () => {},
 		getAvailable: () => available,
 		getApiKey,
@@ -205,5 +206,5 @@ export function executorOptions(overrides: Partial<ExecutorOptions> = {}): Execu
 export async function spawnWith(overrides: Partial<ExecutorOptions> = {}, fake: FakeSession = yieldingSession()) {
 	const spy = mockCreateAgentSession(fake.session);
 	const result = await runSubprocess(executorOptions(overrides));
-	return { result, forwarded: spy.mock.calls.at(-1)?.[0], spy, fake };
+		return { result, forwarded: spy.mock.calls.at(-1)?.[0], spy, fake };
 }

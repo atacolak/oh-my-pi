@@ -6,7 +6,7 @@ import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { expandTilde } from "../tools/path-utils";
-import { TRUNCATE_LENGTHS } from "../utils/render-utils";
+import { shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { truncateToWidth } from "../utils/text-width";
 import { sanitizeStatusText } from "../modes/view-model/chrome/shared";
 import { replaceFileAtomically } from "../utils/atomic-file";
@@ -163,7 +163,8 @@ async function withCollabLinkLock<T>(target: string, fn: () => Promise<T>, signa
 
 export function sanitizeCollabError(error: unknown): string {
 	const detail = error instanceof Error ? error.message : String(error);
-	return truncateToWidth(sanitizeStatusText(detail) || "Unknown error", TRUNCATE_LENGTHS.CONTENT);
+	const text = shortenEmbeddedPaths(sanitizeStatusText(detail));
+	return truncateToWidth(text || "Unknown error", TRUNCATE_LENGTHS.CONTENT);
 }
 
 export async function writeCollabLink(target: string, link: string, signal?: AbortSignal): Promise<void> {

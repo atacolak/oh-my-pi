@@ -43,6 +43,7 @@ const makeConfig = (overrides: Partial<HindsightConfig> = {}): HindsightConfig =
 	retainContext: "omp",
 	retainUpdateMode: "replace",
 	retainStrategy: null,
+	conversationTags: [],
 	recallBudget: "default",
 	recallMaxTokens: 1024,
 	recallTypes: ["world", "experience"],
@@ -1103,12 +1104,14 @@ describe("Hindsight append-mode session retention", () => {
 
 		await state.drainOnClose();
 		expect(bodies).toHaveLength(2);
-		expect(String(firstItem(bodies[1]).document_id)).toMatch(/^sess-lastturn-tail-\d+$/);
+		expect(String(firstItem(bodies[1]).document_id)).toMatch(/^sess-lastturn-tail-\d+-\d+$/);
 		expect(String(firstItem(bodies[1]).content)).toContain("turn six has enough text");
 		expect(String(firstItem(bodies[1]).content)).toContain("turn seven has enough text");
 		expect(String(firstItem(bodies[1]).content)).not.toContain("turn one has enough text");
 		expect(String(firstItem(bodies[1]).content)).not.toContain("turn five has enough text");
-		expect(firstItem(bodies[1])).not.toHaveProperty("update_mode");
+		// The shutdown snapshot is replayable by turn range, so both its persisted copy and
+		// this direct send address the same document with replace.
+		expect(firstItem(bodies[1]).update_mode).toBe("replace");
 
 		await state.drainOnClose();
 		expect(bodies).toHaveLength(2);

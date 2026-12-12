@@ -448,7 +448,7 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(session.getHindsightSessionState()?.recallDelivered).toBe(false);
 	});
 
-	it("names memory tools by their xd:// URL only when they are mounted as devices", async () => {
+	it("names memory tools plainly; the retired xd:// rerouting never leaks into instructions", async () => {
 		const settings = Settings.isolated({
 			"memory.backend": "hindsight",
 			"hindsight.apiUrl": "http://localhost:8888",
@@ -466,8 +466,9 @@ describe("hindsightBackend first-turn injection", () => {
 		});
 
 		const prompt = await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, session as never);
-		expect(prompt).toContain("Use `xd://recall` proactively");
+		expect(prompt).toContain("Use `recall` proactively");
 		expect(prompt).toContain("Use `retain` to store");
+		expect(prompt).not.toContain("xd://recall");
 	});
 
 	it("keeps the per-turn <memories> recall block out of developer instructions", async () => {
@@ -1486,7 +1487,7 @@ describe("hindsightBackend cwd rebind", () => {
 		expect(session.getHindsightSessionState()?.bankId).toBe("omp-source");
 
 		deps.cwd = "/work/destination";
-		await rebindMemoryBackendForCwd(session as never);
+		await rebindMemoryBackendForCwd(session as never, undefined);
 
 		const next = session.getHindsightSessionState();
 		expect(next?.bankId).toBe("omp-destination");
@@ -1527,7 +1528,7 @@ describe("hindsightBackend cwd rebind", () => {
 			expect(createBank).toHaveBeenCalledTimes(1);
 
 			missionSetting.override(settings, "destination mission");
-			await rebindMemoryBackendForCwd(session as never);
+			await rebindMemoryBackendForCwd(session as never, undefined);
 			const rebound = session.getHindsightSessionState();
 			if (!rebound) throw new Error("Hindsight fixture lost its state");
 			await rebound.enqueueRetain("call-rebound", [{ content: "destination fact" }]);
@@ -1580,7 +1581,7 @@ describe("hindsightBackend cwd rebind", () => {
 		const secondEdit = hindsightBackend.applySettings!(session as never, ["hindsight.bankId"]);
 		gate.resolve();
 
-		await rebindMemoryBackendForCwd(session as never);
+		await rebindMemoryBackendForCwd(session as never, undefined);
 
 		await Promise.all([firstEdit, secondEdit]);
 		expect(session.getHindsightSessionState()?.bankId).toBe("second");
@@ -1599,7 +1600,7 @@ describe("hindsightBackend cwd rebind", () => {
 			);
 			return settledState;
 		});
-		await rebindMemoryBackendForCwd(session as never);
+		await rebindMemoryBackendForCwd(session as never, undefined);
 		expect(session.getHindsightSessionState()?.bankId).toBe("third");
 		await thirdEdit;
 		session.getHindsightSessionState()?.dispose();
@@ -1641,7 +1642,7 @@ describe("hindsightBackend cwd rebind", () => {
 			await parked.promise;
 			// Requested while the doomed attempt is still in flight, so it
 			// coalesces onto the same task; the retry clears the failure for both.
-			const move = rebindMemoryBackendForCwd(session as never);
+			const move = rebindMemoryBackendForCwd(session as never, undefined);
 			gate.resolve();
 			await Promise.all([edit, move]);
 

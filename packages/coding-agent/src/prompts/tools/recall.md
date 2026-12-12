@@ -2,16 +2,16 @@ Search long-term memory; return raw relevance-ranked matching entries.
 
 Use proactively before questions about past conversations, user preferences, project decisions, or topics where prior context improves accuracy. When in doubt, recall first.
 
-`{{toolRefs.recall}}` returns matching entries; `{{toolRefs.reflect}}` synthesizes an answer across many of them.
+`recall` returns matching entries; `reflect` synthesizes an answer across many of them.
 
 recall depth (`budget`):
 - `default`: scan up to 1200 records
 - `deep`: scan up to 2400 records
 - `max`: scan up to 4800 records
 If the scope has <= the limit, 100% of records are scanned directly; otherwise the top N are shortlisted.
-{{#if coverage}}
+{% if coverage %}
 last recall: {{coverage.evaluatedCount}}/{{coverage.total}} ({{coverage.percentage}}) in [{{coverage.scope}}] (depth={{coverage.gear}})
-{{/if}}
+{% endif %}
 
 `types` narrows by memory shape: `observation` carries distilled living beliefs; reach for `world` or `experience` when the answer needs verbatim detail — an exact SHA, an error string, or a dated event.
 
@@ -19,4 +19,4 @@ stay in the default project scope unless the question explicitly concerns anothe
 
 the coverage header shows scanned/total (%) in the active scope and recall depth. result details distinguish a whole-scope sweep from a ranked shortlist and identify effective tags. unavailable totals or scores remain unknown. candidate `kept` flags describe relevance filtering before token packing or context deduplication.
 
-Results: content preview. Trailing `…`: truncation (`truncated: true`; `full_length`: original size). Each entry links its bank id as `[memory://<id>]`; `read memory://<id>` returns the full memory with its source memories and consolidation history. Before any `{{toolRefs.memory_edit}} update`, MUST fetch the full row first.
+Results: content preview. Trailing `…`: truncation (`truncated: true`; `full_length`: original size). Each entry links its bank id as `[memory://<id>]`; `read memory://<id>` returns the full memory with its source memories and consolidation history. Before any `memory_edit update`, MUST fetch the full row first.

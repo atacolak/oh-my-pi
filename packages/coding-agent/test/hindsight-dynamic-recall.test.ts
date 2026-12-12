@@ -51,6 +51,7 @@ function makeConfig(overrides: Partial<HindsightConfig> = {}): HindsightConfig {
 		retainContext: "omp",
 		retainUpdateMode: "replace",
 		retainStrategy: null,
+		conversationTags: [],
 		recallBudget: "default",
 		recallMaxTokens: 1024,
 		recallTypes: [],

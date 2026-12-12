@@ -733,7 +733,9 @@ export class SessionTools {
 						: {}),
 				}
 			: undefined;
-		this.#skills = selectSkills(options.skills ?? [], this.#skillLoadPolicy);
+		// The construction slate is the caller's curated list (spawns narrow it before handing it
+		// over); only rediscovery applies the profile policy.
+		this.#skills = [...(options.skills ?? [])];
 		this.#promptSkills = this.#skills;
 		this.#skillWarnings = options.skillWarnings ?? [];
 		this.#skillsSettings = options.skillsSettings;

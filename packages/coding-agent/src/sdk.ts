@@ -2753,7 +2753,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: {}),
 			}
 		: undefined;
-	skills = withExplicitSkills(selectSkills(skills, skillLoadPolicy), explicitSkills);
+	skills = withExplicitSkills(options.skills === undefined ? selectSkills(skills, skillLoadPolicy) : skills, explicitSkills);
 
 	// Bucket discovered rules in one pass now that session history (for restored TTSR state) is ready.
 	const discovered = await (async () => {

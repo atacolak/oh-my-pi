@@ -66,7 +66,7 @@ import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
-import { type SkillLoadPolicy, selectSkills } from "../extensibility/skill-load-policy";
+import { matchesDiscoverable, type SkillLoadPolicy, selectSkills } from "../extensibility/skill-load-policy";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
@@ -5439,7 +5439,10 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
 function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
 	const { skills, agent, autoloadSkills } = options;
 	if (skills === undefined || agent.skills === undefined) return skills;
-	const allowed = selectSkills(skills, agent.skills);
+	const selected = selectSkills(skills, agent.skills);
+	const allowed = selected.map(skill =>
+		matchesDiscoverable(agent.skills, skill.name) || skill.hide === true ? skill : { ...skill, hide: true },
+	);
 	const unlisted = (autoloadSkills ?? [])
 		.filter(skill => !allowed.some(kept => kept.name === skill.name))
 		.map(skill => (skill.hide === true ? skill : { ...skill, hide: true }));
@@ -6404,9 +6407,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			unsubscribe = attachDrivingMonitor(monitor, session);
 
 			checkAbort();
-			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>)
-			if (options.autoloadSkills?.length && !options.skillLoadPolicy) {
-				for (const skill of options.autoloadSkills) {
+			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>).
+			// The SDK injects the profile policy's eager names itself; only the rest go here.
+			const sdkEager = new Set(options.skillLoadPolicy?.eager ?? []);
+			const executorAutoloads = (options.autoloadSkills ?? []).filter(skill => !sdkEager.has(skill.name));
+			if (executorAutoloads.length > 0) {
+				for (const skill of executorAutoloads) {
 					const { message, details } = await buildSkillPromptMessage(skill, { args: "" }, "autoload", session);
 					await session.sendCustomMessage(
 						{

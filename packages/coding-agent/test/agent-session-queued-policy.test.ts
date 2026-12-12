@@ -14,6 +14,7 @@ import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
+import { MEMORY_RECALL_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { cfgMnemopiInjectionTokenLimit } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
@@ -780,7 +781,7 @@ describe("queued user delivery policy", () => {
 		fx.expectPrompt(0, "commit-memory-2", "commit-memory-1");
 	});
 
-	it.skip.each(["memory lookup", "prompt rebuild", "extension hook", "extension hook after rebuild"] as const)(
+	it.each(["memory lookup", "prompt rebuild", "extension hook", "extension hook after rebuild"] as const)(
 		"does not apply late policy or context after abort during %s",
 		async phase => {
 			const held = gate();
@@ -802,9 +803,15 @@ describe("queued user delivery policy", () => {
 				},
 				async clear() {},
 				async enqueue() {},
-				async beforeAgentStartPrompt() {
+				async beforeAgentStartPrompt(_session, _prompt, signal) {
 					if (phase === "memory lookup") await held.pause();
-					return { context: "memory from cancelled work", commit: () => true };
+					if (phase === "prompt rebuild" || phase === "extension hook after rebuild") {
+						await session.refreshBaseSystemPrompt(() => !signal?.aborted);
+					}
+					return {
+						contextEntry: { customType: MEMORY_RECALL_CONTEXT_MESSAGE_TYPE, content: "memory from cancelled work" },
+						commit: () => true,
+					};
 				},
 			};
 			vi.spyOn(memoryBackend, "resolveMemoryBackend").mockResolvedValue(backend);
@@ -815,7 +822,9 @@ describe("queued user delivery policy", () => {
 			await abort;
 			expect(requests).toEqual([]);
 			expect(userOrCustom(delivered)).toEqual([]);
-			expect(session.systemPrompt).toEqual(BASE);
+			expect(session.systemPrompt).toEqual(
+				phase === "extension hook after rebuild" ? [...BASE, "rebuilt cancelled memory"] : BASE,
+			);
 			expect(agent.peekSteeringQueue()).toMatchObject([queued("cancel memory preparation")]);
 		},
 	);

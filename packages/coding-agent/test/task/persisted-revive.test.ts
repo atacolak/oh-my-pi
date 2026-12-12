@@ -390,9 +390,9 @@ describe("persisted subagent revival", () => {
 				authStorage,
 				modelRegistry: registry,
 				settings: Settings.isolated({
-					"skills.enableCodexUser": false,
-					"skills.enableClaudeUser": false,
 					"skills.enableClaudeProject": false,
+					"skills.enableAgentsUser": false,
+					"skills.enableAgentsProject": false,
 					"skills.enablePiUser": false,
 					"skills.enablePiProject": true,
 					"memory.backend": "local",

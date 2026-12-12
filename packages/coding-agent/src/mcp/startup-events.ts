@@ -1,5 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
-import { sanitizeStatusText, shortenPath, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
+import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
+import { shortenEmbeddedPaths, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
 
 export const MCP_CONNECTION_STATUS_EVENT_CHANNEL = "mcp:connection-status";
 
@@ -13,6 +15,7 @@ export type McpConnectionStatusEvent =
 	| { type: "connecting"; serverNames: string[] }
 	| { type: "reconnecting"; serverName: string }
 	| { type: "connected"; serverName: string }
+	| { type: "disconnected"; serverName: string }
 	| ({ type: "failed" } & McpConnectionFailure);
 
 export type McpConnectionStatusSnapshot = {
@@ -21,12 +24,28 @@ export type McpConnectionStatusSnapshot = {
 	failedServers: readonly McpConnectionFailure[];
 };
 
+export function sanitizeMcpStatusText(value: string, maxWidth: number): string {
+	const text = shortenEmbeddedPaths(
+		replaceTabs(sanitizeText(value))
+			.replace(/[\r\n]+/g, " ")
+			.trim(),
+	);
+	return truncateToWidth(text.length > 0 ? text : "(unnamed)", maxWidth);
+}
+
+function sanitizeMcpServerName(serverName: string): string {
+	return sanitizeMcpStatusText(serverName, TRUNCATE_LENGTHS.SHORT);
+}
+
 function formatServerList(serverNames: readonly string[]): string {
-	return serverNames.map(serverName => sanitizeStatusText(serverName, TRUNCATE_LENGTHS.SHORT)).join(", ");
+	return serverNames.map(sanitizeMcpServerName).join(", ");
 }
 
 function formatServerCount(count: number): string {
 	return count === 1 ? "server" : "servers";
+}
+function sanitizeMcpStatusError(error: string): string {
+	return sanitizeMcpStatusText(error, TRUNCATE_LENGTHS.CONTENT);
 }
 
 export function formatMCPConnectingMessage(serverNames: readonly string[]): string {
@@ -35,9 +54,9 @@ export function formatMCPConnectingMessage(serverNames: readonly string[]): stri
 
 function formatFailedServer({ serverName, error, sourcePath }: McpConnectionFailure): string {
 	const source = sourcePath
-		? ` [config: ${sanitizeStatusText(shortenPath(sourcePath), TRUNCATE_LENGTHS.CONTENT)}]`
+		? ` [config: ${sanitizeMcpStatusText(shortenPath(sourcePath), TRUNCATE_LENGTHS.CONTENT)}]`
 		: "";
-	return `${sanitizeStatusText(serverName, TRUNCATE_LENGTHS.SHORT)}${source}: ${sanitizeStatusText(error, TRUNCATE_LENGTHS.CONTENT)}`;
+	return `${sanitizeMcpServerName(serverName)}${source}: ${sanitizeMcpStatusError(error)}`;
 }
 
 export function formatMCPConnectionStatusMessage(snapshot: McpConnectionStatusSnapshot): string {
@@ -70,7 +89,7 @@ export function formatMCPConnectionStatusMessage(snapshot: McpConnectionStatusSn
 }
 
 const McpConnectionStatusEventShape = type({ type: "'connecting'", serverNames: "string[]" })
-	.or({ type: "'reconnecting' | 'connected'", serverName: "string" })
+	.or({ type: "'reconnecting' | 'connected' | 'disconnected'", serverName: "string" })
 	.or({ type: "'failed'", serverName: "string", error: "string", "sourcePath?": "string | undefined" });
 
 /**

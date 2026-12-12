@@ -46,7 +46,12 @@ function createModelRegistryStub(key = "key") {
 	return {
 		getApiKey: vi.fn(async () => key),
 		resolver: vi.fn(() => async () => key),
-		authStorage: { usage: { ingestHeaders: vi.fn() }, oauth: { identity: vi.fn() } },
+		authStorage: {
+			usage: { ingestHeaders: vi.fn() },
+			oauth: { identity: vi.fn() },
+			keys: { source: () => undefined },
+			credentials: { get: () => undefined },
+		},
 		hasLazyRuntimeMetadata: vi.fn(() => false),
 	};
 }

@@ -316,6 +316,14 @@ describe("createAgentSession skills option", () => {
 	});
 
 	it("profile skills merge eager autoloads while closing prompt and URI catalogs across rediscovery", async () => {
+		await Bun.write(
+			path.join(tempDir, ".omp", "skills", "test-skill", "SKILL.md"),
+			`---\nname: test-skill\ndescription: A test skill for SDK tests.\n---\nTEST-BODY-MARKER\n`,
+		);
+		await Bun.write(
+			path.join(tempDir, "external-symlinked-skill", "SKILL.md"),
+			`---\nname: symlinked-skill\ndescription: Skill loaded through a symlink.\n---\nSYMLINK-BODY-MARKER\n`,
+		);
 		for (const name of ["on-demand-skill", "off-skill"]) {
 			await Bun.write(
 				path.join(tempDir, ".omp", "skills", name, "SKILL.md"),
@@ -342,8 +350,8 @@ describe("createAgentSession skills option", () => {
 			"test-skill",
 		]);
 		const injected = JSON.stringify(session.messages);
-		expect(injected).toContain("test-skill test skill");
-		expect(injected).toContain("symlinked-skill test skill");
+		expect(injected).toContain("TEST-BODY-MARKER");
+		expect(injected).toContain("SYMLINK-BODY-MARKER");
 		expect(injected).not.toContain("on-demand-skill full instructions");
 		expect(session.systemPrompt.join("\n")).toContain("on-demand-skill");
 		expect(session.systemPrompt.join("\n")).not.toContain("off-skill");
@@ -435,7 +443,9 @@ describe("createAgentSession skills option", () => {
 			expect(
 				session.messages.filter(
 					message =>
-						message.role === "custom" && JSON.stringify(message.content).includes("test-skill test skill"),
+						message.role === "custom" &&
+						message.customType === "skill-prompt" &&
+						(message.details as { name?: string } | null)?.name === "test-skill",
 				),
 			).toHaveLength(1);
 			expect(session.skills.map(skill => skill.name)).toEqual(["test-skill"]);

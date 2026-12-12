@@ -435,7 +435,8 @@ export function parseAgentFields(rawFrontmatter: Record<string, unknown>): Parse
 }
 
 function parseAgentMemory(value: unknown): boolean | AgentMemoryPolicy | undefined {
-	if (typeof value === "boolean") return value;
+	const flag = parseBoolean(value);
+	if (flag !== undefined) return flag;
 	return parseAgentMemoryPolicy(value);
 }
 

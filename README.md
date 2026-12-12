@@ -5,7 +5,7 @@
 >
 > - **Daily composition:** [`runtime`](https://github.com/atacolak/oh-my-pi/tree/runtime)
 > - **Upstream PR(s):** Status: fork-local
-> - **Upstream base:** [OMP 19.2.0 (`5c5ecb16fa`)](https://github.com/can1357/oh-my-pi/tree/5c5ecb16fa4903c09a57a84983e482d9c9c2232e)
+> - **Upstream base:** [OMP 19.5.1 (`1260b67459`)](https://github.com/can1357/oh-my-pi/tree/1260b67459232c47a4bfacc979d95c929f6e3525)
 
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">

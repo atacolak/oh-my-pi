@@ -809,7 +809,10 @@ describe("queued user delivery policy", () => {
 						await session.refreshBaseSystemPrompt(() => !signal?.aborted);
 					}
 					return {
-						contextEntry: { customType: MEMORY_RECALL_CONTEXT_MESSAGE_TYPE, content: "memory from cancelled work" },
+						contextEntry: {
+							customType: MEMORY_RECALL_CONTEXT_MESSAGE_TYPE,
+							content: "memory from cancelled work",
+						},
 						commit: () => true,
 					};
 				},

@@ -334,7 +334,7 @@ export interface ParsedAgentFields {
 	readSummarize?: boolean;
 	blocking?: boolean;
 	hide?: boolean;
-	/** `true` = keep `yield` and the output schema when `task.structured` is off. */
+	/** `true` = keep the output schema (and with it `yield`) when `task.structured` is off. */
 	structured?: boolean;
 	/** Root-only Hindsight policy: kebab-case keys inside `memory` are accepted. */
 	memory?: AgentMemoryPolicy;

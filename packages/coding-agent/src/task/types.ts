@@ -325,7 +325,7 @@ export interface AgentDefinition {
 	blocking?: boolean;
 	/** Omit this definition from ambient agent rosters while preserving exact-name resolution. */
 	hide?: boolean;
-	/** `true` = task spawns keep the `yield` tool and this agent's `output` schema even when `task.structured` is off. */
+	/** `true` = task spawns keep this agent's `output` schema, and with it the `yield` tool, even when `task.structured` is off. */
 	structured?: boolean;
 	autoloadSkills?: string[];
 	skills?: SkillLoadPolicy;

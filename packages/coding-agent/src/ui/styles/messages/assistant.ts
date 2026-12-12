@@ -16,6 +16,9 @@
  *   at 8 rows with a `… +N more lines` expansion hint while collapsed
  *   (hidden while the same error is pinned and collapsed); the abort label;
  *   or the recovered-retry note, each after a blank row.
+ * - The live connection line (`omp.assistant.request`): a spinner frame and
+ *   its `term` head, then its details, each span in its theme color, after a
+ *   blank row.
  * - Markers draw as dividers; the rewound tag and usage line are native-only.
  * - While a block streams, the rows before it and its finished head are
  *   reported stable.
@@ -23,15 +26,25 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
+import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
-import { renderMarkdownFrame, takeExtensionLinks } from "@oh-my-pi/pi-tui/text/markdown/index";
+import {
+	type MarkdownLook,
+	markdownLook,
+	renderMarkdownFrame,
+	takeExtensionLinks,
+} from "@oh-my-pi/pi-tui/text/markdown/index";
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber } from "@oh-my-pi/pi-utils";
+import type { RichTextTermChip } from "../../../atoms";
+import { providerDisplayText } from "../../transcript/provider-text";
 import { terminalPaddingX } from "../terminal-padding";
 import { expandKeyLabel } from "../../keys/hints";
 import { hexFg, paddedText, propsOf, termOf } from "./fill";
+import { paintRichTextChips } from "./user";
 import { imageLink } from "../tools/file-common";
+import type { RequestRow, RequestTerm } from "../../transcript/messages/request-line";
 
 /** Facets of the hidden-thinking pulse. */
 const PULSE_FRAMES = ["✻", "✼", "❉", "❊", "✺", "✹", "✸", "✶"] as const;
@@ -46,7 +59,9 @@ interface AssistantTerm {
 
 interface ProseTerm {
 	source?: string;
+	chips?: readonly RichTextTermChip[];
 	links?: ReadonlyMap<string, string>;
+	deferFigures?: boolean;
 }
 
 interface SectionTerm {
@@ -104,6 +119,7 @@ interface MarkdownNode extends UiNode {
 		hyperlinks: boolean;
 		textStyle: string | undefined;
 		schemes: readonly string[] | undefined;
+		look: MarkdownLook;
 		frame: ReplyFrame;
 	};
 }
@@ -111,13 +127,15 @@ interface MarkdownNode extends UiNode {
 function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean): ReplyFrame {
 	const props = propsOf<{ text: string; stream: boolean; tone: string }>(child);
 	const term = termOf<ProseTerm>(child);
-	const source = term.source ?? props.text ?? "";
 	const { width, theme, hyperlinks } = cx;
+	const text = term.source ?? props.text ?? "";
+	const source = term.chips?.length ? paintRichTextChips(theme, text, term.chips, hyperlinks) : text;
 	const paddingX = terminalPaddingX();
 	const textStyle = thinking
 		? "thinkingText em"
 		: (props.tone ?? (theme.has("assistantMessageText") ? "assistantMessageText" : undefined));
 	const schemes = thinking ? undefined : routedLinkSchemes();
+	const look = markdownLook();
 	const links = thinking ? undefined : term.links;
 	// A host link resolver can change its targets in place.
 	const cacheable = !props.stream && !links?.size;
@@ -131,7 +149,8 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 			last.paddingX === paddingX &&
 			last.hyperlinks === hyperlinks &&
 			last.textStyle === textStyle &&
-			last.schemes === schemes
+			last.schemes === schemes &&
+			last.look === look
 		)
 			return last.frame;
 	}
@@ -142,7 +161,12 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 		textStyle,
 		stream: props.stream === true,
 		hyperlinks,
-		linkTarget: links?.size ? href => links.get(href) : undefined,
+		linkTarget: links?.size
+			? href => {
+					const target = links.get(href);
+					return target === undefined || providerDisplayText(target) !== target ? undefined : target;
+				}
+			: undefined,
 		linkSchemes: schemes?.length ? schemes : undefined,
 	});
 	if (schemes?.length) {
@@ -155,7 +179,7 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 		});
 		frame = { rows, stable: frame.stable, ...(hits.length > 0 ? { hits } : {}) };
 	}
-	if (cacheable) child[kCompleted] = { source, width, theme, paddingX, hyperlinks, textStyle, schemes, frame };
+	if (cacheable) child[kCompleted] = { source, width, theme, paddingX, hyperlinks, textStyle, schemes, look, frame };
 	return frame;
 }
 
@@ -207,6 +231,8 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	let rendered = false;
 	let toolImages = false;
 	let pulsed = false;
+	let afterFigure = false;
+	let deferredAt = Number.POSITIVE_INFINITY;
 	const dots = termOf<AssistantTerm>(node).thinkingDots;
 	const pulse = (): void => {
 		if (pulsed) return;
@@ -222,8 +248,31 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	for (const child of node.children()) {
 		const role = propsOf<{ role: string }>(child).role ?? "";
 		const key = child.key() ?? "";
-		if (child.kind === "md") {
+		if (role === "omp.figure.chart.pending") {
+			// A late chart goes here, not after prose already committed to scrollback.
+			deferredAt = Math.min(deferredAt, rows.length);
+			afterFigure = rendered;
+		} else if (
+			role === "omp.embed" ||
+			role === "omp.figure.svg" ||
+			role === "omp.figure.code" ||
+			role === "omp.figure.chart"
+		) {
+			const figure = cx.paint(child, cx.width);
+			if (figure.rows.length > 0) {
+				if (rendered) rows.push("");
+				rows.push(...figure.rows);
+				rendered = true;
+				afterFigure = true;
+			} else if (role === "omp.figure.chart") {
+				afterFigure = rendered;
+			}
+		} else if (child.kind === "md") {
 			const frame = markdownRows(child, cx, false);
+			if (afterFigure && frame.rows.length) rows.push("");
+			afterFigure = false;
+			// The streaming source is replaced by its figure, so its rows cannot retire yet.
+			if (termOf<ProseTerm>(child).deferFigures) deferredAt = Math.min(deferredAt, rows.length);
 			for (const hit of frame.hits ?? []) hits.push({ ...hit, row: rows.length + hit.row });
 			streamed(frame, propsOf<{ stream: boolean }>(child).stream === true);
 			rendered ||= frame.rows.length > 0;
@@ -258,6 +307,14 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 					.spans?.map(span => span.t)
 					.join("") ?? "";
 			rows.push("", ...paddedText(theme.fg("error", text), cx.width));
+		} else if (role === "omp.assistant.request") {
+			pulse();
+			const term = termOf<RequestTerm>(child);
+			if (!term.head?.length) continue;
+			if (rows.length > 0) rows.push("");
+			const line = (row: RequestRow): string => row.map(span => theme.fg(span.s ?? "muted", span.t)).join("");
+			rows.push(...paddedText(`${theme.fg("accent", spinnerFrame(cx, "orbit"))} ${line(term.head)}`, cx.width));
+			for (const row of term.details ?? []) rows.push(...paddedText(line(row), cx.width));
 		} else if (role === "omp.assistant.recovered") {
 			pulse();
 			rows.push("", ...paddedText(theme.fg("dim", termOf<{ note: string }>(child).note ?? ""), cx.width));
@@ -274,6 +331,7 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 		}
 	}
 	pulse();
+	stable = Math.min(stable, deferredAt);
 	return { rows, ...(stable > 0 ? { stable } : {}), ...(hits.length > 0 ? { hits } : {}) };
 }
 

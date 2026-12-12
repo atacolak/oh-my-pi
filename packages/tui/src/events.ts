@@ -7,6 +7,8 @@
  * {@link KeyEvent} for keys its widget did not consume.
  */
 
+import type { TspPicture } from "@oh-my-pi/pi-wire";
+
 /** A semantic UI event, addressed to the node it names (`key` is that node's keypath in its root). */
 export type UiEvent =
 	| {
@@ -18,7 +20,9 @@ export type UiEvent =
 	  }
 	| { readonly type: "select"; readonly key: string; readonly item: string }
 	| { readonly type: "activate"; readonly key: string; readonly item: string }
+	| { readonly type: "range"; readonly key: string; readonly from: number; readonly to: number }
 	| {
+			/** A control's act; an `<act>=<ref>` one reads through {@link actionRef}. */
 			readonly type: "action";
 			readonly key: string;
 			readonly act: string;
@@ -35,6 +39,8 @@ export type UiEvent =
 			readonly item: string;
 			readonly value: boolean | number | string | readonly string[] | null;
 	  }
+	/** An `image` node's annotated picture (Tern's annotator, on Done). */
+	| { readonly type: "change"; readonly key: string; readonly value: TspPicture }
 	/** An edit over the selection of an `editor`/`input` (see {@link TextEdit}). */
 	| ({ readonly type: "edit"; readonly key: string } & TextEdit)
 	/** Undo the last change to an `editor`/`input`'s text. */
@@ -81,6 +87,18 @@ export interface TextEdit {
 	readonly text: string;
 	readonly cursor: number;
 	readonly len: number;
+	/** The edit types a bracketed paste: content, not typing (no completion opens for it). */
+	readonly paste?: boolean;
+}
+
+/**
+ * The name and ref of an `<act>=<ref>` control's action. Tern sends them apart (`act`, `value`);
+ * a terminal synthesizing the event sends `act=value` in one string. `ref` is empty when neither
+ * carries one.
+ */
+export function actionRef(act: string, value: string | undefined): { readonly name: string; readonly ref: string } {
+	const split = value === undefined ? act.indexOf("=") : -1;
+	return split < 0 ? { name: act, ref: value ?? "" } : { name: act.slice(0, split), ref: act.slice(split + 1) };
 }
 
 /** One key press, release or repeat, as the driver decoded it. */

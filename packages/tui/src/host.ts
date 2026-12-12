@@ -23,10 +23,17 @@ import { createTerminalDriver, type ProcessTerminalDriver, type TerminalDriverOp
 import { LoopWatchdog } from "./diag/loop-watchdog";
 import type { KeyEvent } from "./events";
 import { encodeHelloQuery, NativeSurfaces, TspConnection } from "./native";
-import { isTernPane } from "./driver/caps/identity";
+import { isTernPane, replaysPromptMarks } from "./driver/caps/identity";
 import type { UiNode } from "./node";
 import type { Surface } from "./surface";
-import { driverImages, TermBackend } from "./term/backend";
+import {
+	driverImages,
+	type ReplayOptions,
+	type SelectionMotion,
+	TermBackend,
+	type TermBackendOptions,
+	type TranscriptScroll,
+} from "./term/backend";
 import type { Theme } from "./theme/contract";
 import type { FramePlan, InputEvent, TerminalDriver } from "./driver/contract";
 import type { MouseTracking } from "./driver/io";
@@ -36,7 +43,18 @@ import { markExpectedCleanupError } from "@oh-my-pi/pi-utils/postmortem";
 import { type Accessor, type Reactive, signal } from "./reactive";
 
 /** Configuration of {@link startHost}. */
-export interface HostOptions {
+export interface HostOptions extends Pick<
+	TermBackendOptions,
+	| "screen"
+	| "isPrompt"
+	| "copySelection"
+	| "copyOnSelect"
+	| "wheelLines"
+	| "scrollbar"
+	| "exitTranscript"
+	| "spinnerInterval"
+	| "reduceMotion"
+> {
 	readonly surface: Surface;
 	readonly theme: Accessor<Theme>;
 	readonly title?: string;
@@ -70,6 +88,12 @@ export interface HostOptions {
 	readonly clock?: Accessor<number>;
 	/** Driver configuration (resize policy, image budget, test streams). */
 	readonly driver?: TerminalDriverOptions;
+	/**
+	 * Start the terminal renderer on an erased display: its first frame clears the screen and
+	 * scrollback in the same write, so it never shows below what the terminal held. Not applied
+	 * when the surface opens natively.
+	 */
+	readonly clear?: boolean;
 	/**
 	 * Called synchronously right before the in-process terminal renderer starts
 	 * (initial rows launch or optimistic-Tern fallback). Lets callers register
@@ -114,13 +138,25 @@ export interface Host {
 	 * repaint (always false natively, where nothing retires).
 	 */
 	retired(node: UiNode): boolean;
+	/**
+	 * Whether the terminal acknowledged rows of `node`'s own content in history, not only the
+	 * separator above it (always false natively).
+	 */
+	contentInHistory(node: UiNode): boolean;
 	/** Redraw terminal history from the current main region (its retired rows changed or went away). */
-	replayHistory(): void;
+	replayHistory(options?: ReplayOptions): void;
 	/**
 	 * The settled main block holding `node` changed after it was final: a Tern terminal, which
 	 * dropped its description, gets it again (a plain terminal replays history instead).
 	 */
 	redescribe(node: UiNode): void;
+	/**
+	 * The main region shows another document from the next frame on (another session's
+	 * transcript): Tern gets its nodes under fresh wire ids and starts the view at its end instead
+	 * of holding the old reading position on whatever took the old nodes' places. Nothing in a
+	 * plain terminal, where a history replay already starts at the end.
+	 */
+	renew(): void;
 	/** Route `event` to the focused node as if the terminal sent it (a paste the app recovered itself). */
 	dispatch(event: InputEvent): void;
 	/** Whether the terminal advertises TSP feature `name` (reactive; always false in the terminal renderer). */
@@ -144,10 +180,32 @@ export interface Host {
 	 */
 	onFrame(listener: (frame: PresentedFrame) => void): () => void;
 	/**
+	 * Schedule a terminal frame even when nothing it shows changed, so {@link Host.onFrame}
+	 * listeners hear one (a no-op natively).
+	 */
+	requestFrame(): void;
+	/**
+	 * Present the frame pending changes scheduled now instead of at its timer, so they show before
+	 * synchronous work that would hold the timer back. Nothing when no change is pending.
+	 */
+	presentNow(): void;
+	/**
 	 * Set the terminal's mouse reporting (the driver's `setMouse`). Turning it off also forgets
 	 * the hovered hit, whose band no report would clear anymore.
 	 */
 	setMouse(tracking: MouseTracking): void;
+	/**
+	 * Scroll the fullscreen transcript window (a page, a line, its start or end, or a row count);
+	 * the end follows the tail again. False when no such window is on screen (inline mode, a
+	 * fullscreen page up, native rendering), so the caller's key can go elsewhere.
+	 */
+	scroll(by: TranscriptScroll): boolean;
+	/** Open find in the visible terminal transcript. False when unavailable. */
+	openSearch(): boolean;
+	/** Copy its active selection. False when there is none. */
+	copySelection(): boolean;
+	/** Move the active selection endpoint, declining when no transcript range owns the key. */
+	extendSelection(motion: SelectionMotion): boolean;
 	/** Stop rendering, close the native surface, restore the terminal. */
 	stop(): Promise<void>;
 }
@@ -199,6 +257,15 @@ export function nativeSupports(kind: string): boolean {
 }
 
 /**
+ * Whether the terminal drawing this process's surface natively lists feature
+ * `name` (reactive), such as `styles` for program stylesheets. False while a
+ * host renders terminal rows, and until the terminal's `hello` reply names it.
+ */
+export function nativeFeature(name: string): boolean {
+	return nativeSurface() && (nativeConnection?.hasFeature(name) ?? false);
+}
+
+/**
  * How long an optimistic native start (a Tern pane) waits for the terminal's
  * `hello` reply before it falls back to the terminal renderer.
  */
@@ -216,13 +283,21 @@ type Renderer = Pick<
 	| "native"
 	| "hour12"
 	| "retired"
+	| "contentInHistory"
 	| "replayHistory"
 	| "redescribe"
+	| "renew"
 	| "dispatch"
 	| "feature"
 	| "checkoutShown"
 	| "setMouse"
+	| "scroll"
+	| "openSearch"
+	| "copySelection"
+	| "extendSelection"
 	| "suspend"
+	| "requestFrame"
+	| "presentNow"
 > & {
 	/** Stop rendering and release the renderer (not the driver). */
 	stop(): void;
@@ -249,6 +324,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	const driver = createTerminalDriver(
 		{
 			isLoopStalled: () => watchdog.isStalled(),
+			deferShellLine: () => options.screen?.() === "fullscreen",
 			...options.driver,
 			...(native ? { hello: encodeHelloQuery(options.version ? { ver: options.version } : {}) } : {}),
 		},
@@ -348,12 +424,20 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				return connection.hello.hour12;
 			},
 			retired: () => false,
+			contentInHistory: () => false,
 			replayHistory: () => {},
 			redescribe: node => backend.redescribe(node),
+			renew: () => backend.renew(),
 			dispatch: event => backend.dispatch(event),
 			feature: name => connection.hasFeature(name),
 			checkoutShown: () => connection.checkout(),
 			setMouse: tracking => driver.setMouse(tracking),
+			scroll: () => false,
+			openSearch: () => false,
+			copySelection: () => false,
+			extendSelection: () => false,
+			requestFrame: () => {},
+			presentNow: () => backend.flush(),
 			async suspend(run) {
 				backend.stop(false);
 				await driver.stop();
@@ -371,6 +455,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 	};
 
 	const termRenderer = (): Renderer => {
+		let mouse: MouseTracking = "off";
 		options.beforeTerminalRenderer?.();
 		const presenting = tapFrames(driver, frame => {
 			for (const listener of frameListeners) listener(frame);
@@ -380,11 +465,21 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			driver: debug ? debug.tap(presenting) : presenting,
 			theme: options.theme,
 			images: driverImages(driver.images, () => driver.capabilities),
+			replayHistoryMarks: () => replaysPromptMarks(driver.identity),
 			...(options.separator ? { separator: options.separator } : {}),
 			...(options.frameInterval === undefined ? {} : { frameInterval: options.frameInterval }),
 			...(options.hyperlinks ? { hyperlinks: options.hyperlinks } : {}),
 			...(options.textSizing ? { textSizing: options.textSizing } : {}),
 			...(options.clock ? { clock: options.clock } : {}),
+			...(options.spinnerInterval === undefined ? {} : { spinnerInterval: options.spinnerInterval }),
+			...(options.reduceMotion ? { reduceMotion: options.reduceMotion } : {}),
+			...(options.screen ? { screen: options.screen } : {}),
+			...(options.isPrompt ? { isPrompt: options.isPrompt } : {}),
+			...(options.copySelection ? { copySelection: options.copySelection } : {}),
+			...(options.copyOnSelect ? { copyOnSelect: options.copyOnSelect } : {}),
+			...(options.wheelLines ? { wheelLines: options.wheelLines } : {}),
+			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
+			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
 			...(options.onKey ? { onKey: options.onKey } : {}),
 			...(options.intercept ? { intercept: options.intercept } : {}),
 		});
@@ -405,15 +500,24 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			native: false,
 			hour12: undefined,
 			retired: node => backend.retired(node),
-			replayHistory: () => driver.resetDisplay(),
+			contentInHistory: node => backend.contentInHistory(node),
+			replayHistory: options => backend.replayHistory(options),
 			redescribe: () => {},
+			renew: () => {},
 			dispatch: event => backend.dispatch(event),
 			feature: () => false,
 			checkoutShown: () => false,
+			requestFrame: () => backend.requestRender(),
+			presentNow: () => backend.presentPending(),
 			setMouse(tracking) {
-				driver.setMouse(tracking);
+				mouse = tracking;
+				driver.setMouse(tracking, options.screen?.() === "fullscreen");
 				if (tracking === "off") backend.clearHover();
 			},
+			scroll: by => backend.scroll(by),
+			openSearch: () => backend.openSearch(),
+			copySelection: () => backend.copySelection(),
+			extendSelection: motion => backend.extendSelection(motion),
 			async suspend(run) {
 				backend.renderNow();
 				backend.stop();
@@ -422,7 +526,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
 					return await run();
 				} finally {
 					await driver.start();
-					driver.resetDisplay();
+					// A fullscreen session that never wrote history has nothing to redraw on the normal
+					// screen (a reset would clear it at exit): its next frame paints the alternate screen whole.
+					const fullscreen = options.screen?.() === "fullscreen";
+					if (fullscreen) driver.setMouse(mouse, true);
+					if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
 					backend.start();
 				}
 			},
@@ -449,12 +557,16 @@ export async function startHost(options: HostOptions): Promise<Host> {
 		},
 		driver,
 		retired: node => renderer.retired(node),
-		replayHistory: () => renderer.replayHistory(),
+		contentInHistory: node => renderer.contentInHistory(node),
+		replayHistory: options => renderer.replayHistory(options),
 		redescribe: node => renderer.redescribe(node),
+		renew: () => renderer.renew(),
 		dispatch: event => renderer.dispatch(event),
 		feature: name => renderer.feature(name),
 		checkoutShown: () => renderer.checkoutShown(),
 		suspend: run => renderer.suspend(run),
+		requestFrame: () => renderer.requestFrame(),
+		presentNow: () => renderer.presentNow(),
 		onFrame(listener) {
 			frameListeners.add(listener);
 			return () => frameListeners.delete(listener);
@@ -464,6 +576,10 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			return () => changeListeners.delete(listener);
 		},
 		setMouse: tracking => renderer.setMouse(tracking),
+		scroll: by => renderer.scroll(by),
+		openSearch: () => renderer.openSearch(),
+		copySelection: () => renderer.copySelection(),
+		extendSelection: motion => renderer.extendSelection(motion),
 		async stop() {
 			if (stopped) return driver.stop();
 			stopped = true;
@@ -477,6 +593,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			}
 		},
 	};
+	if (!connection && options.clear) driver.resetDisplay();
 	renderer = connection ? nativeRenderer(connection) : termRenderer();
 	offEarly();
 	for (const event of early) if (!options.intercept?.(event)) renderer.dispatch(event);

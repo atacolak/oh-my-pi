@@ -26,7 +26,8 @@
  * added ones; older referenced images show their text fallback in the rows
  * the image took, so nothing below moves. Kitty keeps transmitted data
  * (so scrollback copies stay visible) for at most `budget` images; the
- * oldest images no longer drawn are freed first.
+ * oldest images no longer drawn are freed first. iTerm2 images are not
+ * budgeted: they are text cells that stay drawn with the scrollback.
  */
 import { encodeSixelAsync } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -35,7 +36,7 @@ import type { Screen } from "../output/writer";
 import { type Accessor, batch, getOwner, onCleanup, type Signal, signal } from "../../reactive";
 import { truncate, visibleWidth } from "../../text/width";
 import { anchoredRows, RESERVED_ROW, reservedRows } from "./anchor";
-import { DEFAULT_CELL, fitImage, type ImageBounds, type ImageBox } from "./fit";
+import { DEFAULT_CELL, fitImage, type ImageBounds, type ImageBox, layoutCell } from "./fit";
 import { itermImage } from "./iterm";
 import {
 	KITTY_MAX_ID,
@@ -105,6 +106,11 @@ export interface TerminalImagesOptions {
 	 * (Ghostty drops graphics commands sent right after it starts). Read reactively. Default: always.
 	 */
 	readonly kittyReady?: Accessor<boolean>;
+	/**
+	 * Rows of the screen, read reactively. SIXEL and iTerm2 images are fitted within them: they are
+	 * drawn from their first row, which must still be on screen (see `anchor.ts`). Default: unbounded.
+	 */
+	readonly screenRows?: Accessor<number>;
 }
 
 /** Converts image bytes (any format the runtime decodes) to base64 PNG. */
@@ -160,7 +166,10 @@ export class TerminalImages {
 	#queued: Record<Screen, string> = { main: "", alternate: "" };
 	readonly #convertPng: PngConverter;
 	readonly #kittyReady: Accessor<boolean>;
+	readonly #screenRows: Accessor<number>;
 	readonly #encoding = new Set<Promise<unknown>>();
+	/** `#encoding`'s size, reactive (see {@link pending}). */
+	readonly #encodingCount = signal(0);
 
 	constructor(options: TerminalImagesOptions) {
 		this.#capabilities = options.capabilities;
@@ -168,6 +177,7 @@ export class TerminalImages {
 		this.#encodeSixel = options.encodeSixel ?? encodeSixelAsync;
 		this.#convertPng = options.convertPng ?? bunPng;
 		this.#kittyReady = options.kittyReady ?? (() => true);
+		this.#screenRows = options.screenRows ?? (() => Number.POSITIVE_INFINITY);
 		this.#budget = options.budget ?? DEFAULT_IMAGE_BUDGET;
 		// A random base keeps two programs sharing one terminal (tmux panes) off each other's ids.
 		this.#idBase = 1 + Math.floor(Math.random() * (KITTY_MAX_ID - ID_RANGE));
@@ -198,7 +208,16 @@ export class TerminalImages {
 			request.maxColumns === undefined ? request.fallback : truncate(request.fallback, request.maxColumns);
 		const protocol = caps.images;
 		if (protocol === null) return { rows: [label], columns: visibleWidth(label), state: "fallback" };
-		const box = fitImage(source.widthPx, source.heightPx, request, caps.cell ?? DEFAULT_CELL);
+		const raster = caps.cell ?? DEFAULT_CELL;
+		const cell = layoutCell(raster, caps.cellAspect);
+		let box = fitImage(source.widthPx, source.heightPx, request, cell, raster);
+		if (protocol === "sixel" || protocol === "iterm") {
+			// Taller than the screen, its first row would be above the top when its last row draws it.
+			const screenRows = this.#screenRows();
+			if (box.rows > screenRows) {
+				box = fitImage(source.widthPx, source.heightPx, { ...request, maxRows: screenRows }, cell, raster);
+			}
+		}
 		const placeholders = protocol === "kitty" && this.#placeholders() && kittyPlaceholdersFit(box.columns, box.rows);
 		// Placements and SIXEL/iTerm2 sequences address the screen: nothing else can share their rows.
 		if (request.cells && !placeholders) return { rows: [label], columns: visibleWidth(label), state: "fallback" };
@@ -259,11 +278,13 @@ export class TerminalImages {
 		if (!this.#dirty) return false;
 		this.#dirty = false;
 		const referenced = [...this.#entries.values()].filter(entry => entry.refs > 0).sort((a, b) => b.seq - a.seq);
+		// iTerm2 images are part of the text grid and leave with the scrollback: nothing to free, so never demote them.
+		const budget = this.#capabilities().images === "iterm" ? 0 : this.#budget;
 		let changed = false;
 		batch(() => {
 			for (let index = 0; index < referenced.length; index++) {
 				const entry = referenced[index]!;
-				const live = this.#budget <= 0 || index < this.#budget;
+				const live = budget <= 0 || index < budget;
 				if (entry.live.peek() === live) continue;
 				entry.live.set(live);
 				changed = true;
@@ -375,6 +396,25 @@ export class TerminalImages {
 		while (this.#encoding.size > 0) await Promise.allSettled(this.#encoding);
 	}
 
+	/**
+	 * Whether a kitty PNG conversion or SIXEL encode is running, so rows painted now may show an
+	 * image pending (reactive). The terminal backend keeps settled blocks out of history meanwhile:
+	 * rows written there are never painted again.
+	 */
+	pending(): boolean {
+		return this.#encodingCount() > 0;
+	}
+
+	/** Count `work` as running until it settles (see {@link pending}, {@link whenEncoded}). */
+	#track(work: Promise<unknown>): void {
+		this.#encoding.add(work);
+		this.#encodingCount.set(this.#encoding.size);
+		void work.finally(() => {
+			this.#encoding.delete(work);
+			this.#encodingCount.set(this.#encoding.size);
+		});
+	}
+
 	#acquire(source: ImageSource): Entry {
 		let entry = this.#entries.get(source.key);
 		if (!entry) {
@@ -446,8 +486,7 @@ export class TerminalImages {
 				result.set(null);
 			},
 		);
-		this.#encoding.add(encoding);
-		void encoding.finally(() => this.#encoding.delete(encoding));
+		this.#track(encoding);
 		return result;
 	}
 
@@ -480,8 +519,7 @@ export class TerminalImages {
 					result.set(null);
 				},
 			);
-			this.#encoding.add(converting);
-			void converting.finally(() => this.#encoding.delete(converting));
+			this.#track(converting);
 		}
 		return track ? entry.png() : entry.png.peek();
 	}

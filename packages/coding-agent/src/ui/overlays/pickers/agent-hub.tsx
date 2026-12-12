@@ -52,6 +52,7 @@ import {
 	hubFallbackStatsSession,
 	hubRowMetrics,
 } from "../../../modes/view-model/overlays/agent-hub-projection";
+import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import {
 	type AgentHubRegistry,
 	type AgentRecordLike,
@@ -70,7 +71,6 @@ import type {
 	HubEntries,
 	HubEntry,
 	HubLookTerm,
-	HubRecentLine,
 } from "../../styles/pickers/agent-hub";
 import { contextLevel, contextTone } from "../../status/format";
 import {
@@ -85,13 +85,13 @@ import {
 	agentTask,
 	compareFrozenRanks,
 	type FrozenRank,
-	formatCost,
 	formatMetricDuration,
 	hubModel,
 	localDateTime,
 	metricsText,
 	NATIVE_CHILD_IDS,
 	projectAgentTree,
+	recentActivityLine,
 	roleBadge,
 	STATUS_DOT,
 	span,
@@ -538,8 +538,9 @@ export function AgentHub<T extends AgentRecordLike>(
 	const activate = (ref: T): void => {
 		notice = undefined;
 		const focusAgent = props.focusAgent;
-		// An advisor is a read-only transcript with nothing to revive.
-		if (ref.kind === "advisor" || props.remote || !focusAgent) {
+		// An advisor is a read-only transcript with nothing to revive; an agent an extension runs elsewhere has no
+		// local session to focus, running or not.
+		if (ref.kind === "advisor" || ref.runsElsewhere || props.remote || !focusAgent) {
 			openChat(ref.id);
 			touch();
 			return;
@@ -558,6 +559,11 @@ export function AgentHub<T extends AgentRecordLike>(
 		const ref = rows[selectedRow];
 		if (!ref) return;
 		if (ref.kind === "advisor") notice = `"${ref.id}" is a read-only advisor transcript — nothing to revive.`;
+		else if (ref.runsElsewhere)
+			notice =
+				ref.status === "running" || ref.status === "idle"
+					? `"${ref.id}" runs outside this session and cannot be revived — message it instead.`
+					: `"${ref.id}" ran outside this session and cannot be revived — its extension can start a new one.`;
 		else if (ref.status !== "parked" && ref.status !== "aborted")
 			notice = `Agent "${ref.id}" is ${ref.status} — only parked or killed agents can be revived.`;
 		else {
@@ -1251,13 +1257,6 @@ export function AgentHub<T extends AgentRecordLike>(
 		};
 	};
 
-	const recentLine = (row: AgentActivityRow): HubRecentLine => ({
-		clock: activityClock(row.timestamp),
-		glyph: activityGlyph(row),
-		title: activityTitle(row),
-		summary: activitySummary(row),
-	});
-
 	const detailOf = (ref: T, at: number): HubDetail => {
 		const session = observed(ref.id);
 		const progress = session?.progress;
@@ -1288,7 +1287,7 @@ export function AgentHub<T extends AgentRecordLike>(
 				...(artifacts?.nestedPatchPaths ?? []).map(nested => `Nested patch ${shortenPath(nested)}`),
 				...(artifacts?.branchName ? [`Worktree branch ${artifacts.branchName}`] : []),
 			],
-			recent: props.activity.recent(ref.id, Math.max(1, props.rows())).map(recentLine),
+			recent: props.activity.recent(ref.id, Math.max(1, props.rows())).map(recentActivityLine),
 		};
 	};
 
@@ -1296,7 +1295,7 @@ export function AgentHub<T extends AgentRecordLike>(
 		const ref = registry.get(row.agentId);
 		const role = observedById.get(row.agentId)?.progress?.modelRole ?? ref?.history?.modelRole;
 		return {
-			...recentLine(row),
+			...recentActivityLine(row),
 			id: row.id,
 			agent: row.agentId,
 			role: role && props.getRoleInfo ? roleBadge(role, props.getRoleInfo(role)) : undefined,

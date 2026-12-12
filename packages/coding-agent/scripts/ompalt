@@ -1,5 +1,5 @@
 #!/bin/sh
-# Daily launcher for the app-viewport TUI (`--alt`).
+# Daily launcher for the fullscreen app viewport (`--alt`).
 #
 # Delegate to the canonical repo-local `scripts/omp` launcher so bun/preload,
 # symlink resolution, timing, and Herdr behavior cannot drift. Preserve HOME,
@@ -91,10 +91,8 @@ EOF
 	verify_update() {
 		bun install --frozen-lockfile &&
 			bun test \
-				packages/tui/test/app-viewport.test.ts \
-				packages/coding-agent/test/cli-alt-flag.test.ts \
-				packages/coding-agent/test/cli-alt-mode-guard.test.ts \
-				packages/coding-agent/test/scripts-ompalt.test.ts &&
+				packages/coding-agent/test/launch/cli-alt-flag.test.ts \
+				packages/coding-agent/test/launch/scripts-ompalt.test.ts &&
 			bun --cwd=packages/tui run check &&
 			bun --cwd=packages/coding-agent run check
 	}

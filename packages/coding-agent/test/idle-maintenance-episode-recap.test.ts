@@ -133,7 +133,7 @@ describe("idle maintenance episode recap", () => {
 		const host = createHost("episode:one");
 		maintenance = new IdleMaintenance(host.host, {});
 
-		host.emit({ type: "agent_end", messages: [assistantMessage()], isTerminal: true });
+		host.emit({ type: "agent_end", messages: [assistantMessage()] });
 		await host.nextRecord(1);
 
 		expect(host.ephemeralCalls).toHaveLength(1);
@@ -144,7 +144,7 @@ describe("idle maintenance episode recap", () => {
 		const host = createHost("episode:one");
 		maintenance = new IdleMaintenance(host.host, {});
 
-		const event: AgentSessionEvent = { type: "agent_end", messages: [assistantMessage()], isTerminal: true };
+		const event: AgentSessionEvent = { type: "agent_end", messages: [assistantMessage()] };
 		host.emit(event);
 		host.emit(event);
 		await host.nextRecord(1);
@@ -157,22 +157,22 @@ describe("idle maintenance episode recap", () => {
 		const host = createHost("episode:failed-attempt");
 		maintenance = new IdleMaintenance(host.host, {});
 
-		// A failed attempt settles without closing its row; the retry reopens a new
-		// episode and only that one is a completed run.
-		host.emit({ type: "agent_end", messages: [assistantMessage()], isTerminal: false });
+		// A failed attempt pauses the run without closing its row; the retry reopens a
+		// new episode and only that one is a completed run.
+		host.emit({ type: "agent_pause", messages: [assistantMessage()], yielded: false, awaiting: false });
 		host.setEpisode("episode:retry");
 		host.emit({ type: "agent_start" });
-		host.emit({ type: "agent_end", messages: [assistantMessage()], isTerminal: true });
+		host.emit({ type: "agent_end", messages: [assistantMessage()] });
 		await host.nextRecord(1);
 
 		expect(host.records).toEqual([{ episodeId: "episode:retry", recap: "recap text" }]);
 	});
 
-	it("leaves a settling run that continues to the idle path", async () => {
+	it("leaves a paused (still continuing) run to the idle path", async () => {
 		const host = createHost("episode:one");
 		maintenance = new IdleMaintenance(host.host, {});
 
-		host.emit({ type: "agent_end", messages: [assistantMessage()], isTerminal: false });
+		host.emit({ type: "agent_pause", messages: [assistantMessage()], yielded: true, awaiting: true });
 
 		expect(host.ephemeralCalls).toHaveLength(0);
 		expect(host.records).toHaveLength(0);

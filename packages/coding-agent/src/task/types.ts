@@ -1,18 +1,13 @@
-import type { AgentSource } from "@oh-my-pi/pi-tui/tools/task";
-export {
-	TASK_SUBAGENT_PROGRESS_CHANNEL,
-	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
-} from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
-export type {
-	SubagentProgressPayload,
-	SubagentLifecyclePayload,
-} from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
+import type { AgentSource } from "./task-details";
+export { TASK_SUBAGENT_PROGRESS_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "./session-observer-registry";
+export type { SubagentProgressPayload, SubagentLifecyclePayload, SubagentRunEnd } from "./session-observer-registry";
 import { type BaseType, type FluentType, type } from "@oh-my-pi/omptype";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 
-import type { AgentSessionEvent } from "../session/agent-session";
+import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { SkillLoadPolicy } from "../extensibility/skill-load-policy";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { AgentSessionEvent } from "../session/agent-session";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
 /** Durable automation-authoring grant carried by a root AgentDefinition. Independent from `spawns`. */
 export interface AutomationAuthorPolicy {
@@ -312,15 +307,21 @@ export interface AgentDefinition {
 	systemPrompt: string;
 	tools?: string[];
 	spawns?: string[] | "*";
+	/**
+	 * MCP servers (names as configured) whose tools, instructions and resources spawned sessions see,
+	 * narrowed by the spawner's own. Absent = every server the spawner sees; empty = none.
+	 */
+	mcp?: string[];
 	/** Root-only durable authoring grant. Absent means no `automation_author` authority. */
 	automationAuthor?: AutomationAuthorPolicy;
-	/** Root-only memory policy: `HINDSIGHT_AUTO_*` env wins, then these values, then settings. */
-	memory?: AgentMemoryPolicy;
-
+	/** `memory: false` disables memory for this agent's sessions; an object configures the Hindsight policy (root only; `HINDSIGHT_AUTO_*` env wins, then these values, then settings). */
+	memory?: boolean | AgentMemoryPolicy;
 	model?: string[];
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** `false` = this agent's sessions never fall back to another model, client- or server-side. Absent inherits `retry.modelFallback`. */
 	modelFallback?: boolean;
+	/** Service tier the user tagged on a model mention (`^model:fast`); outranks `task.agentServiceTierOverrides`. */
+	serviceTier?: ServiceTierInheritSettingValue;
 	output?: unknown;
 	blocking?: boolean;
 	/** Omit this definition from ambient agent rosters while preserving exact-name resolution. */
@@ -328,6 +329,7 @@ export interface AgentDefinition {
 	/** `true` = task spawns keep this agent's `output` schema, and with it the `yield` tool, even when `task.structured` is off. */
 	structured?: boolean;
 	autoloadSkills?: string[];
+	/** Profile skill visibility: `eager` autoloads, `discoverable` narrows the catalog (exact names or glob patterns). */
 	skills?: SkillLoadPolicy;
 	/** When `false`, the agent's `read` tool returns verbatim file content instead of structural summaries. */
 	readSummarize?: boolean;

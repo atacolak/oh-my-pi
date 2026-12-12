@@ -129,11 +129,8 @@ describe("parseArgs — --agent flag", () => {
 describe("restartArgv — --agent flags", () => {
 	it("keeps --agent and --agent-cwd as configuration flags across /restart", () => {
 		expect(
-			restartArgv(
-				["--agent", "runtime-maintainer", "--agent-cwd", "/roles", "--cwd", "/work", "open ubereats"],
-				"sid",
-			),
-		).toEqual(["--agent", "runtime-maintainer", "--agent-cwd", "/roles", "--cwd", "/work", "--restore", "sid"]);
+			restartArgv(["--agent", "runtime-maintainer", "--agent-cwd", "/roles", "--cwd", "/work", "open ubereats"]),
+		).toEqual(["--agent", "runtime-maintainer", "--agent-cwd", "/roles", "--cwd", "/work"]);
 	});
 });
 

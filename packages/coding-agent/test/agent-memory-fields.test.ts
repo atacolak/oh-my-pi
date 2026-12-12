@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import type { AgentMemoryPolicy } from "@oh-my-pi/pi-coding-agent/task/types";
 import { applyAgentMemoryPolicy } from "@oh-my-pi/pi-coding-agent/hindsight/agent-memory-policy";
 import {
 	cfgHindsightAutoRecall,
@@ -76,7 +77,7 @@ it("applies parsed numeric policy over persisted settings without dropping expli
 			retainEveryNTurns: 3,
 		},
 	})?.memory;
-	applyAgentMemoryPolicy(settings, policy);
+	applyAgentMemoryPolicy(settings, policy as AgentMemoryPolicy | undefined);
 	expect(cfgHindsightAutoRecall.get(settings)).toBe(false);
 	expect(cfgHindsightAutoRetain.get(settings)).toBe(false);
 	expect(cfgHindsightRecallMaxTokens.get(settings)).toBe(16384);
@@ -112,7 +113,7 @@ it("applies recall gears supported by the active release or composed registry", 
 			description: "legacy release compatibility",
 			memory: { recallBudget },
 		})?.memory;
-		applyAgentMemoryPolicy(settings, policy);
+		applyAgentMemoryPolicy(settings, policy as AgentMemoryPolicy | undefined);
 		return cfgHindsightRecallBudget.get(settings);
 	};
 	const nativeGears = cfgHindsightRecallBudget.accepts("default");

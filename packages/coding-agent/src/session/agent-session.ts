@@ -7186,6 +7186,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#runActive = true;
 		this.#runEnded = Promise.withResolvers<void>();
 		this.#emitRunState("running");
+		// One indexed row per run, not per model loop: a retry or continuation reuses the
+		// open run. The trigger kind is left unset until the caller that knows it (a prompt
+		// source) can name it; inventing "user" would mislabel mail- and job-driven runs.
+		// The leaf is the exact entry the run starts from, which is what makes an episode
+		// row joinable to its `.jsonl` slice without guessing by timestamp.
+		this.sessionManager.startAgentEpisode({
+			focusTitle: this.sessionManager.getSessionName() ?? null,
+			startEntryId: this.sessionManager.getLeafId(),
+		});
 	}
 
 	/** Announce `end` as a pause of the open run, once; `awaiting` when only outside work resumes it. */
@@ -7271,6 +7280,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#pauseLoop(this.#loopEnd, true);
 			return;
 		}
+		// A terminal run closes its indexed episode; a run the next one interrupts is
+		// reaped as `interrupted` when that episode starts.
+		this.sessionManager.finishAgentEpisode({
+			stepCount: this.#runToolCallIds.size,
+			outcome: this.#prunedTerminalFailure ? "error" : "ok",
+			endEntryId: this.sessionManager.getLeafId(),
+		});
 		const end = this.#loopEnd;
 		this.#closeRun();
 		void this.#emitSessionEvent(end.event).catch(error =>
@@ -11879,6 +11895,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: this.model ?? undefined,
 			models: createExtensionModelQuery(this.#modelRegistry, this.settings, () => this.model ?? undefined),
 			isIdle: () => !this.isStreaming,
+			// The pass is not a turn: without this an extension sees a compacting session as
+			// idle and starts work the summarizer is about to strand.
+			isCompacting: () => this.isCompacting,
 			abort: () => {
 				void this.abort();
 			},

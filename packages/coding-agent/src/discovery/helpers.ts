@@ -36,6 +36,7 @@ import type { AgentMemoryPolicy, AutomationAuthorPolicy } from "../task/types";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { normalizeToolNames } from "../tools/builtin-names";
+import type { ToolLoadMap } from "../task/types";
 
 import { realpathIfExists, resolveContainedPath } from "./contained-path";
 import { buildPluginDirRoot } from "./plugin-dir-roots";
@@ -260,21 +261,48 @@ export function parseModelList(value: unknown): string[] | undefined {
 }
 
 /**
- * An agent's MCP server declaration, from frontmatter `mcp:` or `task.agentMcp`: absent, `*` or
- * `true` → every server (`undefined`); `none`, `false` or `[]` → none; else the named servers. Any
- * other value, YAML-null (an empty `mcp:` or a list commented out) and malformed values included,
- * grants no server rather than widening access.
+ * Names from a declaration written either as an array/CSV or as the legacy
+ * `{eager, discoverable}` load map. A map contributes the union of both sets in
+ * declaration order without duplicates: the command transport owns presentation,
+ * while the declared membership is the closed-world allowlist. A map with
+ * neither key is an explicit empty declaration; non-container values are
+ * malformed and name nothing.
+ */
+function parseDeclaredNames(raw: unknown): string[] | undefined {
+	if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+		const bag = raw as Record<string, unknown>;
+		const names: string[] = [];
+		for (const entry of [...(parseArrayOrCSV(bag.eager) ?? []), ...(parseArrayOrCSV(bag.discoverable) ?? [])]) {
+			const trimmed = entry.trim();
+			if (trimmed && !names.includes(trimmed)) names.push(trimmed);
+		}
+		return names;
+	}
+	return parseArrayOrCSV(raw)
+		?.map(s => s.trim())
+		.filter(Boolean);
+}
+
+/** Whether a declaration is an explicit container (array or eager/discoverable map), empty or not. */
+function isExplicitNameContainer(raw: unknown): boolean {
+	if (Array.isArray(raw)) return true;
+	if (!raw || typeof raw !== "object") return false;
+	return "eager" in raw || "discoverable" in raw;
+}
+
+/**
+ * An agent's MCP server declaration, from frontmatter `mcp:` (or the legacy
+ * `mcps:`) or `task.agentMcp`: absent, `*` or `true` → every server
+ * (`undefined`); `none`, `false` or `[]` → none; else the named servers. Any
+ * other value, YAML-null (an empty `mcp:` or a list commented out) and
+ * malformed values included, grants no server rather than widening access.
  */
 export function parseAgentMcp(raw: unknown): string[] | undefined {
 	const flag = parseBoolean(raw);
 	const keyword = typeof raw === "string" ? raw.trim() : undefined;
 	if (raw === undefined || flag === true || keyword === "*") return undefined;
 	if (flag === false || keyword === "none") return [];
-	return (
-		parseArrayOrCSV(raw)
-			?.map(s => s.trim())
-			.filter(Boolean) ?? []
-	);
+	return parseDeclaredNames(raw) ?? [];
 }
 
 /** Parsed agent fields from frontmatter (excludes source/filePath/systemPrompt) */
@@ -282,6 +310,8 @@ export interface ParsedAgentFields {
 	name: string;
 	description: string;
 	tools?: string[];
+	/** Legacy `{ eager, discoverable }` form of `tools`; `tools` carries the union. */
+	toolLoad?: ToolLoadMap;
 	spawns?: string[] | "*";
 	/** MCP servers the agent's sessions see: absent = every server, empty = none. */
 	mcp?: string[];
@@ -292,6 +322,8 @@ export interface ParsedAgentFields {
 	thinkingLevel?: ConfiguredThinkingLevel;
 	autoloadSkills?: string[];
 	skills?: SkillLoadPolicy;
+	/** Rules this profile always applies, in declared order (array or CSV of rule names). */
+	rules?: string[];
 	readSummarize?: boolean;
 	/** `memory: false` disables memory for this agent's sessions; an object configures the root Hindsight policy (kebab-case keys accepted). */
 	memory?: boolean | AgentMemoryPolicy;
@@ -332,16 +364,29 @@ export function parseAgentFields(rawFrontmatter: Record<string, unknown>): Parse
 
 	// Only absent or null tools select defaults; malformed restrictions must not widen access.
 	const rawTools = frontmatter.tools;
-	let tools = rawTools == null ? undefined : (parseArrayOrCSV(rawTools) ?? []);
-	if (tools?.length === 0 && !(Array.isArray(rawTools) && rawTools.length === 0)) {
-		const valueType = Array.isArray(rawTools) ? "array" : typeof rawTools;
-		logger.warn("Agent tools declaration names no tools; using an empty built-in allowlist", {
-			agent: name,
-			valueType,
-		});
+	let tools: string[] | undefined;
+	let toolLoad: ToolLoadMap | undefined;
+	if (rawTools != null) {
+		const declared = parseDeclaredNames(rawTools) ?? [];
+		if (declared.length === 0 && !isExplicitNameContainer(rawTools)) {
+			const valueType = Array.isArray(rawTools) ? "array" : typeof rawTools;
+			logger.warn("Agent tools declaration names no tools; using an empty built-in allowlist", {
+				agent: name,
+				valueType,
+			});
+		}
+		tools = normalizeToolNames(declared);
+		if (rawTools && typeof rawTools === "object" && !Array.isArray(rawTools)) {
+			const bag = rawTools as Record<string, unknown>;
+			const names = (value: unknown): string[] =>
+				normalizeToolNames(
+					(parseArrayOrCSV(value) ?? []).map(entry => entry.trim()).filter(entry => entry.length > 0),
+				);
+			const eager = names(bag.eager);
+			const discoverable = names(bag.discoverable).filter(toolName => !eager.includes(toolName));
+			toolLoad = { eager, discoverable };
+		}
 	}
-	if (tools) tools = normalizeToolNames(tools);
-
 	// Parse spawns field (array, "*", or CSV)
 	let spawns: string[] | "*" | undefined;
 	if (frontmatter.spawns === "*") {
@@ -390,7 +435,8 @@ export function parseAgentFields(rawFrontmatter: Record<string, unknown>): Parse
 		const trimmed = frontmatter.advisor.trim();
 		if (trimmed) advisor = trimmed;
 	}
-	const mcp = parseAgentMcp(frontmatter.mcp);
+	// Legacy mcps is used only when the canonical mcp key is absent.
+	const mcp = parseAgentMcp(frontmatter.mcp !== undefined ? frontmatter.mcp : frontmatter.mcps);
 	const rawSkills = frontmatter.skills;
 	const skillFields =
 		rawSkills !== null && typeof rawSkills === "object" && !Array.isArray(rawSkills)
@@ -411,10 +457,16 @@ export function parseAgentFields(rawFrontmatter: Record<string, unknown>): Parse
 			? undefined
 			: { eager, discoverable: names(rawSkills) };
 	const automationAuthor = parseAutomationAuthor(frontmatter.automationAuthor);
+	// `rules` names the rules this profile always applies. Declared order is kept: it is
+	// the order the prompt receives them in, so a profile can rank what it cares about.
+	const rules = parseArrayOrCSV(frontmatter.rules)
+		?.map(s => s.trim())
+		.filter(Boolean);
 	return {
 		name,
 		description,
 		tools,
+		...(toolLoad ? { toolLoad } : {}),
 		spawns,
 		mcp,
 		model,
@@ -427,6 +479,7 @@ export function parseAgentFields(rawFrontmatter: Record<string, unknown>): Parse
 		structured,
 		autoloadSkills,
 		skills,
+		rules,
 		readSummarize,
 		prewalk,
 		advisor,

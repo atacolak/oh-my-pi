@@ -409,10 +409,11 @@ export class ExtensionUiController {
 			},
 		};
 		const contextActions: ExtensionContextActions = {
-			getModel: () => session.model,
-			isIdle: () => !session.isStreaming,
-			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
-			hasPendingMessages: () => session.queuedMessageCount > 0,
+			getModel: () => this.ctx.session.model,
+			isIdle: () => !this.ctx.session.isStreaming,
+			isCompacting: () => this.ctx.session.isCompacting,
+			abort: () => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }),
+			hasPendingMessages: () => this.ctx.session.queuedMessageCount > 0,
 			shutdown: () => this.ctx.requestShutdown(),
 			resolvePlanReview: (reviewId, choice, input) => this.ctx.resolvePlanReview(reviewId, choice, input),
 			getPendingPlanReview: () => this.ctx.getPendingPlanReview(),

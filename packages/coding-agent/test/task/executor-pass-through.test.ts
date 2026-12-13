@@ -246,6 +246,28 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect(forwarded?.customTools).toBeUndefined();
 	});
 
+	it("closes MCP for a discovered profile that omits mcp and keeps its declared servers", async () => {
+		const mcpManager = {
+			getTools: () => [
+				{ name: "mcp__private_search", mcpServerName: "private" },
+				{ name: "mcp__allowed_search", mcpServerName: "allowed" },
+			],
+			describeServer: () => ({}),
+			addToolsChangedListener: () => () => {},
+			openToolScope: () => true,
+			closeToolScope: () => [],
+			grantToolScope: () => {},
+		} as unknown as MCPManager;
+
+		const closed = await spawnWith({ mcpManager, agent: { ...taskAgent, source: "user" } });
+		expect(closed.forwarded?.enableMCP).toBe(false);
+		expect(closed.forwarded?.mcpManager).toBeUndefined();
+
+		const scoped = await spawnWith({ mcpManager, agent: { ...taskAgent, source: "user", mcp: ["allowed"] } });
+		expect(scoped.forwarded?.enableMCP).toBe(true);
+		expect(scoped.forwarded?.mcpServers).toEqual(["allowed"]);
+	});
+
 	it("resolves thinking level: task.maxEffort caps it, a role suffix beats the agent default", async () => {
 		const resolve = async (model: Model, role: string, options: Partial<ExecutorOptions>, maxEffort?: string) => {
 			const settings = Settings.isolated(maxEffort ? { "task.maxEffort": maxEffort } : {});

@@ -148,6 +148,7 @@ import {
 	loadSystemPromptTemplateFile,
 	resolvePromptInput,
 } from "./system-prompt";
+import { discoverAgents, getAgent } from "./task/discovery";
 import type { AgentDefinition } from "./task/types";
 import type { RestoreOutcome } from "./task/restore";
 import { createTelemetryExportConfig, initTelemetryExport, isTelemetryExportEnabled } from "./telemetry-export";
@@ -1886,6 +1887,28 @@ export async function buildSessionOptions(
 		options.outputSchema = outputSchema;
 		options.outputSchemaMode = parsed.outputSchemaMode ?? "strict";
 		options.requireYieldTool = true;
+	}
+	if (options.agentName) {
+		const agent = launchAgent ?? getAgent((await discoverAgents(parsed.agentCwd ?? options.cwd ?? getProjectDir())).agents, options.agentName);
+		if (agent) {
+			// A discovered named profile is closed-world for MCP: an omitted `mcp:`/`mcps:`
+			// names no server, so the session neither dials nor mounts a user MCP it did not
+			// declare. Bundled bundles keep upstream inheritance, and a bare unnamed `omp`
+			// session still defaults to every user server.
+			options.mcpServers = agent.source === "bundled" ? agent.mcp : (agent.mcp ?? []);
+			// An explicit `--tools` still owns the surface; otherwise the profile's declared
+			// list seeds the active tools, and its discoverable names mount as commands. The
+			// session loads its extensions normally, so a restricted-session flag here would
+			// drop the very extension tools a profile declares.
+			if (agent.tools !== undefined && parsed.tools === undefined && parsed.noTools !== true) {
+				options.toolNames = agent.tools;
+			}
+			if (agent.toolLoad) options.mountedToolNames = agent.toolLoad.discoverable;
+			// The profile owns its always-apply rule set. `undefined` keeps the legacy
+			// `agents`-scoped bucketing a bare `main` session relies on; an empty list is a
+			// profile that deliberately applies none.
+			if (agent.rules !== undefined) options.declaredRules = agent.rules;
+		}
 	}
 	if (parsed.noLsp) options.enableLsp = false;
 	if (parsed.noSkills) {

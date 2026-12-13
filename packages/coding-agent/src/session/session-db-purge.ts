@@ -75,7 +75,10 @@ function deleteHistoryRows(db: Database, sessionIds: string[]): { deleted: numbe
 	const hasRecaps = tableExists(db, "session_recaps");
 	const hasTitles = tableExists(db, "session_titles");
 	const hasPredictions = tableExists(db, "composer_prediction_offers");
-	if (!hasHistory && !hasRecaps && !hasTitles && !hasPredictions) return { deleted: 0, ftsRebuilt: false };
+	const hasEpisodes = tableExists(db, "session_episodes");
+	if (!hasHistory && !hasRecaps && !hasTitles && !hasPredictions && !hasEpisodes) {
+		return { deleted: 0, ftsRebuilt: false };
+	}
 	const hasFts = hasHistory && tableExists(db, "history_fts");
 	using deleteStmt = hasHistory ? db.prepare("DELETE FROM history WHERE session_id = ?") : undefined;
 	// Recaps and titles are session-scoped side output with no life beyond their session.
@@ -84,12 +87,16 @@ function deleteHistoryRows(db: Database, sessionIds: string[]): { deleted: numbe
 	using deletePredictionsStmt = hasPredictions
 		? db.prepare("DELETE FROM composer_prediction_offers WHERE session_id = ?")
 		: undefined;
+	// Episode rows are session-scoped like the rest of the index: an archived session's
+	// runs are not something a later reader can open.
+	using deleteEpisodesStmt = hasEpisodes ? db.prepare("DELETE FROM session_episodes WHERE session_id = ?") : undefined;
 	let deleted = 0;
 	const tx = db.transaction((ids: string[]) => {
 		for (const id of ids) {
 			deleteRecapsStmt?.run(id);
 			deleteTitlesStmt?.run(id);
 			deletePredictionsStmt?.run(id);
+			deleteEpisodesStmt?.run(id);
 			if (!deleteStmt) continue;
 			const result = deleteStmt.run(id) as SqliteRunResult;
 			deleted += sqliteNumber(result.changes);

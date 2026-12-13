@@ -300,12 +300,26 @@ export interface AgentMemoryPolicy {
 	retainEveryNTurns?: number;
 }
 
+/**
+ * A profile's legacy `{ eager, discoverable }` tool declaration. Presentation is the
+ * command transport's job, so the session receives both sets as its closed-world active
+ * list and the discoverable names as the mounted set.
+ */
+export interface ToolLoadMap {
+	/** Eager names, in declared order, normalized; they stay top-level. */
+	eager: string[];
+	/** Discoverable names, in declared order, normalized, with eager duplicates removed. */
+	discoverable: string[];
+}
+
 /** Agent definition (bundled or discovered) */
 export interface AgentDefinition {
 	name: string;
 	description: string;
 	systemPrompt: string;
 	tools?: string[];
+	/** Legacy `{ eager, discoverable }` form of `tools`; `tools` carries the union. */
+	toolLoad?: ToolLoadMap;
 	spawns?: string[] | "*";
 	/**
 	 * MCP servers (names as configured) whose tools, instructions and resources spawned sessions see,
@@ -331,6 +345,12 @@ export interface AgentDefinition {
 	autoloadSkills?: string[];
 	/** Profile skill visibility: `eager` autoloads, `discoverable` narrows the catalog (exact names or glob patterns). */
 	skills?: SkillLoadPolicy;
+	/**
+	 * Rules this profile always applies, in declared order. Present (even empty) means the
+	 * profile owns its always-apply set and rule `agents` globs are not consulted; absent
+	 * keeps the legacy `agents`-scoped bucketing.
+	 */
+	rules?: string[];
 	/** When `false`, the agent's `read` tool returns verbatim file content instead of structural summaries. */
 	readSummarize?: boolean;
 	/** Prewalk hand-off for the spawned session: `true` = switch to the default prewalk target at the first edit/write, string = custom target model pattern. */

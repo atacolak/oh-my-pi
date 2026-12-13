@@ -31,6 +31,19 @@ describe("parseAgentFields", () => {
 		["tools", { tools: [1, 2] }, []],
 		["tools", { tools: [1, "Read", true, "Search"] }, ["read", "grep"]],
 		["tools", { tools: ["Find", "Glob", "Search", "Grep"] }, ["find", "glob", "grep"]],
+		// The legacy eager/discoverable map contributes its union: presentation is the
+		// command transport's, while the declared membership stays the allowlist.
+		["tools", { tools: { eager: ["read"], discoverable: ["lsp", "search"] } }, ["read", "lsp", "grep"]],
+		["tools", { tools: { eager: ["read", "read"], discoverable: [] } }, ["read"]],
+		["tools", { tools: { eager: [], discoverable: [] } }, []],
+		// The map keeps its own split for presentation: eager stays top-level, discoverable
+		// mounts, and an eager duplicate is never also mounted.
+		[
+			"toolLoad",
+			{ tools: { eager: ["Read"], discoverable: ["lsp", "read", " Search "] } },
+			{ eager: ["read"], discoverable: ["lsp", "grep"] },
+		],
+		["toolLoad", { tools: ["read", "lsp"] }, undefined],
 		// `mcp`: absent/`*`/`true` inherit every server; `none`/`false`/`[]` none; malformed grants none, never all.
 		["mcp", {}, undefined],
 		["mcp", { mcp: "*" }, undefined],
@@ -42,6 +55,12 @@ describe("parseAgentFields", () => {
 		["mcp", { mcp: 42 }, []],
 		["mcp", { mcp: "jira, github" }, ["jira", "github"]],
 		["mcp", { mcp: [" jira ", 1, "github"] }, ["jira", "github"]],
+		// `mcps` is the legacy spelling; the same closed-world rules apply, maps included.
+		["mcp", { mcps: "*" }, undefined],
+		["mcp", { mcps: [] }, []],
+		["mcp", { mcps: "jira, github" }, ["jira", "github"]],
+		["mcp", { mcps: { eager: [], discoverable: ["whatsapp", "storage"] } }, ["whatsapp", "storage"]],
+		["mcp", { mcp: ["jira"], mcps: ["github"] }, ["jira"]],
 		["autoloadSkills", { autoloadSkills: ["skill-a", "skill-b"] }, ["skill-a", "skill-b"]],
 		["autoloadSkills", { autoloadSkills: "skill-a, skill-b" }, ["skill-a", "skill-b"]],
 		["autoloadSkills", { autoloadSkills: [] }, undefined],
@@ -58,6 +77,11 @@ describe("parseAgentFields", () => {
 			{ eager: [], discoverable: ["review-*", "lint"] },
 		],
 		["skills", { skills: "review-*, lint" }, { eager: [], discoverable: ["review-*", "lint"] }],
+		["skills", { skills: { eager: ["a"], discoverable: ["b"] } }, { eager: ["a"], discoverable: ["b"] }],
+		// `rules` keeps declared order and never folds into the skill or tool lists.
+		["rules", { rules: ["b-rule", " a-rule "] }, ["b-rule", "a-rule"]],
+		["rules", { rules: "b-rule, a-rule" }, ["b-rule", "a-rule"]],
+		["rules", {}, undefined],
 		["readSummarize", { readSummarize: false }, false],
 		["readSummarize", { readSummarize: true }, true],
 		["readSummarize", { readSummarize: "false" }, false],

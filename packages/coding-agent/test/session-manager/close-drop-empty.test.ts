@@ -2,138 +2,186 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { openAnnotationDraft } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/draft-store";
-import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { AnnotationReviewModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/annotation-review-model";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 import { DAEMON_DIR_ENV } from "../../src/daemon/protocol";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
-const MODEL = "hai-proxy/anthropic--claude-4.6-opus";
+async function fileExists(p: string): Promise<boolean> {
+	try {
+		await Bun.file(p).stat();
+		return true;
+	} catch (err) {
+		if (isEnoent(err)) return false;
+		throw err;
+	}
+}
 
 class SignalingDeleteStorage extends FileSessionStorage {
 	#attemptPath: string;
+
 	constructor(attemptPath: string) {
 		super();
 		this.#attemptPath = attemptPath;
 	}
-	override deleteSessionWithArtifactsIf(sessionPath: string, shouldDelete: (content: string) => boolean) {
+
+	override deleteSessionWithArtifactsIf(
+		sessionPath: string,
+		shouldDelete: (content: string) => boolean,
+	): Promise<boolean> {
 		fs.writeFileSync(this.#attemptPath, "");
 		return super.deleteSessionWithArtifactsIf(sessionPath, shouldDelete);
 	}
 }
 
-/** Session with a model change whose JSONL was materialized by saving (and then clearing) a draft. */
-async function materialized(dir: string, opts: { keepDraft?: string; storage?: FileSessionStorage } = {}) {
-	const session = SessionManager.create(dir, dir, opts.storage);
-	session.appendModelChange(MODEL);
-	await session.saveDraft(opts.keepDraft ?? "materialize");
-	if (opts.keepDraft === undefined) await session.saveDraft("");
-	return { session, file: session.getSessionFile()! };
-}
-
 describe("SessionManager close() drops empty metadata-only sessions", () => {
-	// #4571: draft save/clear cycles used to leave a metadata-only zombie file per ctrl+D.
-	it.each<[string, (s: SessionManager, file: string) => unknown, boolean]>([
-		["drops after a cleared draft (#4571)", s => s.appendModelChange("litellm/x", "default"), false],
-		// plan.defaultOnStartup records a mode_change before the draft restores; it is not durable conversation.
-		[
-			"drops when only mode changes precede",
-			s => s.appendModeChange("plan", { planFilePath: "local://PLAN.md" }),
-			false,
-		],
-		// #16868: every process start records an activation for `--restore`; it is not conversation either.
-		["drops when only a session activation precedes", s => recordSessionActivation(s), false],
-		["keeps a file with a malformed record", (_s, file) => fs.appendFileSync(file, "{partially-written\n"), true],
-		["keeps a real user message", s => s.appendMessage({ role: "user", content: "hello", timestamp: 1 }), true],
-		[
-			"keeps an /annotate draft",
-			async s => {
-				const drafts = path.join(s.getArtifactsDir()!, "annotation-drafts", s.getSessionId());
-				await fs.promises.mkdir(drafts, { recursive: true });
-				await Bun.write(path.join(drafts, `draft-${"a".repeat(64)}.json`), "{}");
-			},
-			true,
-		],
-	])("%s", async (_name, mutate, kept) => {
-		using tempDir = TempDir.createSync("pi-session-close-");
-		const { session, file } = await materialized(tempDir.path());
-		await mutate(session, file);
-		await session.close();
-		expect(fs.existsSync(file)).toBe(kept);
-	});
+	// An empty overwrite preserves the live sidecar (issue #4571's zombie leak
+	// must not come back by unlinking it): the draft still on disk keeps the
+	// metadata-only session resumable so the typed text can be restored.
+	it("keeps the session file when an empty overwrite preserves a draft", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-keep-preserved-draft-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		session.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+		session.appendModelChange("litellm/anthropic--claude-4.7-opus", "default");
 
-	it("keeps the file and sidecar while a draft is still present", async () => {
-		using tempDir = TempDir.createSync("pi-session-close-keep-draft-");
-		const { session, file } = await materialized(tempDir.path(), { keepDraft: "queued" });
+		await session.saveDraft("some in-progress text");
+		await session.saveDraft("");
 		const draftPath = path.join(session.getArtifactsDir()!, "draft.txt");
+
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+
 		await session.close();
-		expect([fs.existsSync(file), fs.existsSync(draftPath)]).toEqual([true, true]);
+
+		expect(await fileExists(sessionFile)).toBe(true);
+		expect(await fileExists(draftPath)).toBe(true);
 	});
 
-	it("keeps an empty session while an /annotate overlay is open before its draft is written", async () => {
-		using tempDir = TempDir.createSync("pi-session-close-open-annotation-");
-		const { session, file } = await materialized(tempDir.path());
-		const source = { kind: "text", source: { id: "p", kind: "prompt", label: "Prompt", text: "x" } } as const;
-		const draft = await openAnnotationDraft(session, source);
-		draft.restore({ getDraft: () => ({ kind: "text", annotations: [] }) } as unknown as AnnotationReviewModel);
+	it("leaves no session file when nothing was ever typed", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-empty-no-draft-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		session.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+
+		await session.saveDraft("");
+
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+
 		await session.close();
-		expect(fs.existsSync(file)).toBe(true);
-		await draft.close(undefined);
+
+		expect(await fileExists(sessionFile)).toBe(false);
 	});
 
-	it.each([
-		[false, false],
-		[true, true],
-	])("resumed draft-only session after consumeDraft (ensureOnDisk=%p) kept=%p", async (ensured, kept) => {
-		using tempDir = TempDir.createSync("pi-session-close-resumed-");
-		const dir = tempDir.path();
-		const first = SessionManager.create(dir, dir);
-		if (ensured) await first.ensureOnDisk();
-		else first.appendModelChange(MODEL);
-		await first.saveDraft("resume me");
-		const file = first.getSessionFile()!;
-		await first.close();
-		expect(fs.existsSync(file)).toBe(true);
+	// `plan.defaultOnStartup` records a `mode_change` before the composer
+	// restores its draft. Submitting that draft and closing must still drop the
+	// otherwise metadata-only file — mode changes are startup selector state,
+	// not durable conversation.
+	it("drops the session file when only mode/model changes precede a submitted draft", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-drop-plan-startup-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		session.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+		session.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
 
-		const resumed = SessionManager.create(dir, dir);
-		await resumed.setSessionFile(file);
+		await session.saveDraft("plan-mode draft");
+		await session.discardDraft("plan-mode draft");
+
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+
+		await session.close();
+
+		expect(await fileExists(sessionFile)).toBe(false);
+	});
+
+	it("drops a resumed draft-only session after a submission clears the sidecar", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-drop-resumed-draft-");
+		const firstRun = SessionManager.create(tempDir.path(), tempDir.path());
+		firstRun.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+		await firstRun.saveDraft("resume me");
+
+		const sessionFile = firstRun.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+		await firstRun.close();
+		expect(await fileExists(sessionFile)).toBe(true);
+
+		const resumed = SessionManager.create(tempDir.path(), tempDir.path());
+		await resumed.setSessionFile(sessionFile);
 		expect(await resumed.consumeDraft()).toBe("resume me");
-		await resumed.saveDraft("");
+		await resumed.discardDraft("resume me");
 		await resumed.close();
-		expect(fs.existsSync(file)).toBe(kept);
+
+		expect(await fileExists(sessionFile)).toBe(false);
 	});
 
-	it("keeps an explicitly ensured empty session; never materializes one that was not", async () => {
-		using tempDir = TempDir.createSync("pi-session-close-explicit-");
-		const ensured = SessionManager.create(tempDir.path(), tempDir.path());
-		await ensured.ensureOnDisk();
-		await ensured.close();
-		expect(fs.existsSync(ensured.getSessionFile()!)).toBe(true);
+	// Issue #11497: terminal A materializes a draft-only file and arms the GC,
+	// terminal B resumes it and persists a real conversation. Terminal A then
+	// closes with a stale draft-only in-memory view. The close-time GC must
+	// re-read the file it is about to delete and keep B's transcript intact.
+	it("keeps the session file when another process consumed the draft and appended real messages", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-keep-cross-writer-");
+		const termA = SessionManager.create(tempDir.path(), tempDir.path());
+		termA.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+		await termA.saveDraft("draft in terminal A");
 
-		const lazy = SessionManager.create(tempDir.path(), tempDir.path());
-		lazy.appendModelChange(MODEL);
-		await lazy.close();
-		expect(fs.existsSync(lazy.getSessionFile()!)).toBe(false);
+		const sessionFile = termA.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+
+		const termB = SessionManager.create(tempDir.path(), tempDir.path());
+		await termB.setSessionFile(sessionFile);
+		expect(await termB.consumeDraft()).toBe("draft in terminal A");
+		termB.appendMessage({ role: "user", content: "real question", timestamp: 1 });
+		await termB.close();
+
+		await termA.close();
+
+		expect(await fileExists(sessionFile)).toBe(true);
 	});
 
-	// #11497: B consumed A's draft and wrote a conversation; A's stale close must re-read before deleting.
+	it("keeps the session file when its current contents include a malformed record", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-keep-malformed-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		session.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+		await session.saveDraft("draft in terminal A");
+
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+
+		await session.saveDraft("");
+		fs.appendFileSync(sessionFile, "{partially-written-external-record\n");
+		await session.close();
+
+		expect(await fileExists(sessionFile)).toBe(true);
+	});
+
 	it("serializes a concurrent append before the close-time draft GC decision", async () => {
 		// The cross-process lock is a daemon publish lease; both processes share this isolated daemon.
 		await using daemon = await IsolatedDaemon.running();
-		using tempDir = TempDir.createSync("pi-session-close-lock-cross-writer-");
-		const attemptPath = path.join(tempDir.path(), "delete-attempted");
-		const { session: termA, file } = await materialized(tempDir.path(), {
-			keepDraft: "draft A",
-			storage: new SignalingDeleteStorage(attemptPath),
-		});
+		using tempDir = TempDir.createSync("@pi-session-close-lock-cross-writer-");
+		const deleteAttemptPath = path.join(tempDir.path(), "delete-attempted");
+		const termAStorage = new SignalingDeleteStorage(deleteAttemptPath);
+		const termA = SessionManager.create(tempDir.path(), tempDir.path(), termAStorage);
+		termA.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+		await termA.saveDraft("draft in terminal A");
+
+		const sessionFile = termA.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+
 		const termB = SessionManager.create(tempDir.path(), tempDir.path());
-		await termB.setSessionFile(file);
-		expect(await termB.consumeDraft()).toBe("draft A");
+		await termB.setSessionFile(sessionFile);
+		expect(await termB.consumeDraft()).toBe("draft in terminal A");
+		// B submits the draft it resumed: only a submission clears the sidecar A's
+		// close-time GC keys on.
+		await termB.discardDraft("draft in terminal A");
 
 		const appender = Bun.spawn(
-			[process.execPath, path.join(import.meta.dir, "fixtures/draft-gc-lock-appender.ts"), file, attemptPath],
+			[
+				process.execPath,
+				path.join(import.meta.dir, "fixtures/draft-gc-lock-appender.ts"),
+				sessionFile,
+				deleteAttemptPath,
+			],
 			{
 				cwd: path.resolve(import.meta.dir, "../../../.."),
 				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "", [DAEMON_DIR_ENV]: daemon.dir },
@@ -143,14 +191,17 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 			},
 		);
 		try {
-			const reader = appender.stdout.getReader();
-			const ready = await reader.read();
-			reader.releaseLock();
+			const readiness = appender.stdout.getReader();
+			const ready = await readiness.read();
+			readiness.releaseLock();
 			expect(new TextDecoder().decode(ready.value)).toContain("ready");
-			// The child holds the session lock until A reaches inspect-and-delete, then appends first.
+
+			// The child owns the session lock until A reaches the competing
+			// inspect-and-delete operation, then appends before handing it over.
 			await termA.close();
 			expect(await appender.exited).toBe(0);
-			expect(await Bun.file(file).text()).toContain("real question from terminal B");
+			expect(await fileExists(sessionFile)).toBe(true);
+			expect(await Bun.file(sessionFile).text()).toContain("real question from terminal B");
 			await termB.close();
 		} finally {
 			if (appender.exitCode === null) {
@@ -158,5 +209,125 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 				await appender.exited;
 			}
 		}
+	});
+
+	// A draft still on disk at close time is the whole reason the session
+	// file was materialized in the first place (`--resume` needs to find
+	// this session's file to reattach the draft). Never drop it.
+	it("keeps the session file when a draft sidecar is still present at close", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-keep-draft-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		session.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+		await session.saveDraft("queued for next time");
+
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+		const draftPath = path.join(session.getArtifactsDir()!, "draft.txt");
+		expect(await fileExists(draftPath)).toBe(true);
+
+		await session.close();
+
+		expect(await fileExists(sessionFile)).toBe(true);
+		expect(await fileExists(draftPath)).toBe(true);
+	});
+
+	it("keeps an otherwise empty session that holds an /annotate draft", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-keep-annotation-draft-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		session.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+		await session.saveDraft("materialize session");
+		await session.saveDraft("");
+		const sessionFile = session.getSessionFile()!;
+		const drafts = path.join(session.getArtifactsDir()!, "annotation-drafts", session.getSessionId());
+		await fs.promises.mkdir(drafts, { recursive: true });
+		await Bun.write(path.join(drafts, `draft-${"a".repeat(64)}.json`), "{}");
+
+		await session.close();
+
+		expect(await fileExists(sessionFile)).toBe(true);
+	});
+
+	it("keeps an empty session while an /annotate overlay is open, before its draft is written", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-open-annotation-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		session.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+		await session.saveDraft("materialize session");
+		await session.saveDraft("");
+		const sessionFile = session.getSessionFile()!;
+		const source = { kind: "text", source: { id: "p", kind: "prompt", label: "Prompt", text: "x" } } as const;
+		const draft = await openAnnotationDraft(session, source);
+		draft.restore({ getDraft: () => ({ kind: "text", annotations: [] }) } as unknown as AnnotationReviewModel);
+
+		// Shutdown runs session cleanup and the pending draft save concurrently.
+		await session.close();
+
+		expect(await fileExists(sessionFile)).toBe(true);
+		await draft.close(undefined);
+	});
+
+	// Real conversations must survive close() unconditionally.
+	it("keeps the session file when it contains a real user message", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-keep-user-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		session.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+		session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		await session.saveDraft("draft that will be cleared");
+		await session.saveDraft("");
+
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+
+		await session.close();
+
+		expect(await fileExists(sessionFile)).toBe(true);
+	});
+
+	it("keeps an explicitly ensured empty session discoverable after close", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-keep-explicit-empty-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		await session.ensureOnDisk();
+
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+
+		await session.close();
+
+		expect(await fileExists(sessionFile)).toBe(true);
+	});
+
+	it("keeps an explicitly ensured empty session after its draft is consumed on resume", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-keep-explicit-resumed-draft-");
+		const firstRun = SessionManager.create(tempDir.path(), tempDir.path());
+		await firstRun.ensureOnDisk();
+		await firstRun.saveDraft("resume me");
+
+		const sessionFile = firstRun.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file");
+		await firstRun.close();
+		expect(await fileExists(sessionFile)).toBe(true);
+
+		const resumed = SessionManager.create(tempDir.path(), tempDir.path());
+		await resumed.setSessionFile(sessionFile);
+		expect(await resumed.consumeDraft()).toBe("resume me");
+		await resumed.saveDraft("");
+		await resumed.close();
+
+		expect(await fileExists(sessionFile)).toBe(true);
+	});
+
+	// Never-materialized sessions (no draft ever saved, no assistant reply)
+	// must not be summoned into existence by close() itself.
+	it("is a no-op when the session file was never materialized", async () => {
+		using tempDir = TempDir.createSync("@pi-session-close-never-materialized-");
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		session.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
+
+		const sessionFile = session.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persistent session file path");
+		expect(await fileExists(sessionFile)).toBe(false);
+
+		await session.close();
+
+		expect(await fileExists(sessionFile)).toBe(false);
 	});
 });

@@ -6009,9 +6009,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 
 			// `task.agentMcp` replaces the frontmatter declaration; agents without an entry keep theirs.
 			const mcpOverrides = cfgTaskAgentMcp.get(settings);
+			// A discovered named profile is closed-world: an omitted `mcp:`/`mcps:` names no
+			// server, so the child never inherits a spawner's MCP surface it did not declare.
+			// Bundled and programmatic definitions keep upstream inheritance (absent = every
+			// server). An explicit `task.agentMcp` override still owns the declaration.
 			const declaredMcp = Object.hasOwn(mcpOverrides, agent.name)
 				? parseAgentMcp(mcpOverrides[agent.name])
-				: agent.mcp;
+				: agent.source === "bundled"
+					? agent.mcp
+					: (agent.mcp ?? []);
 			const mcpServers = intersectMCPServers(options.mcpServers, declaredMcp);
 			const parentMcp = options.mcpManager;
 			if (declaredMcp?.length && parentMcp) {
@@ -6021,7 +6027,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					logger.warn("Agent mcp declaration names unknown MCP servers", { agent: agent.name, servers: unknown });
 				}
 			}
-			const enableMCP = !restrictToolNames && (options.enableMCP ?? true) && mcpServers?.length !== 0;
+			const enableMCP =
+				(!restrictToolNames || (declaredMcp?.length ?? 0) > 0) &&
+				(options.enableMCP ?? true) &&
+				mcpServers?.length !== 0;
 			const mcpManager = enableMCP ? options.mcpManager : undefined;
 
 			if (options.parentTelemetry && subagentAgentIdentity) {
@@ -6087,6 +6096,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					// warm after the subagent settles; the user's `off` still wins.
 					cacheWarming: "streaming",
 					toolNames,
+					...(agent.toolLoad ? { mountedToolNames: agent.toolLoad.discoverable } : {}),
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,
@@ -6124,6 +6134,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
+					...(agent.rules !== undefined ? { declaredRules: agent.rules } : {}),
 					enableLsp: lspEnabled,
 					enableIrc: options.enableIrc,
 					skipPythonPreflight,

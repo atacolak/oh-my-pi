@@ -17,6 +17,19 @@
 - root agents with memory recall gears no longer fail to launch on legacy releases; `default` uses `mid`, while `deep` and `max` use the legacy `high` ceiling.
 - configured task agents retry model discovery and resolve extension-provided models before starting; unavailable selectors report a clear error instead of “no model selected”.
 ## [18.22.2] - 2026-11-18
+- Agent frontmatter `tools:` and `skills:` accept the legacy `{ eager, discoverable }` map: the map's union seeds the profile's active tools, discoverable names mount as tool commands, and `mcps:` stays an alias of `mcp:`.
+- A discovered agent profile (`~/.omp/agent/agents`, project `.omp/agents`) is closed-world for MCP: omitting `mcp:`/`mcps:` now sees no server at top level or in its spawns, instead of inheriting every user server; `mcp: []` says so explicitly. Bundled definitions keep upstream inheritance.
+- mcp.json `hubs` entries share one OAuth login per hub origin and auto-register `<hub>/mcp/<name>` HTTP servers, with the cached catalog as the offline fallback.
+- Extension contexts expose `isCompacting()` so a plugin can tell a running compaction pass apart from an idle session.
+- Each agent run writes one `session_episodes` row (start entry, step count, outcome) and its idle recap attaches to that row.
+
+### Fixed
+
+- Resuming a draft no longer destroys it: restoring the composer is now a pure read of `draft.txt`, so an abandoned resume or a second restart still finds the text. `draft.txt` plus `draft.meta.json` (`{rev, updatedAt, source}`) form one compare-and-swap host shared with Exocortex `omp-rpc`: a write only lands when the on-disk revision is the one this process last wrote or observed, so a stale empty teardown flush cannot overwrite a newer draft written by the Web UI. Clearing without submitting archives the body in a bounded `draft-history.jsonl` ring while `draft.txt` stays the live source; only a submission clears the sidecar.
+- A late settle after streaming-edit recovery no longer marks the recovery run's persisted episode complete while it is still running.
+- Archiving a session now drops its `session_episodes` rows with the rest of its index rows.
+- `/mcp reauth` on a hub child (or hub key) stores the token under the hub origin so sibling servers share one login.
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

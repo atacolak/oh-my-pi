@@ -10,6 +10,14 @@
 > - **Resume:** session header `rootAgent` restores `--agent` on continue/fork; an explicit `--agent` switches the profile and records it, missing privileged roles fail closed
 > - **upstream base:** [omp 19.6.0 (`f8e5b80a`)](https://github.com/can1357/oh-my-pi/tree/f8e5b80af1229795be26731e0904864a0090f3de)
 >
+> ## `cap/agent-tool-mcp-surface` — agent tool/MCP surfaces, MCPHub discovery, draft and episode continuity
+>
+> Agent frontmatter `tools:` / `mcp:` (legacy `mcps:`) / `skills:` accept `{ eager, discoverable }` maps: the map's union seeds the profile's active tools and discoverable names mount as tool commands. A discovered profile that omits `mcp:` sees no MCP server, and a declared list narrows tools, instructions and resources for the session and its spawns (bundled definitions keep upstream inheritance). MCPHub URLs share one OAuth login and register `/mcp/<name>` servers. Composer drafts are a compare-and-swap host shared with Exocortex `omp-rpc`, and every agent run writes one `session_episodes` row that its idle recap attaches to.
+>
+> - **Daily composition:** [`runtime`](https://github.com/atacolak/oh-my-pi/tree/runtime)
+> - **Upstream PR(s):** Status: fork-local
+> - **upstream base:** [omp 19.5.1 (`1260b674`)](https://github.com/can1357/oh-my-pi/tree/1260b67459232c47a4bfacc979d95c929f6e3525)
+
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
 </p>

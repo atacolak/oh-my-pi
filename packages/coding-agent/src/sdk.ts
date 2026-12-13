@@ -1076,6 +1076,12 @@ export interface CreateAgentSessionOptions {
 	 * "main" for a top-level session / "sub" for a subagent.
 	 */
 	agentName?: string;
+	/**
+	 * Rules the session's profile declares, in declared order. Present (even empty) means
+	 * the profile owns its always-apply set and rule `agents` globs are not consulted;
+	 * absent keeps the `agents`-scoped bucketing a bare `main` session relies on.
+	 */
+	declaredRules?: readonly string[];
 	/** Optional shared agent registry for IRC routing. Default: AgentRegistry.global(). */
 	agentRegistry?: AgentRegistryApi;
 	/**
@@ -2773,6 +2779,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			builtinRules: ttsrSettings.builtinRules,
 			disabledRules: ttsrSettings.disabledRules,
 			agentName: resolvedAgentName,
+			...(options.declaredRules ? { declaredRules: options.declaredRules } : {}),
 		});
 		if (existingSession.injectedTtsrRules.length > 0) {
 			ttsrManager.restoreInjected(existingSession.injectedTtsrRules);
@@ -3289,7 +3296,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Restricted sessions cannot inherit or discover MCP capabilities.
 		const mcpServers = options.mcpServers;
-		const enableMCP = !restrictToolNames && (options.enableMCP ?? true) && mcpServers?.length !== 0;
+		const enableMCP =
+			(!restrictToolNames || (mcpServers?.length ?? 0) > 0) &&
+			(options.enableMCP ?? true) &&
+			mcpServers?.length !== 0;
 		// Daemon-hosted MCP servers (see mcp/host/contract.ts). The mode is process
 		// state read whenever a server is attached, so like the shared-LSP mode below
 		// only a session that binds process state holds it, until disposed. Taken
@@ -4857,6 +4867,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					disabledRules: ttsrSettings.disabledRules,
 					agentName: resolvedAgentName,
 					replaceTtsrRules: true,
+					...(options.declaredRules ? { declaredRules: options.declaredRules } : {}),
 				});
 				rulebookRules = buckets.rulebookRules;
 				alwaysApplyRules = buckets.alwaysApplyRules;
@@ -5156,6 +5167,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// Custom tools and extension-registered tools are always included
 		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list.
+		// MCP-origin tools follow the separate `mcps:` declaration, and caller-injected
+		// SDK custom tools are the caller's own protocol surface, not profile discovery.
 		const alwaysInclude: string[] = restrictToolNames
 			? []
 			: [

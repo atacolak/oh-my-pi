@@ -2500,7 +2500,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.session.beginDispose();
 				this.statusLine.dispose();
 			},
-			saveDraft: text => this.sessionManager.saveDraft(text),
+			saveDraft: async text => {
+				// A debounced write can still be pending when shutdown beats the
+				// debounce (typing stopped moments before Ctrl+D). Land it first so
+				// the empty-cleared path archives the real typed text, not nothing.
+				await this.#inputController.flushDraftPersistence();
+				await this.sessionManager.saveDraft(text);
+			},
 			disposeSession: async reason => {
 				await this.#btwController.dispose();
 				await this.session.dispose({
@@ -2687,17 +2693,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		// reconciler: plan-approval handoffs and loop resets must never be dragged back into plan mode.
 		await this.#applyPlanModeDefault();
 
-		// One-shot restore of the unsent draft; text typed during startup stays after it.
+		// Restore the unsent editor draft from the previous session shutdown
+		// (Ctrl+D). The read is non-destructive: a resume the person abandons,
+		// or a second restart, still finds the same text. Text typed while
+		// startup ran stays after it, where the caret lands.
 		try {
-			const draft = await logger.time("InteractiveMode.init:draft", () => this.sessionManager.consumeDraft());
-			if (draft) {
+			const recoveredDraft = await logger.time("InteractiveMode.init:draft", () =>
+				this.sessionManager.consumeDraftEntry(),
+			);
+			if (recoveredDraft?.text) {
 				const { composer } = this;
 				composer.setRichText(
-					[draft, composer.richText()],
+					[recoveredDraft.text, composer.richText()],
 					[...composer.pendingImages],
 					[...composer.pendingImageLinks],
 				);
 				this.updateEditorBorderColor();
+				// Land the merged body on disk now instead of waiting for the
+				// typing debounce, so a crash right after resume keeps the merge.
+				await this.#inputController.flushDraftPersistence();
 			}
 		} catch (err) {
 			logger.warn("Failed to restore session draft", { error: String(err) });

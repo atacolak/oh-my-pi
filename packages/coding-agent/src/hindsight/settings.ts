@@ -3,8 +3,10 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register } from "../config/registry";
+import { migrateRecallBudget, parseRecallBudget, RECALL_GEARS } from "./recall-budget";
 
-const HINDSIGHT_RECALL_TYPES_DEFAULT: string[] = ["world", "experience"];
+/** Server default recall types; `world` + `experience` pair with `preferObservations` on the recall endpoint. */
+export const HINDSIGHT_RECALL_TYPES_DEFAULT: string[] = ["world", "experience"];
 const HINDSIGHT_CONVERSATION_TAGS_DEFAULT: string[] = [];
 
 /** Integer `HINDSIGHT_*` variables: base-10 `parseInt` prefix (`5000ms` → 5000, `2.5` → 2); other text is unset. */
@@ -58,6 +60,33 @@ export const cfgHindsightBankId = register({
 });
 
 export const cfgHindsightBankIdPrefix = register({ id: "hindsight.bankIdPrefix", type: "string", default: undefined });
+export const cfgHindsightScopeTags = register({
+	id: "hindsight.scopeTags",
+	type: "array",
+	default: [] as string[],
+	ui: {
+		tab: "memory",
+		group: "Hindsight",
+		label: "Hindsight Scope Tags",
+		description: "Deterministic tags applied to retain, recall, reflect, and observation consolidation scopes",
+		condition: "hindsightActive",
+	},
+});
+
+export const cfgHindsightProvenanceTags = register({
+	id: "hindsight.provenanceTags",
+	env: "HINDSIGHT_PROVENANCE_TAGS",
+	type: "array",
+	default: [] as string[],
+	ui: {
+		tab: "memory",
+		group: "Hindsight",
+		label: "Hindsight Provenance Tags",
+		description:
+			"Write-only tags attached to retained memories; never matched by recall or observation scopes. The mounted agent profile adds role:<profile> automatically.",
+		condition: "hindsightActive",
+	},
+});
 
 export const cfgHindsightScoping = register({
 	id: "hindsight.scoping",
@@ -153,7 +182,7 @@ export const cfgHindsightRetainMode = register({
 	env: "HINDSIGHT_RETAIN_MODE",
 	type: "enum",
 	values: ["full-session", "last-turn"] as const,
-	default: "full-session",
+	default: "last-turn",
 	ui: {
 		tab: "memory",
 		group: "Hindsight",
@@ -163,9 +192,13 @@ export const cfgHindsightRetainMode = register({
 			{
 				value: "full-session",
 				label: "Full session",
-				description: "Upsert one document per session (recommended)",
+				description: "Upsert one document per session",
 			},
-			{ value: "last-turn", label: "Last turn", description: "Chunked retention sliced by turn boundaries" },
+			{
+				value: "last-turn",
+				label: "Last turn",
+				description: "Chunked retention sliced by turn boundaries (recommended)",
+			},
 		],
 		condition: "hindsightActive",
 	},
@@ -175,16 +208,58 @@ export const cfgHindsightRetainEveryNTurns = register({
 	id: "hindsight.retainEveryNTurns",
 	env: { name: "HINDSIGHT_RETAIN_EVERY_N_TURNS", parse: parseEnvInteger },
 	type: "number",
-	default: 3,
+	default: 2,
 });
 
 export const cfgHindsightRetainOverlapTurns = register({
 	id: "hindsight.retainOverlapTurns",
 	type: "number",
-	default: 2,
+	default: 1,
 });
 
 export const cfgHindsightRetainContext = register({ id: "hindsight.retainContext", type: "string", default: "omp" });
+export const cfgHindsightRetainUpdateMode = register({
+	id: "hindsight.retainUpdateMode",
+	env: "HINDSIGHT_RETAIN_UPDATE_MODE",
+	type: "enum",
+	values: ["replace", "append"] as const,
+	default: "replace",
+	ui: {
+		tab: "memory",
+		group: "Hindsight",
+		label: "Hindsight Retain Update Mode",
+		description:
+			"replace = rewrite the full session document; append = send only newly accumulated turns on the same document_id",
+		options: [
+			{
+				value: "replace",
+				label: "Replace",
+				description: "Resend the full session document on each retain (default)",
+			},
+			{
+				value: "append",
+				label: "Append",
+				description: "Append only new conversation turns to the existing session document",
+			},
+		],
+		condition: "hindsightActive",
+	},
+});
+
+export const cfgHindsightRetainStrategy = register({
+	id: "hindsight.retainStrategy",
+	env: "HINDSIGHT_RETAIN_STRATEGY",
+	type: "string",
+	default: undefined,
+	ui: {
+		tab: "memory",
+		group: "Hindsight",
+		label: "Hindsight Retain Strategy",
+		description:
+			"Named Hindsight extraction strategy sent as the per-item strategy field. Leave empty to use the bank default.",
+		condition: "hindsightActive",
+	},
+});
 
 export const cfgHindsightConversationTags = register({
 	id: "hindsight.conversationTags",
@@ -194,10 +269,11 @@ export const cfgHindsightConversationTags = register({
 
 export const cfgHindsightRecallBudget = register({
 	id: "hindsight.recallBudget",
-	env: "HINDSIGHT_RECALL_BUDGET",
+	env: { name: "HINDSIGHT_RECALL_BUDGET", parse: parseRecallBudget },
 	type: "enum",
-	values: ["low", "mid", "high"] as const,
-	default: "mid",
+	values: RECALL_GEARS,
+	default: "default",
+	normalize: migrateRecallBudget,
 });
 
 export const cfgHindsightRecallMaxTokens = register({
@@ -225,6 +301,57 @@ export const cfgHindsightRecallTypes = register({
 	id: "hindsight.recallTypes",
 	type: "array",
 	default: HINDSIGHT_RECALL_TYPES_DEFAULT,
+});
+
+export const cfgHindsightRecallPreferObservations = register({
+	id: "hindsight.recallPreferObservations",
+	env: "HINDSIGHT_RECALL_PREFER_OBSERVATIONS",
+	type: "boolean",
+	default: true,
+});
+
+export const cfgHindsightRecallPrune = register({
+	id: "hindsight.recallPrune",
+	env: "HINDSIGHT_RECALL_PRUNE",
+	type: "boolean",
+	default: true,
+});
+
+export const cfgHindsightRecallDedup = register({
+	id: "hindsight.recallDedup",
+	env: "HINDSIGHT_RECALL_DEDUP",
+	type: "boolean",
+	default: true,
+});
+
+export const cfgHindsightRecallCadence = register({
+	id: "hindsight.recallCadence",
+	env: "HINDSIGHT_RECALL_CADENCE",
+	type: "enum",
+	values: ["per-turn", "boundary"] as const,
+	default: "boundary",
+});
+
+export const cfgHindsightDecisionModelUrl = register({
+	id: "hindsight.decisionModelUrl",
+	env: "HINDSIGHT_DECISION_MODEL_URL",
+	type: "string",
+	default: undefined,
+});
+
+export const cfgHindsightDecisionModelApiKey = register({
+	id: "hindsight.decisionModelApiKey",
+	env: "HINDSIGHT_DECISION_MODEL_API_KEY",
+	type: "string",
+	credential: true,
+	default: undefined,
+});
+
+export const cfgHindsightDecisionModelThreshold = register({
+	id: "hindsight.decisionModelThreshold",
+	env: "HINDSIGHT_DECISION_MODEL_THRESHOLD",
+	type: "number",
+	default: 0.25,
 });
 
 export const cfgHindsightDebug = register({

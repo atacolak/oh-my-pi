@@ -439,16 +439,16 @@ describe("Hindsight memory tools", () => {
 		const session = hindsightSession();
 
 		const block = await recallText(session, "anything");
-		expect(block).toMatch(/^Found 2 relevant memories \(as of \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\)/);
-		expect(block).toContain("- fact one [world]");
-		expect(block).toContain("- fact two");
+		expect(block).toMatch(/^Found 2 relevant memories/);
+		expect(block).toContain("- fact one [memory://1] [world]");
+		expect(block).toContain("- fact two [memory://2]");
 		expect(recall).toHaveBeenCalledWith(
 			"test-bank",
 			"anything",
 			expect.objectContaining({ tags: ["project:pi"], tagsMatch: "any" }),
 		);
 		recall.mockResolvedValue({ results: [] } as never);
-		expect(await recallText(session, "anything")).toBe(NO_MEMORIES);
+		expect(await recallText(session, "anything")).toContain(NO_MEMORIES);
 		recall.mockRejectedValue(new Error("HTTP 503"));
 		await expect(recallText(session, "anything")).rejects.toThrow(/HTTP 503/);
 
@@ -459,7 +459,7 @@ describe("Hindsight memory tools", () => {
 		expect(reflect).toHaveBeenCalledWith(
 			"test-bank",
 			"what does the user prefer?",
-			expect.objectContaining({ context: "background", budget: "mid" }),
+			expect.objectContaining({ context: "background", budget: "high" }),
 		);
 		reflect.mockResolvedValue({ text: "  " } as never);
 		expect(await reflectText(session, "anything")).toBe(NO_REFLECTION);

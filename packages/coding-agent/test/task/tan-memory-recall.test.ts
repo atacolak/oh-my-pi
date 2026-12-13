@@ -1,9 +1,10 @@
 /**
  * `/tan` inherits the parent's conversation for context, not as new memory.
- * The clone sends the parent's recalled prompt unchanged and retains only
+ * The parent's recall rides one hidden turn entry, so the clone sends the same
+ * system-prompt bytes and the same single copy of that memory, and retains only
  * the work added to its own transcript.
  */
-import { afterEach, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
@@ -16,10 +17,17 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockSessionStream, openMockSession, runTanJob } from "../helpers/Ucodingagen10";
+import { isolateHindsightEnv, type RestoreHindsightEnv } from "../helpers/hindsight-env";
 
 const MEMORY = "The deploy host is alpha-7.";
 
+let restoreHindsightEnv: RestoreHindsightEnv = () => {};
+beforeEach(() => {
+	restoreHindsightEnv = isolateHindsightEnv();
+});
+
 afterEach(() => {
+	restoreHindsightEnv();
 	vi.restoreAllMocks();
 	AgentLifecycleManager.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
@@ -42,14 +50,18 @@ async function runTan(parent: AgentSession, work: string, onClone: () => Promise
 	await runTanJob(parent, work);
 }
 
-it("sends the parent's recalled system prompt unchanged from a /tan clone", async () => {
+it("sends the parent's recalled memories once from a /tan clone instead of recalling again", async () => {
 	using dir = TempDir.createSync("omp-tan-memory-recall-");
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	auth.keys.setRuntime("muse-code", "test-key");
-	const systemPrompts: string[][] = [];
+	/** Each provider request: the exact system-prompt bytes plus the messages the recall rides in. */
+	const requests: { systemPrompt: string[]; messages: string }[] = [];
 	vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
 	mockSessionStream("alpha-7", (_model, context) => {
-		systemPrompts.push([...(context.systemPrompt ?? [])]);
+		requests.push({
+			systemPrompt: [...(context.systemPrompt ?? [])],
+			messages: JSON.stringify(context.messages ?? []),
+		});
 	});
 	// Sessions start Mnemopi in the background: [parent, clone] settle as each start finishes.
 	const mnemopiStarts = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
@@ -78,13 +90,15 @@ it("sends the parent's recalled system prompt unchanged from a /tan clone", asyn
 			await getMnemopiSessionState(parent)!.rememberScoped(MEMORY);
 			await parent.prompt("Where is the deploy host?");
 			await parent.prompt("And which host serves staging?");
-			const parentPrompt = systemPrompts.at(-1)!;
-			expect(parentPrompt.join("\n").split(MEMORY)).toHaveLength(2);
+			const parentRequest = requests.at(-1)!;
+			expect(parentRequest.systemPrompt.join("\n")).not.toContain(MEMORY);
+			expect(parentRequest.messages.split(MEMORY).length - 1).toBe(1);
 
-			const requestsBeforeClone = systemPrompts.length;
+			const requestsBeforeClone = requests.length;
 			await runTan(parent, "Check the deploy host", () => mnemopiStarts[1]!.promise);
-			const clonePrompt = systemPrompts[requestsBeforeClone];
-			expect(clonePrompt).toEqual(parentPrompt);
+			const cloneRequest = requests[requestsBeforeClone]!;
+			expect(cloneRequest.systemPrompt).toEqual(parentRequest.systemPrompt);
+			expect(cloneRequest.messages.split(MEMORY).length - 1).toBe(1);
 		} finally {
 			await parent.dispose();
 		}
@@ -108,7 +122,8 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 			const { items }: { items: { document_id: string; content: string }[] } = JSON.parse(String(init.body));
 			for (const item of items) {
 				documents.set(item.document_id, item.content);
-				(item.document_id.includes(":tan:") ? forkRetained : parentRetained).resolve();
+				if (item.content.includes("inspect staging")) forkRetained.resolve();
+				else if (item.content.includes("Parent transcript")) parentRetained.resolve();
 			}
 		}
 		return Response.json({});
@@ -140,19 +155,22 @@ it("retains only new /tan turns in a separate Hindsight document", async () => {
 			await parentStarted.promise;
 			await parent.prompt("Parent transcript: the deploy host is alpha-7.");
 			await parentRetained.promise;
-			const parentDocument = documents.get(parent.sessionId);
+			const parentDocumentId = [...documents].find(([, content]) => content.includes("Parent transcript"))?.[0];
+			expect(parentDocumentId).toBeDefined();
+			const parentDocument = documents.get(parentDocumentId!)!;
 			expect(parentDocument).toContain("the deploy host is alpha-7");
 			expect(parentDocument).toContain("The parent deploy host is alpha-7.");
-			reply = "Staging deploys from beta-2.";
 
+			reply = "Staging deploys from beta-2.";
 			await runTan(parent, "Tan transcript: inspect staging.", () => cloneStarted.promise);
 			await forkRetained.promise;
-			const forkDocument = [...documents].find(([id]) => id.startsWith(`${parent.sessionId}:tan:`))?.[1];
-			expect(forkDocument).toContain("inspect staging");
+			const forkDocumentId = [...documents].find(([, content]) => content.includes("inspect staging"))?.[0];
+			expect(forkDocumentId).toBeDefined();
+			const forkDocument = documents.get(forkDocumentId!)!;
 			expect(forkDocument).toContain("Staging deploys from beta-2.");
 			expect(forkDocument).not.toContain("the deploy host is alpha-7");
 			expect(forkDocument).not.toContain("The parent deploy host is alpha-7.");
-			expect(documents.get(parent.sessionId)).toBe(parentDocument);
+			expect(documents.get(parentDocumentId!)).toBe(parentDocument);
 		} finally {
 			await parent.dispose();
 		}

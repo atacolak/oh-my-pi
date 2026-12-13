@@ -104,9 +104,8 @@ describe("advisor memory context", () => {
 			}
 
 			if (backend === "hindsight") {
-				await expect(call("read", { path: "memory://some-id" })).rejects.toThrow(
-					"Hindsight memories are not addressable via memory://",
-				);
+				// The id read goes through the live state's bank client; an unknown id fails.
+				await expect(call("read", { path: "memory://some-id" })).rejects.toThrow();
 				return;
 			}
 			for (let attempt = 0; !session.getMnemopiSessionState() && attempt < 100; attempt++) await Bun.sleep(10);

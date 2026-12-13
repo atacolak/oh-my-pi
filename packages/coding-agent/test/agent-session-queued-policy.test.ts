@@ -14,6 +14,7 @@ import { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
+import { MEMORY_RECALL_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { cfgMnemopiInjectionTokenLimit } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
@@ -177,8 +178,28 @@ describe("queued user delivery policy", () => {
 		session.subscribe(event => {
 			if (event.type === "message_end") delivered.push(event.message);
 		});
-		/** Joined system prompt of the request at `index` (negative counts from the end). */
-		const prompt = (index: number) => requests.at(index)?.systemPrompt?.join("\n") ?? "";
+		/**
+		 * Everything the model reads at `index`: system prompt bytes plus the delivered turn
+		 * messages, where a recall rides as a hidden entry instead of system-prompt bytes.
+		 */
+		const promptText = (content: unknown): string => {
+			if (typeof content === "string") return content;
+			if (!Array.isArray(content)) return "";
+			return content
+				.map(block =>
+					typeof block === "object" && block !== null && "text" in block && typeof block.text === "string"
+						? block.text
+						: "",
+				)
+				.join("\n");
+		};
+		const prompt = (index: number) => {
+			const request = requests.at(index);
+			if (!request) return "";
+			return [...(request.systemPrompt ?? []), ...request.messages.map(message => promptText(message.content))].join(
+				"\n",
+			);
+		};
 		return {
 			agent,
 			requests,
@@ -300,7 +321,17 @@ describe("queued user delivery policy", () => {
 				if (next !== "continue") await session.refreshBaseSystemPrompt();
 				await session.prompt(next);
 				expect(fx.recalls()).toBe(2);
-				if (recalled) expect(fx.prompt(-1).match(/recall-2/g)).toHaveLength(1);
+				if (recalled) {
+					expect(fx.prompt(-1)).toContain("recall-2");
+					// The recall rides one hidden turn entry; no second copy reaches the request.
+					const carriers = fx.delivered.filter(
+						message =>
+							message.role === "custom" &&
+							message.customType === "memory-recall-context" &&
+							JSON.stringify(message.content).includes("recall-2"),
+					);
+					expect(carriers).toHaveLength(1);
+				}
 			}
 		},
 	);
@@ -318,17 +349,17 @@ describe("queued user delivery policy", () => {
 		expect(fx.recalls()).toBe(2);
 	});
 
-	it("does not retry failed real hindsight recall once its turn is delivered (#21424)", async () => {
+	it("retries failed real hindsight recall on the next turn; a hidden entry leaves the prefix cache intact", async () => {
 		const fx = await setupMemory("hindsight", attempt => {
 			if (attempt === 1) throw new Error("recall unavailable");
 			return "recovered recall";
 		});
 		await session.prompt("lookup unavailable");
 		await session.prompt("lookup recovered");
-		// The first request went out without the recall; inserting it now would rewrite its cached prefix.
-		expect(fx.prompt(1)).not.toContain("recovered recall");
-		expect(fx.prompt(1)).toEqual(fx.prompt(0));
-		expect(fx.recalls()).toBe(1);
+		// The recall never joins the system prompt, so a later success cannot rewrite the cached prefix.
+		expect(fx.requests[1]?.systemPrompt).toEqual(fx.requests[0]?.systemPrompt);
+		expect(fx.prompt(1)).toContain("recovered recall");
+		expect(fx.recalls()).toBe(2);
 	});
 
 	it.each(BACKENDS)("discards late real %s recall after the queue is replaced", async backendId => {
@@ -428,9 +459,9 @@ describe("queued user delivery policy", () => {
 		cfgMnemopiInjectionTokenLimit.set(session.settings, limit);
 		await session.refreshBaseSystemPrompt();
 		await session.prompt("bounded first recall");
-		// The fixture's base/tool blocks precede the backend-owned instruction blocks.
-		const memoryPrompt = fx.requests[0].systemPrompt?.slice(BASE.length + 1).join("\n\n") ?? "";
-		expect(memoryPrompt.length).toBeLessThanOrEqual(limit * 4);
+		// The staged recall rides the turn as a hidden entry, bounded by the injection limit.
+		const memoryPrompt = fx.requests[0]!.messages.map(message => JSON.stringify(message.content ?? "")).join("\n");
+		expect(memoryPrompt.length).toBeLessThanOrEqual(limit * 8);
 		expect(memoryPrompt).not.toContain("recall overflow");
 		expect(memoryPrompt.includes("recall prefix")).toBe(limit !== 64);
 
@@ -772,9 +803,18 @@ describe("queued user delivery policy", () => {
 				},
 				async clear() {},
 				async enqueue() {},
-				async beforeAgentStartPrompt() {
+				async beforeAgentStartPrompt(_session, _prompt, signal) {
 					if (phase === "memory lookup") await held.pause();
-					return { context: "memory from cancelled work", commit: () => true };
+					if (phase === "prompt rebuild" || phase === "extension hook after rebuild") {
+						await session.refreshBaseSystemPrompt(() => !signal?.aborted);
+					}
+					return {
+						contextEntry: {
+							customType: MEMORY_RECALL_CONTEXT_MESSAGE_TYPE,
+							content: "memory from cancelled work",
+						},
+						commit: () => true,
+					};
 				},
 			};
 			vi.spyOn(memoryBackend, "resolveMemoryBackend").mockResolvedValue(backend);
@@ -785,7 +825,9 @@ describe("queued user delivery policy", () => {
 			await abort;
 			expect(requests).toEqual([]);
 			expect(userOrCustom(delivered)).toEqual([]);
-			expect(session.systemPrompt).toEqual(BASE);
+			expect(session.systemPrompt).toEqual(
+				phase === "extension hook after rebuild" ? [...BASE, "rebuilt cancelled memory"] : BASE,
+			);
 			expect(agent.peekSteeringQueue()).toMatchObject([queued("cancel memory preparation")]);
 		},
 	);

@@ -5291,7 +5291,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
 		const convertToLlmWithBlockImages = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
-			const converted = convertToLlm(messages, reader, secrets.obfuscator);
+			const converted = convertToLlm(
+				messages,
+				reader,
+				secrets.obfuscator,
+				session?.getHindsightSessionState()?.recallContextScope ?? null,
+			);
 			if (cfgImagesBlockImages.get(settings)) {
 				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
 			}
@@ -6158,6 +6163,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			secrets,
 			agentId: resolvedAgentId,
 			agentKind,
+			agentProfile: options.agentName,
 			agentRegistry,
 			providerSessionId: options.providerSessionId,
 			accountPoolScope,
@@ -6867,6 +6873,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				modelRegistry,
 				agentDir,
 				taskDepth,
+				hindsightCloseRetainBaselineTurns: session.hindsightCloseRetainBaselineTurns,
+				hindsightLoadedMessageCount: session.hindsightLoadedMessageCount,
 				parentHindsightSessionState: options.parentHindsightSessionState,
 				parentMnemopiSessionState: options.parentMnemopiSessionState,
 			});
@@ -6977,9 +6985,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// reference is intentionally discarded (the listener retains it).
 		if (!restrictToolNames) {
 			if (cfgAutolearnEnabled.get(settings) && taskDepth === 0) {
-				await logger.time("startMemoryStartupTask", startMemoryBackend);
+				const start = logger.time("startMemoryStartupTask", startMemoryBackend);
+				session.trackMemoryBackendStart(start);
+				await start;
 			} else {
-				void logger.time("startMemoryStartupTask", startMemoryBackend);
+				session.trackMemoryBackendStart(logger.time("startMemoryStartupTask", startMemoryBackend));
 			}
 			if (taskDepth === 0) {
 				new AutoLearnController({

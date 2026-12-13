@@ -51,6 +51,8 @@ export interface SessionProviderBoundaryHost {
 	imageDescriptions: ImageDescriptions | undefined;
 	transformContext(messages: AgentMessage[], signal?: AbortSignal): AgentMessage[] | Promise<AgentMessage[]>;
 	convertToLlm(messages: AgentMessage[], model: Model | undefined): Message[] | Promise<Message[]>;
+	/** Current Hindsight scope; null withdraws its context when the backend is inactive. */
+	memoryRecallScope?(): string | null;
 	onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	onResponse: SimpleStreamOptions["onResponse"] | undefined;
 	onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
@@ -206,7 +208,7 @@ export class SessionProviderBoundary {
 		options?: { withImageDescriptions: boolean },
 	): Message[] {
 		const obfuscator = this.#host.obfuscator();
-		let converted = convertToLlm(messages, reader, obfuscator);
+		let converted = convertToLlm(messages, reader, obfuscator, this.#host.memoryRecallScope?.());
 		const descriptions = this.#host.imageDescriptions;
 		if (options?.withImageDescriptions && descriptions) {
 			converted = converted.map(message => descriptions.withDescriptions(message));

@@ -10,20 +10,55 @@ import type {
 	MentalModelListResponse,
 	MentalModelSummary,
 } from "@oh-my-pi/pi-coding-agent/hindsight/client";
-import { loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { renderMentalModelsBlock } from "@oh-my-pi/pi-coding-agent/hindsight/mental-models";
 import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
+import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { SessionMemory, type SessionMemoryHost } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 
-function makeConfig() {
+function makeConfig(): HindsightConfig {
 	return {
-		...loadHindsightConfig(Settings.isolated()),
+		hindsightApiUrl: "http://localhost:8888",
+		hindsightApiToken: null,
+		bankId: null,
+		bankIdPrefix: "",
+		scopeTags: [],
+		provenanceTags: [],
+		scoping: "global",
+		globalScope: false,
+		bankMission: "",
+		retainMission: null,
 		autoRecall: false,
 		autoRetain: false,
+		retainMode: "full-session",
+		retainEveryNTurns: 3,
+		retainOverlapTurns: 2,
+		retainContext: "omp",
+		retainUpdateMode: "replace",
+		retainStrategy: null,
+		conversationTags: [],
+		recallBudget: "default",
+		recallMaxTokens: 1024,
+		recallTypes: [],
+		recallContextTurns: 1,
+		recallMaxQueryChars: 800,
+		recallPromptPreamble: "preamble",
+		recallPreferObservations: true,
+		recallPrune: true,
+		recallDedup: true,
+		recallCadence: "boundary",
+		decisionModelUrl: null,
+		decisionModelApiKey: null,
+		decisionModelThreshold: 0.25,
+		debug: false,
+		requestTimeoutMs: 30_000,
+		reflectTimeoutMs: 120_000,
+		recallTimeoutMs: 30_000,
+		retainTimeoutMs: 60_000,
 		mentalModelsEnabled: true,
 		mentalModelAutoSeed: false,
+		mentalModelMaxRenderChars: 16_000,
 	};
 }
 
@@ -42,7 +77,7 @@ describe("HindsightSessionState mental-model freeze", () => {
 	function makeState() {
 		const listeners = new Set<AgentSessionEventListener>();
 		const listMentalModels = vi.fn(async () => ({ items: [] }));
-		const client = { listMentalModels } as unknown as HindsightApi;
+		const client = { listMentalModels, getKnowledgeBaseTree: async () => ({ roots: [] }) } as unknown as HindsightApi;
 		const state = new HindsightSessionState({
 			sessionId: "s",
 			client,
@@ -58,7 +93,7 @@ describe("HindsightSessionState mental-model freeze", () => {
 			} as never,
 			banksSet: new Set(),
 			lastRetainedTurn: 0,
-			hasRecalledForFirstTurn: false,
+			recallDelivered: false,
 		});
 		return { state, listeners, listMentalModels };
 	}
@@ -88,7 +123,10 @@ const responseWith = (content: string): MentalModelListResponse => ({
 describe("SessionMemory mental-model boundary reload", () => {
 	function makeBoundaryHarness(response: Promise<MentalModelListResponse>, publicationGate?: Promise<void>) {
 		const published: Array<string | undefined> = [];
-		const client = { listMentalModels: () => response } as unknown as HindsightApi;
+		const client = {
+			listMentalModels: () => response,
+			getKnowledgeBaseTree: async () => ({ roots: [] }),
+		} as unknown as HindsightApi;
 		const stateSession: {
 			refreshBaseSystemPrompt: (commitIf?: () => boolean) => Promise<void>;
 			sessionManager: { getEntries: () => never[] };
@@ -104,7 +142,7 @@ describe("SessionMemory mental-model boundary reload", () => {
 			session: stateSession as never,
 			banksSet: new Set(),
 			lastRetainedTurn: 0,
-			hasRecalledForFirstTurn: false,
+			recallDelivered: false,
 		});
 		const publishBoundary = async (commitIf?: () => boolean) => {
 			await publicationGate;
@@ -126,9 +164,9 @@ describe("SessionMemory mental-model boundary reload", () => {
 			setHindsightSessionState: () => {},
 			getMnemopiSessionState: () => undefined,
 			takeMnemopiSessionState: () => undefined,
-			restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
 			refreshBaseSystemPrompt: publishReset,
 			replaceMemoryTools: async () => {},
+			rebaseHindsightCloseRetainBaseline: () => {},
 		} as unknown as SessionMemoryHost;
 		return { memory: new SessionMemory(host, {}), published, state };
 	}
@@ -190,6 +228,7 @@ describe("SessionMemory mental-model boundary reload", () => {
 		let request = 0;
 		const client = {
 			listMentalModels: () => (request++ === 0 ? bootstrapResponse.promise : boundaryResponse.promise),
+			getKnowledgeBaseTree: async () => ({ roots: [] }),
 		} as unknown as HindsightApi;
 		const published: Array<string | undefined> = [];
 		const stateSession: {
@@ -209,7 +248,7 @@ describe("SessionMemory mental-model boundary reload", () => {
 			session: stateSession as never,
 			banksSet: new Set(["b"]),
 			lastRetainedTurn: 0,
-			hasRecalledForFirstTurn: false,
+			recallDelivered: false,
 		});
 
 		const bootstrap = state.runMentalModelLoad({ bankId: "b" });

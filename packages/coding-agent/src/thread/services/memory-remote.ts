@@ -33,6 +33,8 @@ export class RemoteHindsightClient
 		refreshMentalModel: "call",
 		deleteMentalModel: "call",
 		getMentalModelHistory: "call",
+		getMemory: "call",
+		getKnowledgeBaseTree: "call",
 	})
 	implements HindsightClientApi {}
 
@@ -63,9 +65,11 @@ export class RemoteHindsightSessionState
 	extends remoteClass<HindsightSessionStateProtocol>()({
 		client: "get",
 		bankId: "get",
+		resolvedTags: "get",
 		retainTags: "get",
 		recallTags: "get",
 		recallTagsMatch: "get",
+		observationScopes: "get",
 		config: "get",
 		lastRecallSnippet: "get",
 		mentalModelsSnippet: "get",

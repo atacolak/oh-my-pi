@@ -90,6 +90,21 @@
 > - **Upstream PR(s):** Status: fork-local
 > - **Upstream base:** [OMP 19.6.0 (`f8e5b80af1`)](https://github.com/can1357/oh-my-pi/tree/f8e5b80af1229795be26731e0904864a0090f3de)
 
+>
+> ## `cap/hindsight` — Hindsight retention + locked scope seam
+>
+> Durable local capability: per-retain extraction strategy, conversation source timestamps, append-mode session retention, the durable retain outbox (upstream 18.18.0) with fork-local provenance/observation-scope capture, and the fork-local locked memory-scope seam (`hindsight.scopeTags` → retain/recall/reflect + exact `observation_scopes`, subset mental-model visibility).
+>
+> - **Daily composition:** [`runtime`](https://github.com/atacolak/oh-my-pi/tree/runtime)
+> - **Upstream PRs:**
+>    - [#9365](https://github.com/can1357/oh-my-pi/pull/9365) — per-retain extraction strategy _(closed upstream; feature kept here)_
+>    - [#9366](https://github.com/can1357/oh-my-pi/pull/9366) — preserve conversation timestamps _(merged)_
+>    - [#9367](https://github.com/can1357/oh-my-pi/pull/9367) — append-mode session retention _(closed upstream; feature kept here)_
+> - **Fork-local:** locked `scope:personal` / `scope:coding` + `project:<repo>` routing — no upstream PR yet
+> - **Upstream base:** [omp 19.5.1 (`1260b674`)](https://github.com/can1357/oh-my-pi/tree/1260b67459232c47a4bfacc979d95c929f6e3525)
+>
+> PR heads stay independently reviewable without this banner.
+
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
 </p>

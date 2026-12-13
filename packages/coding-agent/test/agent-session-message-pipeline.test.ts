@@ -38,7 +38,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { RegisteredToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
-import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import {
+	MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
+	MEMORY_RECALL_CONTEXT_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { type MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
@@ -1424,19 +1427,19 @@ describe("AgentSession message pipeline", () => {
 		await Bun.sleep(0);
 	});
 
-	/** A session whose first prompt promotes recalled memory into the base system prompt. */
-	function promotedMemorySession(sessionManager: SessionManager = SessionManager.inMemory()) {
-		const injected = "<memories>promoted recall</memories>";
+	/** A session whose first prompt carries recalled memory as a hidden turn entry. */
+	function recalledMemorySession(
+		sessionManager: SessionManager = SessionManager.inMemory(),
+		preserveRecallOnFork = false,
+	) {
+		const injected = "<memories>recalled once</memories>";
 		const memory = { remembered: false, recallAvailable: true };
-		const systemPrompt = () => [
-			"base",
-			memory.remembered ? `static memory instructions\n\n${injected}` : "static memory instructions",
-		];
+		const systemPrompt = () => ["base", "static memory instructions"];
 		mockMemoryBackend(
 			async () => {
 				if (memory.remembered || !memory.recallAvailable) return undefined;
 				return {
-					context: injected,
+					contextEntry: { customType: MEMORY_RECALL_CONTEXT_MESSAGE_TYPE, content: injected },
 					commit: () => {
 						memory.remembered = true;
 						return true;
@@ -1447,6 +1450,7 @@ describe("AgentSession message pipeline", () => {
 		);
 		const { api, contexts } = scriptedApi();
 		const agent = new Agent({
+			convertToLlm,
 			initialState: { model: localModel(api), systemPrompt: systemPrompt(), messages: [], tools: [] },
 		});
 		agent.setAppendOnlyContext(new AppendOnlyContextManager());
@@ -1454,26 +1458,35 @@ describe("AgentSession message pipeline", () => {
 			agent,
 			sessionManager,
 			settings: isolated({ "memory.backend": "mnemopi", "provider.appendOnlyContext": "on" }),
+			agentOptions: { convertToLlm },
 			rebuildSystemPrompt: async () => ({ systemPrompt: systemPrompt() }),
 		});
 		setMnemopiSessionState(session, {
 			aliasOf: undefined,
 			setSessionId(_sessionId: string) {},
 			resetConversationTracking() {
-				memory.remembered = false;
+				if (!preserveRecallOnFork) memory.remembered = false;
 			},
 			async dispose() {},
 		} as unknown as MnemopiSessionState);
-		return { session, contexts, injected, memory };
+		const recallEntries = () =>
+			session.sessionManager
+				.getBranch()
+				.filter(
+					entry => entry.type === "custom_message" && entry.customType === MEMORY_RECALL_CONTEXT_MESSAGE_TYPE,
+				);
+		return { session, contexts, injected, memory, recallEntries };
 	}
 
-	it("keeps first-turn memory in the stable prompt on the next turn", async () => {
-		const { session, contexts, injected } = promotedMemorySession();
+	it("delivers first-turn memory once as a hidden entry and keeps the system prompt stable", async () => {
+		const { session, contexts, injected, recallEntries } = recalledMemorySession();
 		await session.sendUserMessage("first");
 		await session.sendUserMessage("second");
 		expect(contexts).toHaveLength(2);
-		expect(contexts[0]!.systemPrompt!.join("\n")).toContain(injected);
+		expect(contexts[0]!.systemPrompt!.join("\n")).not.toContain(injected);
 		expect(contexts[1]!.systemPrompt).toEqual(contexts[0]!.systemPrompt);
+		expect(recallEntries()).toHaveLength(1);
+		expect(JSON.stringify(recallEntries())).toContain(injected);
 	});
 
 	async function persistedSessionManager(tempDir: TempDir): Promise<SessionManager> {
@@ -1484,15 +1497,16 @@ describe("AgentSession message pipeline", () => {
 	}
 
 	it.each(["switching sessions", "starting a new session"] as const)(
-		"clears promoted memory from the base prompt when %s",
+		"keeps the recalled memory out of the base prompt when %s",
 		async transition => {
 			using tempDir = TempDir.createSync("pi-injected-memory-switch-");
 			const manager = await persistedSessionManager(tempDir);
 			const nextSessionFile = (await persistedSessionManager(tempDir)).getSessionFile()!;
-			const { session, contexts, injected, memory } = promotedMemorySession(manager);
+			const { session, contexts, injected, memory, recallEntries } = recalledMemorySession(manager);
 
 			await session.sendUserMessage("first");
-			expect(session.systemPrompt.join("\n")).toContain(injected);
+			expect(session.systemPrompt.join("\n")).not.toContain(injected);
+			expect(recallEntries()).toHaveLength(1);
 			memory.recallAvailable = false;
 			if (transition === "switching sessions") await session.switchSession(nextSessionFile);
 			else await session.newSession();
@@ -1504,16 +1518,22 @@ describe("AgentSession message pipeline", () => {
 		},
 	);
 
-	it("does not duplicate promoted memory in the base prompt when forking", async () => {
+	it("does not duplicate the first-turn recall entry when forking", async () => {
 		using tempDir = TempDir.createSync("pi-injected-memory-fork-");
-		const { session, contexts, injected } = promotedMemorySession(await persistedSessionManager(tempDir));
+		const { session, contexts, injected, recallEntries } = recalledMemorySession(
+			await persistedSessionManager(tempDir),
+			true,
+		);
 		await session.sendUserMessage("first");
-		expect(session.systemPrompt.join("\n")).toContain(injected);
+		expect(recallEntries()).toHaveLength(1);
 
 		await session.fork();
 		await session.sendUserMessage("second");
 
-		expect((contexts[1]!.systemPrompt?.join("\n") ?? "").split(injected)).toHaveLength(2);
+		expect(contexts).toHaveLength(2);
+		expect(contexts[1]!.systemPrompt?.join("\n") ?? "").not.toContain(injected);
+		const delivered = JSON.stringify(contexts[1]!.messages ?? []);
+		expect(delivered.split(injected)).toHaveLength(2);
 	});
 
 	it("delivers a memory note after its user message, persisted once and replayed in the prefix", async () => {

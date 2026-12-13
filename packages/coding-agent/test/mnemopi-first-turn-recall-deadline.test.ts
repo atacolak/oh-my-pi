@@ -105,7 +105,7 @@ it("recalls by keyword instead of waiting on an embedder busy with a resumed reb
 
 	const preparation = await state.beforeAgentStartPrompt("where is the deploy runbook?");
 
-	expect(preparation?.context).toContain(MEMORY);
+	expect(preparation?.contextEntry?.content).toContain(MEMORY);
 	expect(embedder.pending()).toBeGreaterThan(0);
 
 	embedder.release();

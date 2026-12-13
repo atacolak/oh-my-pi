@@ -80,6 +80,7 @@ import { richTextToLlmText } from "../atoms/format";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text" };
 import voiceRequestTemplate from "../live/prompts/voice-request.md" with { type: "text" };
+import { MEMORY_RECALL_CHANGES_MESSAGE_TYPE, MEMORY_RECALL_CONTEXT_MESSAGE_TYPE } from "../memory-backend/recall-entry";
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
 import { cleanTinyMessage, formatTitleConversationContext, type TitleConversationTurn } from "../tiny/message-preproc";
 
@@ -1184,6 +1185,7 @@ interface ConvertArrayMemo {
 	output: Message[];
 	tail: AgentMessage | undefined;
 	prefixOutputLen: number;
+	memoryRecallScope: string | null | undefined;
 	/** {@link VoiceScope} state before the tail, so growth resumes the scan at the old tail. */
 	prefixVoiceOpen: boolean;
 }
@@ -1636,7 +1638,12 @@ export function isUserAuthoredMessage(message: AgentMessage): boolean {
  * {@link convertMessageAt}; it stays separate so the index mapping `/context`
  * needs adds no cost here.
  */
-export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator?: SecretObfuscator): Message[] {
+export function convertToLlm(
+	messages: AgentMessage[],
+	model?: Model,
+	obfuscator?: SecretObfuscator,
+	memoryRecallScope?: string | null,
+): Message[] {
 	const projection = obfuscator?.projectionKey;
 	const len = messages.length;
 	const includeInterruptedThinking = model !== undefined && readerIncludesThinking(model);
@@ -1648,6 +1655,7 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 		memo.generation === convertGeneration &&
 		memo.projection === projection &&
 		memo.includeInterruptedThinking === includeInterruptedThinking &&
+		memo.memoryRecallScope === memoryRecallScope &&
 		memo.supportsVideoRead === supportsVideoRead;
 	const tail = len > 0 ? messages[len - 1] : undefined;
 
@@ -1695,6 +1703,21 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 			prefixOutputLen = out.length;
 			prefixVoiceOpen = voice.open;
 		}
+		const message = messages[i];
+		if (
+			memoryRecallScope !== undefined &&
+			message.role === "custom" &&
+			(message.customType === MEMORY_RECALL_CONTEXT_MESSAGE_TYPE ||
+				message.customType === MEMORY_RECALL_CHANGES_MESSAGE_TYPE)
+		) {
+			const details = isRecord(message.details) ? message.details : undefined;
+			// Old unscoped entries remain in the journal, not provider replay.
+			if (
+				typeof details?.scope !== "string" ||
+				(memoryRecallScope === null ? details.backend === "hindsight" : details.scope !== memoryRecallScope)
+			)
+				continue;
+		}
 		const fragment = convertMessageAt(messages, i, includeInterruptedThinking, voice, convert, supportsVideoRead);
 		for (const msg of fragment) out.push(msg);
 	}
@@ -1711,6 +1734,7 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 		output: out,
 		tail,
 		prefixOutputLen,
+		memoryRecallScope,
 		prefixVoiceOpen,
 	});
 	return out;

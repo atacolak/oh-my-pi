@@ -60,6 +60,7 @@ describe("createAgentSession cwd after /move", () => {
 				fetch(request) {
 					const pathname = new URL(request.url).pathname;
 					if (request.method === "PUT") return Response.json({});
+					if (pathname.endsWith("/knowledge-base/tree")) return Response.json({ roots: [] });
 					if (pathname.endsWith("/mental-models")) {
 						return Response.json({
 							items: [{ id: "source-model", name: "Source model", content: "SOURCE-MODEL-CANARY" }],
@@ -91,9 +92,13 @@ describe("createAgentSession cwd after /move", () => {
 			session.agent.streamFn = model.stream;
 			await session.getHindsightSessionState()?.mentalModelsLoadPromise;
 			await session.prompt("Summarize this project.");
-			const sourcePrompt = model.calls[0]!.context.systemPrompt!.join("\n");
-			expect(sourcePrompt).toContain("SOURCE-RECALL-CANARY");
-			expect(sourcePrompt).toContain("SOURCE-MODEL-CANARY");
+			// Recall rides the turn as a hidden entry; only curated mental models join the prompt.
+			expect(JSON.stringify(model.calls[0]!.context.messages)).toContain("SOURCE-RECALL-CANARY");
+			expect(model.calls.some(call => call.context.systemPrompt!.join("\n").includes("SOURCE-MODEL-CANARY"))).toBe(
+				true,
+			);
+			for (const call of model.calls)
+				expect(call.context.systemPrompt!.join("\n")).not.toContain("SOURCE-RECALL-CANARY");
 
 			moved = true;
 			const before = await memoryBeforeCwdMove(session);
@@ -107,10 +112,11 @@ describe("createAgentSession cwd after /move", () => {
 			await session.prompt("Summarize the destination project.");
 			expect(model.calls).toHaveLength(2);
 			expect(recalledBanks).toEqual(destinationRecall === "disabled" ? ["source"] : ["source", destinationBank]);
-			for (const prompt of [movedPrompt, model.calls[1]!.context.systemPrompt!.join("\n")]) {
-				expect(prompt).not.toContain("SOURCE-RECALL-CANARY");
-				expect(prompt).not.toContain("SOURCE-MODEL-CANARY");
-				expect(prompt).toContain("# Memory");
+			expect(movedPrompt).not.toContain("SOURCE-MODEL-CANARY");
+			expect(movedPrompt).toContain("# Memory");
+			for (const call of model.calls.slice(1)) {
+				expect(call.context.systemPrompt!.join("\n")).not.toContain("SOURCE-MODEL-CANARY");
+				expect(JSON.stringify(call.context.messages)).not.toContain("SOURCE-RECALL-CANARY");
 			}
 		},
 	);

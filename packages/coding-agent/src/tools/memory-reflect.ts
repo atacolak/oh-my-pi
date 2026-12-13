@@ -2,6 +2,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { ensureBankExists } from "../hindsight/bank";
+import { mergeRecallTags } from "../hindsight/content";
 import reflectDescription from "../prompts/tools/reflect.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -10,6 +11,7 @@ import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "
 const memoryReflectSchema = type({
 	query: type("string").describe("question to answer"),
 	"context?": type("string").describe("optional context"),
+	"tags?": type("string[]").describe("additional tag filters merged with the session's recall scope"),
 });
 
 export type MemoryReflectParams = typeof memoryReflectSchema.infer;
@@ -41,7 +43,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 		});
 	}
 
-	#reflect({ query, context }: MemoryReflectParams): Promise<string> {
+	#reflect({ query, context, tags }: MemoryReflectParams): Promise<string> {
 		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("reflect", { backend: "mnemopi", bank: state.config.bank }, async () => {
@@ -55,12 +57,20 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 		}
 		const state = requireHindsight(this.session);
 		return logFailure("reflect", { bankId: state.bankId }, async () => {
-			await ensureBankExists(state.client, state.bankId, state.config, state.banksSet);
-			const response = await state.client.reflect(state.bankId, query, {
+			// Snapshot routing before the first await so a live primary rebuild
+			// cannot send this call to a bank that was never ensured.
+			const client = state.client;
+			const bankId = state.bankId;
+			const config = state.config;
+			const banksSet = state.banksSet;
+			const recallTags = mergeRecallTags(state.recallTags, tags);
+			const recallTagsMatch = state.recallTagsMatch;
+			await ensureBankExists(client, bankId, config, banksSet);
+			const response = await client.reflect(bankId, query, {
 				context,
-				budget: state.config.recallBudget,
-				tags: state.recallTags,
-				tagsMatch: state.recallTagsMatch,
+				budget: "high",
+				tags: recallTags,
+				tagsMatch: recallTagsMatch,
 			});
 			return response.text?.trim() || NOTHING_FOUND;
 		});

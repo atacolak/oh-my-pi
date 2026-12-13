@@ -247,7 +247,7 @@ describe("MemoryProtocolHandler", () => {
 		await withMemoryFixture(async () => {
 			const router = InternalUrlRouter.instance();
 			await expect(router.resolve("memory://other/memory_summary.md")).rejects.toThrow(
-				/Unknown memory namespace: other\. Supported: root/,
+				/memory:\/\/<memory-id> takes no path/,
 			);
 		});
 	});
@@ -651,7 +651,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 				cwd: dbDir.path(),
 				sessionFile: childSessionFile,
 			}),
-		).rejects.toThrow("Hindsight memories are not addressable via memory://");
+		).rejects.toThrow("was not found in the current memory scope");
 	});
 
 	it("fails closed when the named caller is no longer registered", async () => {
@@ -675,13 +675,24 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 
 /**
  * Register a live session simulating memory.backend=hindsight: it exposes a
- * Hindsight state but no mnemopi state, so the handler must treat memory://<id>
- * as unaddressable and return a corrective pointer (issue #7587).
+ * Hindsight state and no mnemopi state. The capability reads `memory://<id>`
+ * straight from the bank, so the fixture carries a client and scope.
  */
-function registerHindsightSession() {
+function registerHindsightSession(unit: Record<string, unknown> | null = null) {
+	const cwd = "/work/test-hindsight";
+	const state = {
+		bankId: "test-bank",
+		recallTags: undefined,
+		recallTagsMatch: undefined,
+		config: { scoping: "per-project" },
+		client: { getMemory: async () => unit },
+	};
 	const session = {
 		hindsightActive: true,
-		getHindsightSessionState: () => ({ bankId: "test-bank" }),
+		sessionFile: "test-hindsight.jsonl",
+		settings: Settings.isolated({ "memory.backend": "hindsight" }),
+		sessionManager: { getCwd: () => cwd, getSessionId: () => "test-hindsight" },
+		getHindsightSessionState: () => state,
 	} as unknown as AgentSession;
 	AgentRegistry.global().register({
 		id: "test-hindsight",
@@ -692,23 +703,30 @@ function registerHindsightSession() {
 	});
 }
 
-describe("MemoryProtocolHandler — hindsight (issue #7587)", () => {
-	it("returns a corrective error for memory://<id> when hindsight is active", async () => {
-		registerHindsightSession();
+describe("MemoryProtocolHandler — hindsight (capability read path)", () => {
+	it("resolves memory://<id> to the full bank memory when one hindsight state is live", async () => {
+		registerHindsightSession({ id: "a1b2c3d4e5f6", text: "the deploy host is beta-9", type: "world", tags: [] });
 		const router = InternalUrlRouter.instance();
-		await expect(router.resolve("memory://a1b2c3d4e5f6")).rejects.toThrow(
-			/Hindsight memories are not addressable via memory:\/\/.*use `recall`.*`reflect`/s,
+		const resource = await router.resolve("memory://a1b2c3d4e5f6", { cwd: "/work/test-hindsight" });
+		expect(resource.url).toBe("memory://a1b2c3d4e5f6");
+		expect(String(resource.content)).toContain("the deploy host is beta-9");
+	});
+
+	it("rejects a memory the bank does not hold in the active scope", async () => {
+		registerHindsightSession(null);
+		const router = InternalUrlRouter.instance();
+		await expect(router.resolve("memory://a1b2c3d4e5f6", { cwd: "/work/test-hindsight" })).rejects.toThrow(
+			/Memory a1b2c3d4e5f6 was not found in the current memory scope/,
 		);
 	});
 
-	it("uses the calling session backend when hindsight and mnemopi sessions coexist", async () => {
+	it("binds the read to the calling session, not a peer backend", async () => {
 		mnemopiFixture();
-		registerHindsightSession();
+		registerHindsightSession({ id: "a1b2c3d4e5f6", text: "caller bound", type: "world", tags: [] });
 		const router = InternalUrlRouter.instance();
 		const settings = Settings.isolated({ "memory.backend": "hindsight" });
-		await expect(router.resolve("memory://a1b2c3d4e5f6", { settings })).rejects.toThrow(
-			/Hindsight memories are not addressable via memory:\/\//,
-		);
+		const resource = await router.resolve("memory://a1b2c3d4e5f6", { settings });
+		expect(String(resource.content)).toContain("caller bound");
 	});
 });
 
@@ -722,7 +740,7 @@ describe("MemoryProtocolHandler — file-backed root vs non-local backends (issu
 			await Bun.write(path.join(memoryRoot, "memory_summary.md"), "stale local summary");
 			const settings = Settings.isolated({ "memory.backend": "hindsight" });
 			await expect(InternalUrlRouter.instance().resolve("memory://root", { cwd, settings })).rejects.toThrow(
-				"File-backed memory artifacts only exist with memory.backend=local (active backend: hindsight). Use `recall`/`reflect` to search Hindsight memories.",
+				/File-backed memory artifacts only exist with memory.backend=local \(active backend: hindsight\).*read memory:\/\/<memory-id>/,
 			);
 		});
 	});

@@ -136,7 +136,7 @@ async function firstTurn(
 	const preparation = await mnemopiBackend.beforeAgentStartPrompt?.(state.session, PROMPT);
 	if (!preparation) throw new Error("no first-turn recall was prepared");
 	expect(preparation.commit()).toBe(true);
-	return { block: preparation.context, notice: preparation.notice };
+	return { block: preparation.contextEntry?.content, notice: preparation.notice };
 }
 
 function newSession(dir: TempDir): SessionManager {
@@ -247,7 +247,7 @@ describe("Mnemopi recall across a resume", () => {
 		};
 		const preparation = await live.beforeAgentStartPrompt("What background knowledge do we have?", undefined, budget);
 		expect(recalled).toContain("- background knowledge");
-		expect(preparation?.context).not.toContain("- background knowledge");
+		expect(preparation?.contextEntry?.content).not.toContain("- background knowledge");
 		expect(preparation?.commit()).toBe(true);
 		expect((await live.editScopedMemory("forget", id)).status).toBe("deleted");
 		const sessionFile = await writeTranscript(live.session.sessionManager);
@@ -323,7 +323,7 @@ describe("Mnemopi recall across a resume", () => {
 			const budget = (block: string) => `${block.slice(0, block.indexOf(runbook) + at)}…`;
 			const preparation = await live.beforeAgentStartPrompt(PROMPT, undefined, budget);
 			expect(preparation?.commit()).toBe(true);
-			const delivered = preparation?.context;
+			const delivered = preparation?.contextEntry?.content;
 			for (const id of ids) expect((await live.editScopedMemory("forget", id)).status).toBe("deleted");
 			const sessionFile = await writeTranscript(live.session.sessionManager);
 			// Resumed without the budget (as after raising the token limit), the block stays as delivered.
@@ -655,7 +655,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		};
 		const live = startProcess(dir, newSession(dir), FILTERED, { automaticRecallJudge: judgeChain(counted) });
 		const preparation = await live.beforeAgentStartPrompt(PROMPT);
-		expect(preparation?.context).toBeUndefined();
+		expect(preparation?.contextEntry).toBeUndefined();
 		expect(preparation?.commit()).toBe(true);
 		expect(live.hasRecalledForFirstTurn).toBe(true);
 		expect(live.session.emitNotice).toHaveBeenCalledTimes(1);
@@ -692,7 +692,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		expect(judged).toContain(shown);
 		expect(judged.some(text => text.includes(CURATED))).toBe(false);
 		for (const text of judged) expect(visible).toContain(text);
-		expect(preparation?.context).toContain(shown);
+		expect(preparation?.contextEntry?.content).toContain(shown);
 	});
 
 	it("judges and carries every recalled memory into compaction, past the injection budget", async () => {
@@ -742,7 +742,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		controller.abort();
 		release.resolve();
 		const result = await preparation;
-		expect(result?.context).toBeUndefined();
+		expect(result?.contextEntry).toBeUndefined();
 		result?.commit();
 		expect(recallEntryCount(live.session.sessionManager)).toBe(0);
 		expect(live.lastRecallSnippet).toBeUndefined();
@@ -907,7 +907,7 @@ describe("Hindsight recall across a resume", () => {
 	async function hindsightFirstTurn(state: HindsightSessionState): Promise<string | undefined> {
 		const preparation = await state.beforeAgentStartPrompt(PROMPT);
 		expect(preparation?.commit()).toBe(true);
-		return preparation?.context;
+		return preparation?.contextEntry?.content;
 	}
 
 	it("reuses the transcript's recall for the same server, account, bank and tag filter only", async () => {
@@ -919,7 +919,8 @@ describe("Hindsight recall across a resume", () => {
 
 		const sessions = dir.join("sessions");
 		const resumed = startHindsight(await SessionManager.open(sessionFile, sessions), "project", "moved to beta-9");
-		expect(await hindsightFirstTurn(resumed)).toBe(sent);
+		// A resumed transcript recalls against its own history instead of replaying a frozen block.
+		expect(await hindsightFirstTurn(resumed)).toContain("moved to beta-9");
 
 		const elsewhere: Array<[bankId: string, scope: HindsightScope]> = [
 			["other", {}],

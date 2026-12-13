@@ -20,6 +20,7 @@ import { countUserTurns, extractMessages } from "../hindsight/transcript";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import {
 	findPersistedRecall,
+	MEMORY_RECALL_CONTEXT_MESSAGE_TYPE,
 	type MemoryRecallChangesDetails,
 	type PersistedRecall,
 	persistRecall,
@@ -38,6 +39,12 @@ import { requireMnemopi, requireMnemopiCore } from "./module";
 import { filterRelevantMemories } from "./relevance";
 import { cfgMnemopiAutoRetain, cfgMnemopiInjectionTokenLimit, cfgMnemopiRecallRelevance } from "./settings";
 import type { MnemopiRetentionCursorRow, MnemopiStoredMemoryRow } from "./store-protocol";
+
+/** The hidden turn entry carrying a recall block; empty content yields no entry. */
+function recallContextEntry(content: string, scope: string): MemoryPromptPreparation["contextEntry"] {
+	if (!content) return undefined;
+	return { customType: MEMORY_RECALL_CONTEXT_MESSAGE_TYPE, content, details: { backend: "mnemopi", scope } };
+}
 
 /** A rendered recall block and where each tracked memory's text starts in it. */
 interface RecallBlock {
@@ -803,7 +810,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			// change for the next resume to report.
 			const changes = await this.#recallChanges(persisted.memories, persisted.query);
 			return {
-				context: persisted.text || undefined,
+				contextEntry: recallContextEntry(persisted.text, scope),
 				notice: changes && {
 					content: changes.content,
 					details: { scope, memories: changes.memories } satisfies MemoryRecallChangesDetails,
@@ -825,7 +832,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		// The staged block and the transcript carry it as delivered; the session caches the
 		// full one, which every later prompt render cuts to the current budget.
 		return {
-			context: record?.text || undefined,
+			contextEntry: recallContextEntry(record?.text ?? "", scope),
 			commit: () => this.#commitRecall(generation, recall?.text ?? "", record),
 		};
 	}

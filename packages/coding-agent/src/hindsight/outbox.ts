@@ -34,6 +34,17 @@ export interface RetainInput {
 	scope?: MemoryWriteScope;
 }
 
+/** Scope tags plus write-only provenance; globals keep provenance alone. */
+export function mergeRetainWriteTags(
+	retainTags: readonly string[] | undefined,
+	provenanceTags: readonly string[] | undefined,
+): string[] | undefined {
+	const merged = [
+		...new Set([...(retainTags ?? []), ...(provenanceTags ?? [])].map(tag => tag.trim()).filter(Boolean)),
+	];
+	return merged.length > 0 ? merged : undefined;
+}
+
 /**
  * A published event file. Its mtime is its enqueue time, which its TTL counts from. A tool event is
  * never rewritten; a transcript snapshot is replaced in place by a newer one for the same document,
@@ -59,10 +70,16 @@ export interface OutboxEvent {
 	sequence?: number;
 	scope: MemoryWriteScope;
 	tags: string[];
+	/** Deterministic observation consolidation scopes; omitted for global events. */
+	observationScopes?: string[][];
+	/** Per-retain extraction strategy override; omitted from the request when unset. */
+	strategy?: string;
 	timestamp: string;
 	content: string;
 	context: string;
 	sessionId: string;
+	/** Server metadata for the event; ids only, never user text. */
+	metadata?: Record<string, string>;
 }
 
 /**
@@ -92,8 +109,16 @@ export interface RetainCall {
 	toolCallId: string;
 	/** Context for items without their own. */
 	context: string;
-	/** Tags of project-scoped items; global items are retained untagged. */
+	/** Scope tags for project writes; global writes keep only provenance. */
 	tags: string[] | undefined;
+	/** Write-only provenance stamped on project and global writes. */
+	provenanceTags?: string[];
+	/** Metadata stamped on every event of this call. */
+	metadata?: Record<string, string>;
+	/** Extraction strategy override applied to every item. */
+	strategy?: string;
+	/** Consolidation scopes applied to every project-scoped item. */
+	observationScopes?: string[][];
 }
 
 export interface DrainResult {
@@ -347,11 +372,19 @@ export class HindsightOutbox {
 			version: 1,
 			id: `omp-retain-${new Bun.CryptoHasher("sha256").update(identity).digest("hex").slice(0, 32)}`,
 			scope,
-			tags: scope === "global" ? [] : (call.tags ?? []).map(tag => this.#clean(tag)),
+			tags: (mergeRetainWriteTags(scope === "global" ? undefined : call.tags, call.provenanceTags) ?? []).map(tag =>
+				this.#clean(tag),
+			),
 			timestamp: new Date().toISOString(),
 			content,
 			context,
 			sessionId: this.#clean(call.sessionId),
+			metadata: call.metadata,
+			strategy: call.strategy ? this.#clean(call.strategy) : undefined,
+			observationScopes:
+				scope === "global"
+					? undefined
+					: call.observationScopes?.map(scopeTags => scopeTags.map(tag => this.#clean(tag))),
 		};
 	}
 
@@ -494,8 +527,10 @@ export class HindsightOutbox {
 					content: event.content,
 					context: event.context,
 					timestamp: new Date(event.timestamp),
-					metadata: { session_id: event.sessionId },
+					metadata: event.metadata ?? { session_id: event.sessionId },
 					tags: event.tags.length > 0 ? event.tags : undefined,
+					observationScopes: event.observationScopes,
+					strategy: event.strategy,
 					documentId: event.documentId ?? event.id,
 					updateMode: "replace",
 				})),
@@ -684,6 +719,16 @@ async function readEvent(file: string, now: number): Promise<Pending | undefined
 			typeof event.content === "string" &&
 			typeof event.context === "string" &&
 			typeof event.sessionId === "string" &&
+			(event.metadata === undefined ||
+				(typeof event.metadata === "object" &&
+					event.metadata !== null &&
+					Object.values(event.metadata).every(value => typeof value === "string"))) &&
+			(event.strategy === undefined || typeof event.strategy === "string") &&
+			(event.observationScopes === undefined ||
+				(Array.isArray(event.observationScopes) &&
+					event.observationScopes.every(
+						group => Array.isArray(group) && group.every(tag => typeof tag === "string"),
+					))) &&
 			(event.documentId === undefined || typeof event.documentId === "string") &&
 			(event.sequence === undefined || isSequence(event.sequence));
 		return valid ? { file, body, event, published } : undefined;

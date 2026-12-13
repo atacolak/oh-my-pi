@@ -229,7 +229,11 @@ describe("Hindsight retain outbox", () => {
 		];
 		// The state starts tracking before the turn lands, then the turn arrives.
 		const tracked: unknown[] = [];
-		const first = fixture({ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1 }, "session-a", tracked);
+		const first = fixture(
+			{ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1, "hindsight.retainMode": "full-session" },
+			"session-a",
+			tracked,
+		);
 		tracked.push(...entries);
 
 		// Stall the direct send at the server, then abort it as the shutdown budget does.
@@ -251,7 +255,11 @@ describe("Hindsight retain outbox", () => {
 		first.state.dispose();
 
 		// A fresh session with the same transcript adds no turn; startup drains the kept payload.
-		const next = fixture({ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1 }, "session-a", entries);
+		const next = fixture(
+			{ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1, "hindsight.retainMode": "full-session" },
+			"session-a",
+			entries,
+		);
 		await hindsightBackend.start({
 			session: next.session as unknown as AgentSession,
 			settings: next.settings,

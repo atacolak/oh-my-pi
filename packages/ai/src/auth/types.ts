@@ -279,10 +279,11 @@ export const REMOTE_REFRESH_SENTINEL = "__remote__" as const;
 /** Opaque marker for OAuth refresh tokens retained by a broker. */
 export type RemoteRefreshSentinel = typeof REMOTE_REFRESH_SENTINEL;
 
-/** OAuth credential with refresh token replaced by the broker sentinel and refresh-capable client secrets removed. */
-export type RemoteOAuthCredential = Omit<OAuthCredential, "refresh" | "kiroClientSecret"> & {
+/** OAuth credential with refresh token replaced by the broker sentinel and refresh-capable secrets removed. */
+export type RemoteOAuthCredential = Omit<OAuthCredential, "refresh" | "kiroClientSecret" | "dpopKey"> & {
 	refresh: RemoteRefreshSentinel;
 	kiroClientSecret?: never;
+	dpopKey?: never;
 };
 
 /** Discriminated credential payload as published by the broker. */
@@ -349,6 +350,12 @@ export type AuthStorageOptions = {
 	/** Global reserve fallback for accounts without a matching reservePct policy. */
 	defaultReservePct?: number;
 	usageFetch?: typeof fetch;
+	/**
+	 * Learn an unknown GitHub Copilot billing mode with a background
+	 * `copilot_internal/user` probe (via `usageFetch`) when a key is resolved.
+	 * Default true; hermetic hosts and tests that hold fake tokens pass false.
+	 */
+	copilotBillingProbe?: boolean;
 	usageRequestTimeoutMs?: number;
 	usageLogger?: UsageLogger;
 	/**
@@ -497,7 +504,7 @@ export type AuthApiKeyOptions = {
 	 */
 	accountIds?: readonly string[];
 	/**
-	 * Service tier the request will ask for (`/fast`, `/fast ultra`). Selection
+	 * Service tier the request will ask for (`/fast`, `/ultrafast`). Selection
 	 * prefers a credential that offers it — an entitled OAuth account, kept even
 	 * on paid overage, else a stored or environment API key — and falls back to
 	 * ordinary balancing across the rest once those are blocked or refused the
@@ -601,6 +608,8 @@ export interface OAuthLoginIdentity {
 	accountId?: string;
 	orgId?: string;
 	orgName?: string;
+	/** The login is stored but lacks the provider's `required-scope`: signed in, provider off. */
+	accessOff?: boolean;
 }
 
 /** Failure while resolving access to one OAuth account. */
@@ -805,6 +814,13 @@ export type MarkUsageLimitOptions = {
 	 * extending the block counts as provider timing regardless.
 	 */
 	providerTimed?: boolean;
+	/**
+	 * The limit covers only `modelId` (`AIError.isModelScopedLimit`): block that
+	 * model on the credential instead of the whole account, whose other models
+	 * still serve, until the provider-stated reset rather than any account
+	 * usage-report window.
+	 */
+	modelScoped?: boolean;
 	baseUrl?: string;
 	modelId?: string;
 	apiKey?: string;
@@ -886,6 +902,39 @@ export type OAuthLoginController = OAuthController & {
 	/** onPrompt is required for some providers (github-copilot, openai-codex) */
 	onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 };
+
+/** Tokens and account identity a {@link CredentialSource} lends; never a refresh token. */
+export type SourcedOAuthCredential = Omit<OAuthCredentials, "refresh">;
+
+/** One login a {@link CredentialSource} lends. */
+export interface SourcedCredential {
+	/**
+	 * Stable name of the login within its source (e.g. an upstream file name).
+	 * The row id derives from it, so session pins and blocks survive re-lists.
+	 */
+	key: string;
+	credential: SourcedOAuthCredential;
+}
+
+/**
+ * Lends OAuth logins that something else keeps fresh (a CLIProxyAPI server, a
+ * vault) to one provider's pool; registered with {@link CredentialsApi.setSource}.
+ * The logins rank, rotate, and get rate-limited like stored ones but live only
+ * in this process: omp never persists them, never sends them to an auth broker,
+ * and never refreshes them. When a lent token nears expiry or the provider
+ * rejects it, omp asks {@link CredentialSource.fetch} for the current one.
+ */
+export interface CredentialSource {
+	/** Every login the source lends now. Called on registration, every {@link CredentialSource.pollMs}, and on `credentials.revalidate()`. */
+	list(signal?: AbortSignal): Promise<SourcedCredential[]>;
+	/**
+	 * The source's current tokens for `key`, or `null` once it no longer lends
+	 * that login. A token equal to the one omp holds counts as no renewal.
+	 */
+	fetch(key: string, signal?: AbortSignal): Promise<SourcedOAuthCredential | null>;
+	/** Re-list interval in milliseconds; default 60 000. */
+	pollMs?: number;
+}
 
 /** Stored credential pool operations used by the AuthStorage facade. */
 export interface CredentialsApi {
@@ -986,6 +1035,17 @@ export interface CredentialsApi {
 	 */
 	disable(id: number, disabledCause: string): Promise<boolean>;
 	/**
+	 * Compare-and-set {@link disable} for the auth-broker `POST
+	 * /v1/credential/:id/disable-if-matches` route: disables the row only while
+	 * its wire-redacted form still serializes to `expectedWireData` and the
+	 * stored row is unchanged. `"missing"` when no active row has this ID.
+	 */
+	disableIfWireMatches(
+		id: number,
+		expectedWireData: string,
+		disabledCause: string,
+	): "disabled" | "mismatch" | "missing";
+	/**
 	 * Disabled credential tombstones for display surfaces (`omp usage`,
 	 * broker `GET /v1/credentials/disabled`). Empty when the backing store
 	 * keeps no tombstones or the remote broker predates the endpoint.
@@ -1000,6 +1060,14 @@ export interface CredentialsApi {
 	 * (the broker server's HTTP handler does this).
 	 */
 	snapshot(): AuthCredentialSnapshot;
+	/**
+	 * Lend `source`'s logins to `provider`'s pool, replacing the source it had
+	 * (see {@link CredentialSource}). A lent login for an account the store
+	 * already holds stays hidden behind the stored one. Main thread only.
+	 */
+	setSource(provider: string, source: CredentialSource): void;
+	/** Withdraw `provider`'s {@link CredentialSource} and the logins it lent. */
+	removeSource(provider: string): void;
 }
 
 /** Provider API-key resolution and runtime/configuration overrides. */
@@ -1166,9 +1234,8 @@ export interface OAuthApi {
 	 */
 	login(provider: OAuthProviderId, ctrl: OAuthLoginController): Promise<OAuthLoginIdentity | undefined>;
 	/**
-	 * Remove one stored login. The provider's `sign-out` hook first forgets the
-	 * account's secrets kept outside the credential store and revokes the grant
-	 * at the provider. The login is removed even when the hook fails;
+	 * Remove one stored login. The provider's `sign-out` hook first revokes the
+	 * grant at the provider. The login is removed even when the hook fails;
 	 * {@link OAuthSignOutResult.signOutError} says why.
 	 */
 	signOut(provider: string, credentialId: number, options?: OAuthSignOutOptions): Promise<OAuthSignOutResult>;
@@ -1343,6 +1410,8 @@ export interface UsageApi {
 	/** Fetch usage reports for configured providers, optionally restricted to one provider. */
 	reports(options?: {
 		provider?: Provider;
+		/** A periodic status refresh: only cached data for on-demand providers. */
+		background?: boolean;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
 	}): Promise<UsageReport[] | null>;
@@ -1383,6 +1452,11 @@ export interface UsageApi {
 	 */
 	providerFor(provider: Provider): UsageProvider | undefined;
 	/**
+	 * HTTP status (401/403) of the active usage failure cooldown for this stored
+	 * row's most recently collected report, including reports read from cache.
+	 */
+	authRejection(provider: Provider, credentialId: number): number | undefined;
+	/**
 	 * Return model ids whose live reports map to a quantitative usage scope.
 	 * Provider strategies supply model/tier mapping when available; otherwise
 	 * only explicitly matching model ids and account-wide shared limits count.
@@ -1396,6 +1470,15 @@ export interface UsageApi {
 	 * built-in fallback. Removing the override restores that resolver unchanged.
 	 */
 	setProvider(provider: Provider, usageProvider: UsageProvider, apiKey?: string): void;
+	/**
+	 * How long a fetched usage report stays fresh before the next read refetches it
+	 * (default 5 minutes); a shorter interval also shortens reports cached under a
+	 * longer one. `null` turns polling off: reads serve the last known report, and
+	 * a credential is probed only once after each refresh ({@link invalidate}, a
+	 * confirmed reset) or once an exhausted window's reset time has passed. Reports
+	 * a broker-backed store serves follow the broker's schedule.
+	 */
+	setRefreshInterval(intervalMs: number | null): void;
 	/** Remove a runtime usage provider override and restore configured/default resolution. */
 	removeProvider(provider: Provider): void;
 	/**
@@ -1446,8 +1529,21 @@ export interface HealthApi {
 	check(options?: CheckCredentialsOptions): Promise<CredentialHealthResult[]>;
 }
 
+/** Local block state for a stored credential in the request's managed pool. */
+export interface CredentialBlockStatus {
+	credentialId: number;
+	blockedUntilMs?: number;
+	/** The effective deadline is known from the provider, not a guessed backoff. */
+	providerTimed?: boolean;
+}
+
 /** Usage-limit blocking and credential rotation operations. */
 export interface LimitsApi {
+	/**
+	 * Read stored credential blocks for this session and model without resolving keys
+	 * or probing usage. Does not include credentials shadowed by an override.
+	 */
+	credentialBlocks(provider: string, sessionId: string | undefined, modelId: string): CredentialBlockStatus[];
 	/**
 	 * Marks the current session's credential as temporarily blocked due to usage limits.
 	 * Uses usage reports to determine accurate reset time when available.
@@ -1505,8 +1601,7 @@ export interface LimitsApi {
 	/**
 	 * Forget every recorded refusal of `serviceTier` on `modelId` for a provider
 	 * and drop its cached usage reports, so the next request probes each
-	 * credential for the tier again. For re-arming the tier (`/fast on`) once
-	 * the user has fixed what the provider refused.
+	 * credential for the tier again after the user fixes the reason for refusal.
 	 */
 	rearmServiceTier(provider: string, serviceTier: ServiceTier, modelId: string): Promise<void>;
 	/** Invalidate a credential matching an API key after authentication failure. */

@@ -9,7 +9,8 @@ import { cursorRankingStrategy, cursorUsageProvider } from "./cursor";
 import { devinRankingStrategy, devinUsageProvider } from "./devin";
 import { factoryDroidRankingStrategy, factoryDroidUsageProvider } from "./factory-droid";
 import { githubCopilotUsageProvider } from "./github-copilot";
-import { kimiRankingStrategy, kimiUsageProvider } from "./kimi";
+import { googleAiUltraRankingStrategy, googleAiUltraUsageProvider } from "./google-ai-ultra";
+import { kimiGlobalUsageProvider, kimiRankingStrategy, kimiUsageProvider } from "./kimi";
 import { kiroRankingStrategy, kiroUsageProvider } from "./kiro";
 import { museCodeUsageProvider } from "./muse-code";
 import { minimaxCodeUsageProvider } from "./minimax-code";
@@ -18,6 +19,7 @@ import { codexRankingStrategy, openaiCodexUsageProvider } from "./openai-codex";
 import { opencodeGoRankingStrategy, opencodeGoUsageProvider } from "./opencode-go";
 import { syntheticUsageProvider } from "./synthetic";
 import { umansUsageProvider } from "./umans";
+import { veniceUsageProvider } from "./venice";
 import { xaiOauthRankingStrategy, xaiOauthUsageProvider } from "./xai-oauth";
 import { zaiRankingStrategy, zaiUsageProvider } from "./zai";
 
@@ -29,6 +31,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	alibabaTokenPlanUsageProvider,
 	openaiCodexUsageProvider,
 	kimiUsageProvider,
+	kimiGlobalUsageProvider,
 	minimaxCodeUsageProvider,
 	museCodeUsageProvider,
 	ollamaUsageProvider,
@@ -41,7 +44,9 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	opencodeGoUsageProvider,
 	githubCopilotUsageProvider,
 	cursorUsageProvider,
+	googleAiUltraUsageProvider,
 	syntheticUsageProvider,
+	veniceUsageProvider,
 	xaiOauthUsageProvider,
 	devinUsageProvider,
 	charmHyperUsageProvider,
@@ -63,8 +68,10 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 	["openai-codex", codexRankingStrategy],
 	["anthropic", claudeRankingStrategy],
 	["cursor", cursorRankingStrategy],
+	["google-ai-ultra", googleAiUltraRankingStrategy],
 	["factory-droid", factoryDroidRankingStrategy],
 	["kimi-code", kimiRankingStrategy],
+	["kimi-code-global", kimiRankingStrategy],
 	["zai", zaiRankingStrategy],
 	["opencode-go", opencodeGoRankingStrategy],
 	["xai-oauth", xaiOauthRankingStrategy],

@@ -1,14 +1,8 @@
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import {
-	$flag,
-	cloneJsonTree,
-	isUnexpectedSocketCloseMessage,
-	logger,
-	type ServerSentEvent,
-	structuredCloneJSON,
-} from "@oh-my-pi/pi-utils";
+import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import type {
@@ -18,6 +12,7 @@ import type {
 	Model,
 	OpenAICompat,
 	ProviderSessionState,
+	ReasoningSummary,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
@@ -27,6 +22,7 @@ import type {
 import {
 	createOpenAIResponsesHistoryPayload,
 	normalizeSystemPrompts,
+	resolveCacheAffinitySessionId,
 	resolveCacheRetention,
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 } from "../utils";
@@ -46,7 +42,7 @@ import { getProxyForUrl } from "../utils/proxy";
 import { toolNamesByWire } from "../utils/tool-names";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
-import { waitForRetry } from "../utils/retry-wait";
+import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import {
 	adaptSchemaForStrict,
 	findStrictToolSchemaViolation,
@@ -79,6 +75,7 @@ import {
 	rememberOpenAIReasoningEffortFallback,
 	resolveOpenAIReasoningEffortFallback,
 } from "./openai-reasoning-fallback";
+import { markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { OpenAIResponsesRequestRejection } from "./openai-request-error";
 import type {
@@ -87,6 +84,7 @@ import type {
 	ResponseCreateParamsStreaming,
 	ResponseInput,
 	ResponseInputContent,
+	ResponseInputText,
 	ResponseStreamEvent,
 } from "./openai-responses-wire";
 import { type StandardResponsesWebSocketLease, OpenAIResponsesTransportSessions } from "./openai-responses-session";
@@ -100,13 +98,13 @@ import {
 	buildResponsesDeltaInput,
 	buildResponsesInput,
 	clearOpenAIStrictToolsState,
-	createInitialResponsesAssistantMessage,
 	createOpenAIStrictToolsState,
 	disableStrictToolsForScope,
 	encodeResponsesToolName,
 	getJuiceValue,
 	getOpenAIPromptCacheKey,
 	getOpenAIResponsesRoutingSessionId,
+	hasResponsesVideoItems,
 	normalizeOpenAIPromptCacheKey,
 	getOpenAIStrictToolsScope,
 	getOpenRouterResponsesSessionId,
@@ -114,7 +112,9 @@ import {
 	isOpenAIResponsesRefusedEncryptedReasoningError,
 	isOpenAIResponsesStalePreviousResponseError,
 	isStrictToolsDisabledForScope,
+	markOpenAIPromptCacheBoundaries,
 	readOpenRouterRawMetadata,
+	type OpenAIPromptCacheBoundary,
 	type OpenAIPromptCacheOptions,
 	type OpenAIStrictToolsScope,
 	type OpenAIStrictToolsState,
@@ -129,6 +129,10 @@ import {
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
 	throwOpenAIResponsesEventError,
+	withOpenAIPromptCacheBreakpoint,
+	openAIRawSseObserver,
+	type ProcessResponsesStreamOptions,
+	withStainlessTimeout,
 } from "./openai-shared";
 import { readOpenRouterGenerationError } from "./openrouter-generation";
 import {
@@ -137,6 +141,12 @@ import {
 	storesResponsesServerSide,
 } from "./openai-responses-state";
 import { isResponsesWebSocketProgressEvent, ResponsesWebSocketTransportError } from "./responses-websocket-connection";
+import {
+	applyFinalizeResult,
+	assertStreamSucceeded,
+	createInitialAssistantMessage,
+	stampStreamTiming,
+} from "./assistant-stream";
 
 // OpenAI Responses-specific options
 export interface OpenAIResponsesOptions extends StreamOptions {
@@ -148,8 +158,8 @@ export interface OpenAIResponsesOptions extends StreamOptions {
 	 * Pre-send transport failures may fall back to HTTP; sent generations never replay.
 	 */
 	preferWebsockets?: boolean;
-	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	reasoningSummary?: "auto" | "detailed" | "concise" | null;
+	reasoning?: `${Effort}`;
+	reasoningSummary?: ReasoningSummary | null;
 	serviceTier?: ServiceTier;
 	textVerbosity?: "low" | "medium" | "high";
 	toolChoice?: ToolChoice;
@@ -202,7 +212,7 @@ export interface OpenAIResponsesOptions extends StreamOptions {
 	 * prompt_cache_key for prompt-cache routing).
 	 */
 	extraBody?: Record<string, unknown>;
-	/** Opt-in GPT-5.6+ prompt-cache policy. Unsupported explicit mode fails locally. */
+	/** Prompt-cache policy. Explicit caching is opt-in. */
 	promptCache?: OpenAIPromptCacheOptions;
 	/**
 	 * Send no `X-Stainless-Timeout` for the first-event budget. For adapter
@@ -486,7 +496,7 @@ export interface OpenAIResponsesChainState {
 	 * `previous_response_id`.
 	 */
 	lastParams?: OpenAIResponsesSamplingParams;
-	lastPromptCacheBreakpointPolicy?: "latest-stable-message" | "none";
+	lastPromptCacheBreakpointPolicy?: OpenAIPromptCacheOptions["breakpoint"];
 	lastResponseId?: string;
 	/** Output items of the last response, in replay-sanitized form (matches next-turn input). */
 	lastResponseItems?: ResponseInput;
@@ -532,7 +542,7 @@ function createOpenAIResponsesProviderSessionState(
 	return state;
 }
 
-function getOpenAIResponsesProviderSessionState(
+export function getOpenAIResponsesProviderSessionState(
 	model: Model<"openai-responses">,
 	providerSessionState: Map<string, ProviderSessionState> | undefined,
 ): OpenAIResponsesProviderSessionState | undefined {
@@ -690,6 +700,11 @@ interface ResponsesAttemptContext {
 	mode: ResponsesTransport | undefined;
 	/** Set once the server refused replayed encrypted reasoning; later attempts build without it. */
 	dropEncryptedReasoning: boolean;
+	/**
+	 * Provider session state the first attempt resolved. Retries reuse it: the host may have retired
+	 * the map entry since (a model switch), and a retry must not put a fresh one back under that key.
+	 */
+	providerSessionState?: OpenAIResponsesProviderSessionState;
 }
 
 function isPreSendTransportFallback(error: unknown, signal: AbortSignal): boolean {
@@ -754,7 +769,7 @@ const streamOpenAIResponsesOnce = (
 		const startTime = performance.now();
 		let firstTokenTime: number | undefined;
 
-		const output: AssistantMessage = createInitialResponsesAssistantMessage(model.api, model.provider, model.id);
+		const output: AssistantMessage = createInitialAssistantMessage(model.api, model.provider, model.id);
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let chainState: OpenAIResponsesChainState | undefined;
 		let sentPreviousResponseId: string | undefined;
@@ -764,31 +779,11 @@ const streamOpenAIResponsesOnce = (
 		const firstEventTimeoutAbortError = new AIError.StreamTimeoutError(OPENAI_RESPONSES_FIRST_EVENT_TIMEOUT_MESSAGE);
 		const { requestAbortController, requestSignal } = abortTracker;
 		const onSseEvent = options?.onSseEvent;
-		const rawSseObserver = onSseEvent
-			? (event: ServerSentEvent) => {
-					if (!event.event && event.data && event.data !== "[DONE]") {
-						try {
-							const parsed = JSON.parse(event.data);
-							const resolvedEvent =
-								typeof parsed.type === "string"
-									? parsed.type
-									: typeof parsed.object === "string"
-										? parsed.object
-										: null;
-							if (resolvedEvent) {
-								event.event = resolvedEvent;
-								event.raw = [`event: ${resolvedEvent}`, ...event.raw];
-							}
-						} catch {}
-					}
-					onSseEvent({ event: event.event, data: event.data, raw: [...event.raw] }, model);
-				}
-			: undefined;
+		const rawSseObserver = openAIRawSseObserver(onSseEvent, model);
 
 		try {
-			// Keep request routing on `sessionId` while allowing callers to pin a
-			// stable prompt-cache key independently. Side-channel calls use this to
-			// avoid perturbing provider conversation state without cold-starting the cache.
+			// Keep transport and continuation state on the fork's session even when
+			// the request headers route it to the parent's cache.
 			const routingSessionId = getOpenAIResponsesRoutingSessionId(options);
 			const promptCacheSessionId = getOpenAIPromptCacheKey(options);
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
@@ -803,10 +798,13 @@ const streamOpenAIResponsesOnce = (
 					// The family affinity key rides only an explicit prompt-cache
 					// identity; the sessionId-derived cache-id fallback never does.
 					promptCacheAffinityKey: options?.promptCacheKey ? promptCacheSessionId : undefined,
-					parentSessionId: options?.parentSessionId,
+					affinitySessionId: resolveCacheAffinitySessionId(options),
 				});
 			const premiumRequestsTotal = copilotPremiumRequests;
-			const providerSessionState = getOpenAIResponsesProviderSessionState(model, options?.providerSessionState);
+			const providerSessionState = (attemptContext.providerSessionState ??= getOpenAIResponsesProviderSessionState(
+				model,
+				options?.providerSessionState,
+			));
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
 			const requestUrl = `${resolvedBaseUrl}/responses`;
 			let transportSessions = providerSessionState?.transports;
@@ -846,7 +844,7 @@ const streamOpenAIResponsesOnce = (
 			const strictToolsScope = getOpenAIStrictToolsScope(model, baseUrl);
 			const promptCacheBreakpointPolicy =
 				resolveCacheRetention(options?.cacheRetention) !== "none" && options?.promptCache?.mode === "explicit"
-					? (options.promptCache.breakpoint ?? "latest-stable-message")
+					? (options.promptCache.breakpoint ?? "message-boundaries")
 					: undefined;
 			if (
 				!useWebSocket &&
@@ -896,7 +894,6 @@ const streamOpenAIResponsesOnce = (
 					providerSessionState,
 					strictToolsScope,
 					disableStrictTools,
-					chainState?.canAppend ? chainState.lastParams?.input : undefined,
 					attemptContext.dropEncryptedReasoning,
 				);
 				const { params, trailingScaffoldingItems } = builtParams;
@@ -1007,15 +1004,16 @@ const streamOpenAIResponsesOnce = (
 							onChainResult: accepted => lease.recordChainResult(accepted),
 						});
 					}
-					const headersWithTimeout = { ...headers };
-					if (requestTimeoutMs !== undefined && !options?.omitStainlessTimeoutHeader) {
-						headersWithTimeout["X-Stainless-Timeout"] = Math.floor(requestTimeoutMs / 1000).toString();
-					}
+					const headersWithTimeout = withStainlessTimeout(
+						headers,
+						options?.omitStainlessTimeoutHeader ? undefined : requestTimeoutMs,
+					);
 					const { events, response, requestId } = await postOpenAIStream<ResponseStreamEvent>({
 						url: requestUrl,
 						headers: headersWithTimeout,
 						body: requestParams,
 						signal: requestSignal,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
@@ -1207,7 +1205,6 @@ const streamOpenAIResponsesOnce = (
 								providerSessionState,
 								strictToolsScope,
 								forceDisableStrictTools,
-								undefined,
 								attemptContext.dropEncryptedReasoning,
 							);
 							const currentParams = currentBuilt.params;
@@ -1263,21 +1260,29 @@ const streamOpenAIResponsesOnce = (
 					}
 				})();
 
+				/** Stream-processing options shared by the live attempt and a resumed response; `onCompleted` marks its terminal event. */
+				const processOptions = (onCompleted: () => void): ProcessResponsesStreamOptions => ({
+					onFirstToken: () => {
+						if (!firstTokenTime) firstTokenTime = performance.now();
+					},
+					onOutputItemDone: item => {
+						// The processor hands over a private clone; no second deep copy needed.
+						nativeOutputItems.push(item as unknown as Record<string, unknown>);
+					},
+					onCompleted,
+					requestServiceTier: options?.serviceTier,
+					toolNamesByWire: wireToolNames,
+				});
 				try {
-					await processResponsesStream(observedOpenaiStream, output, attemptStream, model, {
-						onFirstToken: () => {
-							if (!firstTokenTime) firstTokenTime = performance.now();
-						},
-						onOutputItemDone: item => {
-							// The processor hands over a private clone; no second deep copy needed.
-							nativeOutputItems.push(item as unknown as Record<string, unknown>);
-						},
-						onCompleted: () => {
+					await processResponsesStream(
+						observedOpenaiStream,
+						output,
+						attemptStream,
+						model,
+						processOptions(() => {
 							sawTerminalResponseEvent = true;
-						},
-						requestServiceTier: options?.serviceTier,
-						toolNamesByWire: wireToolNames,
-					});
+						}),
+					);
 
 					const localAbortReason = abortTracker.getLocalAbortReason();
 					if (localAbortReason) throw localAbortReason;
@@ -1340,12 +1345,7 @@ const streamOpenAIResponsesOnce = (
 						}
 					}
 
-					if (output.stopReason === "aborted" || output.stopReason === "error") {
-						throw new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
-							provider: model.provider,
-							kind: "runtime",
-						});
-					}
+					assertStreamSucceeded(output, model.provider, "runtime");
 					forwardAttemptEvents();
 					break;
 				} catch (error) {
@@ -1407,19 +1407,9 @@ const streamOpenAIResponsesOnce = (
 									output,
 									attemptStream,
 									model,
-									{
-										onFirstToken: () => {
-											if (!firstTokenTime) firstTokenTime = performance.now();
-										},
-										onOutputItemDone: item => {
-											nativeOutputItems.push(item as unknown as Record<string, unknown>);
-										},
-										onCompleted: () => {
-											resumedSawTerminal = true;
-										},
-										requestServiceTier: options?.serviceTier,
-										toolNamesByWire: wireToolNames,
-									},
+									processOptions(() => {
+										resumedSawTerminal = true;
+									}),
 								);
 								const resumedLocalAbort = abortTracker.getLocalAbortReason();
 								if (resumedLocalAbort) throw resumedLocalAbort;
@@ -1430,16 +1420,7 @@ const streamOpenAIResponsesOnce = (
 										{ provider: model.provider, kind: "incomplete-stream" },
 									);
 								}
-								if (
-									output.stopReason !== "stop" &&
-									output.stopReason !== "length" &&
-									output.stopReason !== "toolUse"
-								) {
-									throw new AIError.ProviderResponseError(output.errorMessage ?? "An unknown error occurred", {
-										provider: model.provider,
-										kind: "runtime",
-									});
-								}
+								assertStreamSucceeded(output, model.provider, "runtime");
 								forwardAttemptEvents();
 								break;
 							} catch (adoptError) {
@@ -1488,7 +1469,7 @@ const streamOpenAIResponsesOnce = (
 							error: streamFailure instanceof Error ? streamFailure.message : String(streamFailure),
 						});
 					}
-					const retryOutput = createInitialResponsesAssistantMessage(model.api, model.provider, model.id);
+					const retryOutput = createInitialAssistantMessage(model.api, model.provider, model.id);
 					output.content.length = 0;
 					output.responseId = undefined;
 					output.upstreamProvider = undefined;
@@ -1506,6 +1487,12 @@ const streamOpenAIResponsesOnce = (
 					nativeOutputItems.length = 0;
 
 					if (!encryptedReasoningRetry) {
+						notifyProviderRetry(options, model, {
+							attempt: transientStreamRetryAttempt,
+							maxAttempts: OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES + 1,
+							reason: streamFailure instanceof Error ? streamFailure.message : String(streamFailure),
+							delayMs: OPENAI_RESPONSES_TRANSIENT_STREAM_RETRY_DELAY_MS,
+						});
 						await waitForRetry(
 							options?.providerRetryWait,
 							OPENAI_RESPONSES_TRANSIENT_STREAM_RETRY_DELAY_MS,
@@ -1527,22 +1514,22 @@ const streamOpenAIResponsesOnce = (
 					supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
 				},
 			);
+			/** The params this turn sent, minus trailing scaffolding items, as the next turn's baseline. */
+			const sentParamsSnapshot = () =>
+				cloneJsonTree(
+					activeTrailingScaffoldingItems > 0 && Array.isArray(activeParams.input)
+						? {
+								...activeParams,
+								input: activeParams.input.slice(0, activeParams.input.length - activeTrailingScaffoldingItems),
+							}
+						: activeParams,
+				);
 			if (replayableResponseItems) {
 				if (providerSessionState && providerSessionState.closeCount === closeCountAtStart) {
 					providerSessionState.nativeHistoryReplayWarmed = true;
 				}
 				if (chainState) {
-					chainState.lastParams = cloneJsonTree(
-						activeTrailingScaffoldingItems > 0 && Array.isArray(activeParams.input)
-							? {
-									...activeParams,
-									input: activeParams.input.slice(
-										0,
-										activeParams.input.length - activeTrailingScaffoldingItems,
-									),
-								}
-							: activeParams,
-					);
+					chainState.lastParams = sentParamsSnapshot();
 					chainState.lastPromptCacheBreakpointPolicy = promptCacheBreakpointPolicy;
 					if (output.responseId && replayableResponseItems.length === nativeOutputItems.length) {
 						chainState.lastResponseId = output.responseId;
@@ -1565,14 +1552,7 @@ const streamOpenAIResponsesOnce = (
 				// baseline, but `lastParams` still records the successful wire controls
 				// without re-enabling `previous_response_id` chaining.
 				chainState.canAppend = false;
-				chainState.lastParams = cloneJsonTree(
-					activeTrailingScaffoldingItems > 0 && Array.isArray(activeParams.input)
-						? {
-								...activeParams,
-								input: activeParams.input.slice(0, activeParams.input.length - activeTrailingScaffoldingItems),
-							}
-						: activeParams,
-				);
+				chainState.lastParams = sentParamsSnapshot();
 				chainState.lastPromptCacheBreakpointPolicy = promptCacheBreakpointPolicy;
 				chainState.lastResponseId = undefined;
 				chainState.lastResponseItems = undefined;
@@ -1608,10 +1588,7 @@ const streamOpenAIResponsesOnce = (
 				rawRequestDump,
 				capturedErrorResponse,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
+			applyFinalizeResult(output, result);
 			if (AIError.isRequestBodyReadTimeout(result.status, result.message) && lastSubmittedRequestWasFullReplay) {
 				output.requestBodyReadTimeoutFullReplay = true;
 			}
@@ -1621,8 +1598,8 @@ const streamOpenAIResponsesOnce = (
 		} finally {
 			webSocketLease?.release();
 		}
-		output.duration = performance.now() - startTime;
-		if (firstTokenTime) output.ttft = firstTokenTime - startTime;
+		stampStreamTiming(output, startTime, firstTokenTime);
+		markMissingCopilotUsageFrame(model, output);
 		if (output.stopReason === "error" || output.stopReason === "aborted") {
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 		} else {
@@ -1659,167 +1636,52 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model,
 
 function isResponsesPromptCacheableContentBlock(block: unknown): block is ResponseInputContent {
 	if (typeof block !== "object" || block === null || !("type" in block)) return false;
-	return block.type === "input_text" || block.type === "input_image" || block.type === "input_file";
-}
-
-type ResponsesPromptCacheableMessage = {
-	role: "assistant" | "developer" | "system" | "user";
-	content: ResponseInputContent[];
-};
-
-function isResponsesPromptCacheableMessage(item: unknown): item is ResponsesPromptCacheableMessage {
-	if (typeof item !== "object" || item === null || !("role" in item) || !("content" in item)) return false;
-	if (item.role !== "assistant" && item.role !== "developer" && item.role !== "system" && item.role !== "user")
-		return false;
-	return Array.isArray(item.content) && item.content.every(isResponsesPromptCacheableContentBlock);
-}
-
-type ResponsesStringInstruction = {
-	role: "developer" | "system";
-	content: string;
-};
-
-function isStableStringResponsesInstruction(item: unknown): item is ResponsesStringInstruction {
-	if (typeof item !== "object" || item === null || !("role" in item) || !("content" in item)) return false;
 	return (
-		(item.role === "developer" || item.role === "system") &&
-		typeof item.content === "string" &&
-		item.content.length > 0
+		block.type === "input_text" ||
+		block.type === "input_image" ||
+		block.type === "input_file" ||
+		block.type === "input_audio"
 	);
 }
 
-function matchesResponsesCacheBaseline(
-	baseline: ResponsesPromptCacheableMessage,
-	current: ResponsesPromptCacheableMessage,
-): boolean {
-	if (baseline.role !== current.role || baseline.content.length !== current.content.length) return false;
-	for (let index = 0; index < baseline.content.length; index++) {
-		const baselineBlock = baseline.content[index];
-		const currentBlock = current.content[index];
-		if (!baselineBlock || !currentBlock) return false;
-		const breakpoint = baselineBlock.prompt_cache_breakpoint;
-		if (breakpoint) {
-			if (!Bun.deepEquals(baselineBlock, { ...currentBlock, prompt_cache_breakpoint: breakpoint })) return false;
-		} else if (!Bun.deepEquals(baselineBlock, currentBlock)) {
-			return false;
-		}
-	}
-	return true;
+function isResponsesToolOutputBoundary(item: ResponseInput[number]) {
+	return item.type === "function_call_output" || item.type === "custom_tool_call_output";
 }
 
-function restoreResponsesCacheBreakpointsFromBaseline(
-	input: ResponseInput | undefined,
-	baseline: ResponseInput | undefined,
-): boolean {
-	if (!input || !baseline) return false;
-	let restored = false;
-	for (let i = 0; i < baseline.length && i < input.length; i++) {
-		const baselineMessage = baseline[i];
-		const message = input[i];
-		if (!isResponsesPromptCacheableMessage(baselineMessage)) continue;
-
-		if (isStableStringResponsesInstruction(message)) {
-			const [baselineBlock] = baselineMessage.content;
-			if (
-				baselineMessage.role === message.role &&
-				baselineBlock?.type === "input_text" &&
-				baselineBlock.text === message.content &&
-				baselineBlock.prompt_cache_breakpoint
-			) {
-				Object.assign(message, {
-					content: [
-						{
-							type: "input_text",
-							text: message.content,
-							prompt_cache_breakpoint: baselineBlock.prompt_cache_breakpoint,
-						},
-					],
-				});
-				restored = true;
-			}
-			continue;
-		}
-
-		if (!isResponsesPromptCacheableMessage(message) || !matchesResponsesCacheBaseline(baselineMessage, message))
-			continue;
-		for (let j = 0; j < baselineMessage.content.length; j++) {
-			const baselineBlock = baselineMessage.content[j];
-			const block = message.content[j];
-			if (!baselineBlock?.prompt_cache_breakpoint || !block) continue;
-			Object.assign(block, { prompt_cache_breakpoint: baselineBlock.prompt_cache_breakpoint });
-			restored = true;
-		}
-	}
-	return restored;
+function responsesPromptCacheBoundary(item: ResponseInput[number]): OpenAIPromptCacheBoundary | undefined {
+	const role = "role" in item ? item.role : undefined;
+	if (role === "developer" || role === "system") return "instructions";
+	if (role === "user") return "user";
+	return isResponsesToolOutputBoundary(item) ? "output" : undefined;
 }
 
-function hasResponsesCacheBreakpoint(input: ResponseInput | undefined): boolean {
-	return (
-		input?.some(
-			message =>
-				isResponsesPromptCacheableMessage(message) &&
-				message.content.some(block => block.prompt_cache_breakpoint !== undefined),
-		) ?? false
-	);
+function markedResponsesContent<T extends object>(content: string | T[]): ResponseInputText[] | T[] | undefined {
+	if (typeof content !== "string") {
+		return withOpenAIPromptCacheBreakpoint(content, isResponsesPromptCacheableContentBlock);
+	}
+	return content ? [{ type: "input_text", text: content, prompt_cache_breakpoint: { mode: "explicit" } }] : undefined;
 }
 
-function markLatestStableResponsesCacheBreakpoint(
-	input: ResponseInput | undefined,
-	statefulBaseline?: ResponseInput,
-): boolean {
-	if (!input) return false;
-	// Stateful appends use a strict wire-prefix comparison. Retain the exact
-	// marker from that prefix rather than recomputing a newer boundary.
-	if (statefulBaseline) {
-		if (restoreResponsesCacheBreakpointsFromBaseline(input, statefulBaseline)) return true;
-		// A prior marker whose content no longer matches means chaining will
-		// reset to a full replay. Recompute a fresh boundary for that replay.
-		// Markerless baselines stay markerless so appends do not mutate them.
-		if (!hasResponsesCacheBreakpoint(statefulBaseline)) return false;
+/** A copy of `item` with its last cacheable block marked; undefined when nothing in it can carry a breakpoint. */
+function withResponsesItemBreakpoint(item: ResponseInput[number]): ResponseInput[number] | undefined {
+	// The SDK's two tool output types allow different input_file fields.
+	if (item.type === "custom_tool_call_output") {
+		const output = markedResponsesContent(item.output);
+		return output && { ...item, output };
 	}
-
-	let latestInputMessage = -1;
-	for (let i = input.length - 1; i >= 0; i--) {
-		const message = input[i];
-		if (!("role" in message)) continue;
-		if (message.role === "user" || message.role === "developer") {
-			latestInputMessage = i;
-			break;
-		}
+	if (item.type === "function_call_output") {
+		const output = markedResponsesContent(item.output);
+		return output && { ...item, output };
 	}
-	if (latestInputMessage <= 0) return false;
-
-	for (let i = latestInputMessage - 1; i >= 0; i--) {
-		const message = input[i];
-		if (isStableStringResponsesInstruction(message)) {
-			const text = message.content;
-			Object.assign(message, {
-				content: [
-					{
-						type: "input_text",
-						text,
-						prompt_cache_breakpoint: { mode: "explicit" },
-					},
-				],
-			});
-			return true;
-		}
-		if (!isResponsesPromptCacheableMessage(message)) continue;
-		for (let j = message.content.length - 1; j >= 0; j--) {
-			const block = message.content[j];
-			if (!isResponsesPromptCacheableContentBlock(block)) continue;
-			Object.assign(block, { prompt_cache_breakpoint: { mode: "explicit" } });
-			return true;
-		}
-	}
-	return false;
+	if (!("role" in item) || item.role === "assistant" || !("content" in item)) return undefined;
+	const content = markedResponsesContent(item.content);
+	return content && { ...item, content };
 }
 
 function applyOpenAIResponsesPromptCachePolicy(
 	params: OpenAIResponsesSamplingParams,
 	model: Model<"openai-responses">,
 	options: OpenAIResponsesOptions | undefined,
-	statefulCacheBaseline?: ResponseInput,
 ): void {
 	const cacheRetention = resolveCacheRetention(options?.cacheRetention);
 	if (cacheRetention === "none") return;
@@ -1841,8 +1703,8 @@ function applyOpenAIResponsesPromptCachePolicy(
 		mode: promptCache?.mode ?? "implicit",
 		ttl: ttl ?? model.compat.promptCacheBreakpointTtl,
 	};
-	if (promptCache?.mode === "explicit" && promptCache.breakpoint !== "none")
-		markLatestStableResponsesCacheBreakpoint(params.input, statefulCacheBaseline);
+	if (promptCache?.mode === "explicit" && promptCache.breakpoint !== "none" && params.input)
+		markOpenAIPromptCacheBoundaries(params.input, responsesPromptCacheBoundary, withResponsesItemBreakpoint);
 }
 
 export function buildParams(
@@ -1852,7 +1714,6 @@ export function buildParams(
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
 	strictToolsScope?: OpenAIStrictToolsScope,
 	disableStrictToolsOverride = false,
-	statefulCacheBaseline?: ResponseInput,
 	dropEncryptedReasoning = false,
 ): {
 	params: OpenAIResponsesSamplingParams;
@@ -1905,10 +1766,8 @@ export function buildParams(
 	let systemInstructions: string | undefined;
 	if (systemPrompts.length > 0) {
 		if (policy.messages.systemRole === "developer" || model.compat.uncachedInstructions) {
-			// Reasoning models on known OpenAI-compatible endpoints require the
-			// `developer` role, and models that never prompt-cache top-level
-			// `instructions` (GPT-6.2) need it on every host, proxies included.
-			// Send all system prompts inline in `input`.
+			// Use leading developer items for reasoning models that require them
+			// and for hosts where top-level instructions would miss the cache.
 			messages.unshift(
 				...systemPrompts.map(systemPrompt => ({ role: "developer" as const, content: systemPrompt })),
 			);
@@ -1976,7 +1835,14 @@ export function buildParams(
 			disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
 		const strictMode = !disableStrictTools && model.compat.supportsStrictMode !== false;
 		const emittedTools: Tool[] = [];
-		const tools = convertTools(context.tools, strictMode, model, undefined, emittedTools);
+		const tools = convertTools(
+			context.tools,
+			strictMode,
+			model,
+			undefined,
+			emittedTools,
+			hasResponsesVideoItems(messages),
+		);
 		params.tools = tools;
 		strictToolsApplied = tools.some(t => (t as { strict?: boolean }).strict === true);
 		if (toolNaming) {
@@ -2045,7 +1911,7 @@ export function buildParams(
 	}
 
 	applyOpenAIExtraBody(params, options?.extraBody);
-	applyOpenAIResponsesPromptCachePolicy(params, model, options, statefulCacheBaseline);
+	applyOpenAIResponsesPromptCachePolicy(params, model, options);
 
 	let trailingScaffoldingItems = 0;
 	if (options?.forceReasoningOff && model.compat.requiresReasoningOffJuiceInstruction) {
@@ -2087,6 +1953,7 @@ function applyResponsesStableEffort(
 		id => `${model.baseUrl ?? ""}\u0000${model.id}\u0000${id}`,
 		sessionId,
 		normalizeOpenAIPromptCacheKey(options?.parentSessionId),
+		options?.forkEffortControls,
 	);
 	params.reasoning = {
 		...reasoning,
@@ -2099,7 +1966,7 @@ function minimizedResponsesEffort(
 	model: Model<"openai-responses">,
 	options: OpenAIResponsesOptions | undefined,
 ): ResponsesStableEffort | undefined {
-	const lowest = options?.minimizeEffort ? model.thinking?.efforts[0] : undefined;
+	const lowest = options?.minimizeEffort ? minimumSupportedEffort(model) : undefined;
 	if (lowest === undefined) return undefined;
 	const wire = mapResponsesEffort(model, lowest);
 	return isResponsesStableEffort(wire) ? wire : undefined;
@@ -2183,12 +2050,22 @@ export function convertTools(
 		),
 	/** Filled with the source tool of each returned entry, index-aligned with the result. */
 	emittedTools?: Tool[],
+	includeVideoRead = false,
 ): OpenAITool[] {
 	const allowFreeform = supportsFreeformApplyPatch(model);
 	const rejectRootObjectUnion = model.compat.rejectRootObjectUnion;
 	const toolNaming = responsesToolNaming(model);
 	const out: OpenAITool[] = [];
+	let emittedVideoRead = false;
 	for (const tool of tools) {
+		if (tool.native?.type === "video_read") {
+			if (model.compat.supportsVideoRead === true && includeVideoRead && !emittedVideoRead) {
+				emittedVideoRead = true;
+				emittedTools?.push(tool);
+				out.push({ type: "video_read", execution: tool.native.execution });
+			}
+			continue;
+		}
 		if (tool.native?.type === "computer" && model.supportsComputerUse === true) {
 			emittedTools?.push(tool);
 			out.push({ type: "computer" });

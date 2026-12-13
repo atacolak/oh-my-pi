@@ -13,19 +13,24 @@
 import {
 	type Accessor,
 	computed,
+	createRoot,
+	effect,
 	type JSXNode,
 	nativeRendering,
 	type Signal,
 	signal,
 	type UiNode,
+	untrack,
 } from "@oh-my-pi/pi-tui";
 import type { ResizeScrollback, TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
-import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { DEFAULT_SPINNER_INTERVAL_MS, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import type { ScreenMode, SelectionMotion, TranscriptScroll } from "@oh-my-pi/pi-tui/term/backend";
 import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { setSymbolPreset } from "../../ui/theme/service";
+import { setTerminalSymbolPreset } from "../../ui/theme/service";
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { getKeybindings } from "../../config/keybindings/keybindings";
+import { configuredProviderIcon, PROVIDER_ICON_SIDE, ternLogo } from "../../config/provider-icons";
 import { Composer, ComposerChips } from "../../ui/composer";
 import {
 	DeferredCommand,
@@ -35,6 +40,8 @@ import {
 	HookWidgetsModel,
 	HudPills,
 	HudPillsModel,
+	JobLines,
+	JobLinesModel,
 	ModelCycleModel,
 	ModelCycleTrack,
 	PendingShellRuns,
@@ -46,6 +53,8 @@ import {
 	StatusHudModel,
 	SubagentHud,
 	SubagentHudModel,
+	Tangents,
+	TangentsModel,
 	TodoHud,
 	TodoHudModel,
 	Tray,
@@ -53,12 +62,42 @@ import {
 } from "../../ui/dock";
 import { actionKey, activeKeyStyle, formatTooltipKey } from "../../ui/keys/hints";
 import { holdSettle, type Shell, Shell as ShellClass, type TranscriptBlock, ViewList } from "../../ui/shell";
-import { type ComposerBarAction, type ComposerBarRoutes, composerFacts } from "../../ui/status/composer-facts";
+import {
+	type ComposerBarAction,
+	type ComposerBarRoutes,
+	composerFacts,
+	isComposerBarAction,
+} from "../../ui/status/composer-facts";
+import type { StatusContext } from "../../ui/status/facts";
 import { createStatusLine, shapePlacement } from "../../ui/status/status-line";
 import { composerShape, type StatusAttachment } from "../../ui/styles/composer/shapes";
 import { welcomeTip } from "../../ui/welcome/tips";
 import { Welcome, WelcomeModel } from "../../ui/welcome/welcome";
 import type { DockModels, StatusLineView } from "../types";
+
+/** Fullscreen transcript scroll actions and the scroll each asks for. */
+const TRANSCRIPT_SCROLL_KEYS: readonly (readonly [Keybinding, TranscriptScroll])[] = [
+	["app.transcript.pageUp", "page-up"],
+	["app.transcript.pageDown", "page-down"],
+	["app.transcript.halfPageUp", "half-up"],
+	["app.transcript.halfPageDown", "half-down"],
+	["app.transcript.previousPrompt", "previous-prompt"],
+	["app.transcript.nextPrompt", "next-prompt"],
+	["app.transcript.lineUp", "line-up"],
+	["app.transcript.lineDown", "line-down"],
+	["app.transcript.top", "start"],
+	["app.transcript.bottom", "end"],
+];
+
+const TRANSCRIPT_SELECTION_KEYS: readonly (readonly [Keybinding, SelectionMotion])[] = [
+	["app.transcript.selectLeft", "left"],
+	["app.transcript.selectRight", "right"],
+	["app.transcript.selectUp", "up"],
+	["app.transcript.selectDown", "down"],
+	["app.transcript.selectLineStart", "line-start"],
+	["app.transcript.selectLineEnd", "line-end"],
+	["app.transcript.clearSelection", "clear"],
+];
 
 /** How the frame starts. */
 export interface AppFrameOptions {
@@ -90,6 +129,15 @@ export interface AppFrameOptions {
 	};
 }
 
+/** What the live session adds to the bar ({@link AppFrame.setStatusLine}): its controls' routes and its own inputs. */
+interface LiveBar {
+	readonly actions: ComposerBarRoutes;
+	readonly effortLevels?: Accessor<readonly string[]>;
+	readonly rate?: Accessor<number | undefined>;
+	/** `composer.providerIcon`: lead the model name with the provider's configured icon. */
+	readonly providerIcon?: Accessor<boolean>;
+}
+
 /** How {@link AppFrame.start} starts the shell. */
 export interface AppFrameStartOptions {
 	/** The native surface's title (Tern). */
@@ -115,20 +163,35 @@ export class AppFrame {
 	welcomeBlock: TranscriptBlock | undefined;
 	/** A dialog shown in the composer's place (extension prompts, approvals); the composer while undefined. */
 	readonly editorArea: Signal<UiNode | undefined> = signal(undefined);
-	readonly #statusLine: Signal<StatusLineView | undefined> = signal(undefined);
-	#barRoutes: ReadonlyMap<string, (value?: string) => void> | undefined;
+	/** The line the drawn bar shows (its nodes read through it); undefined while no bar is drawn. */
+	#barLine: Signal<StatusLineView> | undefined;
+	/** The session's part of the bar; undefined while the bar is a startup prediction. */
+	readonly #barLive: Signal<LiveBar | undefined> = signal(undefined);
 	/** Shortest gap between terminal frames, ms (`1000 / tui.maxFps`). */
 	readonly frameInterval: Signal<number> = signal(16);
+	/** Milliseconds per terminal spinner frame (`tui.motion` / `tui.spinnerInterval`); 0 draws them still. */
+	readonly spinnerInterval: Signal<number> = signal(DEFAULT_SPINNER_INTERVAL_MS);
+	/** Decorative motion off in the terminal renderer (`tui.motion` reduced or none). */
+	readonly reduceMotion: Signal<boolean> = signal(false);
 	/** `tui.hyperlinks` as an override of the terminal's capability (`undefined` under `auto`). */
 	readonly hyperlinks: Signal<boolean | undefined> = signal(undefined);
 	/** `tui.textSizing`: sized headings where the terminal supports them. */
 	readonly textSizing: Signal<boolean> = signal(false);
+	/** `tui.screen`: where the terminal renderer draws the session. */
+	readonly screen: Signal<ScreenMode> = signal<ScreenMode>("inline");
+	readonly copyOnSelect: Signal<boolean> = signal(true);
+	readonly wheelLines: Signal<number> = signal(0);
+	readonly scrollbar: Signal<boolean> = signal(true);
+	readonly exitTranscript: Signal<boolean> = signal(true);
+	readonly fullscreenMouse: Signal<boolean> = signal(true);
 	readonly #shape: Signal<string>;
 	readonly #quiet: Signal<boolean>;
 	/** Tip rolls, latched when the frame is built so the tip stays put for the session. */
 	readonly #rolls: { readonly nag: number; readonly tip: number };
 
 	readonly #terminal: AppFrameOptions["terminal"];
+	/** The symbol preset follows the shell's renderer (from the first {@link start} on, for the frame's life). */
+	#followsNative = false;
 
 	constructor(options: AppFrameOptions) {
 		this.#terminal = options.terminal;
@@ -150,16 +213,39 @@ export class AppFrame {
 			symbol: key => currentTheme().symbols.symbol(key),
 		});
 		this.composer.addActionHandler((act, value) => {
-			const route = this.#barRoutes?.get(act);
-			if (!route) return false;
-			route(value);
+			if (!isComposerBarAction(act)) return false;
+			const routes = this.#barLive.peek()?.actions;
+			// The prediction's controls wait for the session's: the last click replays on releaseStartupInput.
+			if (routes) routes[act](value);
+			else this.#startupClick = { act, value };
 			return true;
+		});
+		// The fullscreen transcript's scroll keys go ahead of the editor's page keys (the completion
+		// popup keeps its paging; inline no transcript window takes them), and a submitted prompt
+		// brings the transcript back to its live end.
+		this.composer.addKeyHandler(key => {
+			if (key.kind === "release" || this.composer.completing()) return false;
+			if (this.screen.peek() !== "fullscreen" || !this.shell.host || this.shell.host.native) return false;
+			const bindings = getKeybindings();
+			if (bindings.matches(key, "tui.input.submit")) {
+				this.shell.scrollTranscript("end");
+				return false;
+			}
+			if (bindings.matches(key, "app.transcript.search")) return this.shell.host?.openSearch() ?? false;
+			if (bindings.matches(key, "app.transcript.copySelection")) return this.shell.host?.copySelection() ?? false;
+			const by = TRANSCRIPT_SCROLL_KEYS.find(([action]) => bindings.matches(key, action))?.[1];
+			if (by !== undefined) return this.shell.scrollTranscript(by);
+			const motion = TRANSCRIPT_SELECTION_KEYS.find(([action]) => bindings.matches(key, action))?.[1];
+			return motion !== undefined && (this.shell.host?.extendSelection(motion) ?? false);
 		});
 		this.welcome = new WelcomeModel(options.version, { intro: options.intro === true });
 		const todo = new TodoHudModel();
 		const status = new StatusHudModel(todo);
 		this.hud = {
 			status,
+			jobs: new JobLinesModel(() =>
+				status.current()?.kind === "working" ? "working" : status.occupied() ? "other" : "none",
+			),
 			todo,
 			subagents: new SubagentHudModel(),
 			queue: new QueueModel(),
@@ -169,6 +255,7 @@ export class AppFrame {
 			deferred: new DeferredCommandModel(),
 			pills: new HudPillsModel(),
 			tray: new TrayModel(),
+			tangents: new TangentsModel(),
 		};
 		this.#mountDock();
 		if (!options.quiet) this.showWelcome();
@@ -176,7 +263,8 @@ export class AppFrame {
 
 	/**
 	 * Start rendering on the process terminal, focus resting on the composer; `clearHistory`
-	 * clears the terminal's scrollback first (a fresh screen for the session).
+	 * erases the terminal's screen and scrollback with the first frame (a fresh screen for an
+	 * inline session).
 	 */
 	async start(options: AppFrameStartOptions): Promise<void> {
 		// Before the host starts: keys typed while it probes the terminal are delivered to the focused node.
@@ -192,13 +280,30 @@ export class AppFrame {
 				? {}
 				: { native: options.native ?? this.#terminal?.native }),
 			frameInterval: this.frameInterval,
+			spinnerInterval: this.spinnerInterval,
+			reduceMotion: this.reduceMotion,
 			hyperlinks: this.hyperlinks,
 			textSizing: this.textSizing,
+			screen: this.screen,
+			copyOnSelect: this.copyOnSelect,
+			wheelLines: this.wheelLines,
+			scrollbar: this.scrollbar,
+			exitTranscript: this.exitTranscript,
+			fullscreenMouse: this.fullscreenMouse,
 			...(this.#terminal?.clock ? { clock: this.#terminal.clock } : {}),
+			// A fresh screen is an inline concern: the fullscreen session leaves the shell's scrollback alone.
+			...(options.clearHistory && this.screen.peek() === "inline" ? { clear: true } : {}),
 		});
-		if (options.clearHistory) this.shell.host?.replayHistory();
-		// Tern draws omp's icons with its own Nerd Font: a native surface always uses those symbols.
-		if (this.shell.native()) await setSymbolPreset("nerd");
+		// Tern draws omp's icons with its own Nerd Font: a native surface uses those symbols whatever the
+		// setting (startup re-applying it must not undo that), and a fallback to rows hands the setting back.
+		if (this.#followsNative) return;
+		this.#followsNative = true;
+		createRoot(() =>
+			effect(() => {
+				const preset = this.shell.native() ? "nerd" : undefined;
+				untrack(() => void setTerminalSymbolPreset(preset));
+			}),
+		);
 	}
 
 	/** The composer shape (`composer.shape`, or an extension's). */
@@ -212,25 +317,50 @@ export class AppFrame {
 		this.composer.setImeSafeCursor(enabled);
 	}
 
-	/** Draw the bar. A startup prediction has no session routes, so it advertises no click actions. */
-	setStatusLine(
-		statusLine: StatusLineView | undefined,
-		live: { readonly actions: ComposerBarRoutes; readonly rate?: Accessor<number | undefined> } | null,
-	): void {
-		this.#barRoutes = statusLine && live ? new Map(Object.entries(live.actions)) : undefined;
-		this.#statusLine.set(statusLine);
+	/** `tui.resizeScrollback` changed: resizes that settle from now on follow `mode` (start takes the initial one). */
+	setResizeScrollback(mode: ResizeScrollback): void {
+		this.shell.host?.driver.setResizeScrollback(mode);
+	}
+
+	/**
+	 * Draw the bar. A startup prediction (`live` null) draws the same controls as the live bar; its clicks
+	 * wait for the session (see {@link releaseStartupInput}). A line replacing a drawn one (the session's
+	 * taking over the prediction) keeps the bar's nodes, so Tern doesn't replay their entrances.
+	 */
+	setStatusLine(statusLine: StatusLineView | undefined, live: LiveBar | null): void {
+		this.#barLive.set(live ?? undefined);
 		if (!statusLine) {
+			this.#barLine = undefined;
 			this.composer.setStatus(undefined);
 			this.composer.setSlots({});
 			return;
 		}
+		if (this.#barLine) {
+			this.#barLine.set(statusLine);
+			return;
+		}
+		const shown = (this.#barLine = signal(statusLine));
+		const view: StatusLineView = { settings: () => shown().settings(), facts: () => shown().facts() };
 		const placement = computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
-		const line = createStatusLine({ settings: statusLine.settings, facts: statusLine.facts, placement });
+		const line = createStatusLine({ settings: view.settings, facts: view.facts, placement });
 		this.composer.setStatus(line.chrome.composerStatus);
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
-		const click = (action: ComposerBarAction) => (live ? { click: action } : undefined);
-		const facts = composerFacts({ settings: statusLine.settings, facts: statusLine.facts, click });
+		const facts = composerFacts({ settings: view.settings, facts: view.facts });
+		const effortLevels = computed(() => this.#barLive()?.effortLevels?.());
+		// Facts change every token; the chip rebuilds only when the mark itself does.
+		const providerIcon = computed(
+			(): { provider: string; icon?: string; blob?: string } | undefined => {
+				const provider = view.facts().model?.provider;
+				if (!this.#barLive()?.providerIcon?.() || !provider) return undefined;
+				const logo = ternLogo(provider);
+				const mark = configuredProviderIcon(provider) ?? (logo ? { icon: logo } : undefined);
+				return mark && { provider, ...mark };
+			},
+			{
+				equals: (a, b) => a?.provider === b?.provider && a?.blob === b?.blob && a?.icon === b?.icon,
+			},
+		);
 		this.composer.setSlots({
 			context: facts.context,
 			chips: (
@@ -240,7 +370,9 @@ export class AppFrame {
 				/>
 			),
 			// The model chip. With `statusLine.compactThinkingLevel` the effort ring stands in for its icon
-			// (it keeps its own tooltip and click); otherwise the level gets a chip of its own.
+			// (it keeps its own tooltip and click); otherwise the level gets a chip of its own. With
+			// `composer.providerIcon`, the provider's icon (its configured one, else Tern's logo, else none) takes
+			// the model glyph's place.
 			model: (
 				<row
 					key="model"
@@ -248,46 +380,64 @@ export class AppFrame {
 					align="center"
 					gap="xs"
 					tone={facts.modelTone}
-					title={live ? () => keyedTitle("Switch model", "app.model.selectTemporary") : undefined}
-					actions={click("status.model")}
+					title={() => keyedTitle("Switch model", "app.model.selectTemporary")}
+					actions={{ click: "status.model" }}
 				>
 					{() => {
 						const level = facts.effort();
-						return level !== undefined && statusLine.settings().compactThinkingLevel ? (
+						return level !== undefined && view.settings().compactThinkingLevel ? (
 							<effort
 								key="effort"
 								level={level}
+								levels={effortLevels()}
 								role="omp.composer.model.effort"
 								title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
-								actions={click("thinking.cycle")}
+								actions={{ click: "thinking.cycle" }}
 							/>
-						) : (
+						) : this.#barLive()?.providerIcon?.() ? undefined : (
 							<icon key="icon" name="model" />
 						);
 					}}
+					{() => {
+						const mark = providerIcon();
+						if (!mark) return undefined;
+						return mark.blob ? (
+							<image
+								key="provider"
+								role="omp.composer.model.provider"
+								blob={mark.blob}
+								alt={mark.provider}
+								w={PROVIDER_ICON_SIDE}
+								h={PROVIDER_ICON_SIDE}
+								max={{ w: "2ch", h: "1lines" }}
+							/>
+						) : (
+							<icon key="provider" name={mark.icon ?? "model"} />
+						);
+					}}
 					<text key="name" spans={facts.model} wrap="none" />
-					{live && <icon key="chev" name="chev" />}
+					<icon key="chev" name="chev" />
 				</row>
 			),
 			effort: () => {
 				const level = facts.effort();
-				if (level === undefined || statusLine.settings().compactThinkingLevel) return undefined;
+				if (level === undefined || view.settings().compactThinkingLevel) return undefined;
 				return (
 					<row
 						key="effort"
 						role="omp.composer.effort"
 						align="center"
 						gap="xs"
-						title={keyedTitle("Thinking effort", "app.thinking.cycle")}
-						actions={click("thinking.cycle")}
+						title={keyedTitle(`Thinking effort: ${level}`, "app.thinking.cycle")}
+						actions={{ click: "thinking.cycle" }}
 					>
-						<effort key="glyph" level={level} />
-						<text key="level" text={level} wrap="none" />
+						<effort key="glyph" level={level} levels={effortLevels()} />
+						{level !== "persistent" && <text key="level" text={level} wrap="none" />}
 					</row>
 				);
 			},
 			rate: () => {
-				const value = live?.rate?.();
+				const value = this.#barLive()?.rate?.();
 				return value === undefined ? undefined : (
 					<rate key="rate" role="omp.composer.rate" value={value} unit="tok/s" title="Generation rate" />
 				);
@@ -307,7 +457,7 @@ export class AppFrame {
 						tone={state === "recording" ? "error" : busy ? "pending" : undefined}
 						title={DICTATION_TITLES[state]}
 						// A start stays cancellable: the model can take a while to load on first use.
-						actions={state === "transcribing" ? undefined : click("dictation.toggle")}
+						actions={state === "transcribing" ? undefined : { click: "dictation.toggle" }}
 					>
 						{busy ? (
 							<spinner
@@ -351,18 +501,32 @@ export class AppFrame {
 	readonly dictation: Signal<DictationState | undefined> = signal(undefined);
 	/** The microphone's loudness while dictation records, as the wave meter's value (0–1, in its steps). */
 	readonly dictationLevel: Signal<number> = signal(0);
-	/** The prepaint's emergency key handler, held from adoption until the mode's own keys exist. */
-	#startupKeys: (() => void) | undefined;
+	/** The context the bar's startup prediction shows; undefined without one, or once a session's line took over. */
+	get predictedContext(): StatusContext | undefined {
+		return this.#barLive.peek() ? undefined : this.#barLine?.peek().facts().context;
+	}
 
-	/** Keep the prepaint's emergency keys (Ctrl+C / Ctrl+D exit) until {@link releaseStartupKeys}. */
-	holdStartupKeys(release: () => void): void {
+	/** The prepaint's emergency key handler, held from adoption until the mode's own keys exist. */
+	#startupKeys: ((replay?: boolean) => void) | undefined;
+	/** The last bar control clicked while the bar was a startup prediction. */
+	#startupClick: { readonly act: ComposerBarAction; readonly value: string | undefined } | undefined;
+
+	/** Keep the prepaint's emergency keys (Ctrl+C / Ctrl+D exit) until {@link releaseStartupInput}. */
+	holdStartupKeys(release: (replay?: boolean) => void): void {
 		this.#startupKeys = release;
 	}
 
-	/** Drop the prepaint's emergency keys (the interactive mode's key handlers took over). */
-	releaseStartupKeys(): void {
-		this.#startupKeys?.();
+	/**
+	 * Drop the prepaint key handler. With `replay` (only an initialized input pipeline asks), its buffered
+	 * paste and keys go to the composer, then the last click on the predicted bar goes to the session's route.
+	 */
+	releaseStartupInput(options?: { replay: boolean }): void {
+		const release = this.#startupKeys;
+		const click = this.#startupClick;
 		this.#startupKeys = undefined;
+		this.#startupClick = undefined;
+		release?.(options?.replay);
+		if (click && options?.replay) this.#barLive.peek()?.actions[click.act](click.value);
 	}
 	#statusPreview: ((attachment: StatusAttachment | undefined) => UiNode) | undefined;
 
@@ -447,6 +611,7 @@ export class AppFrame {
 		dock.slot("deferredCommand").set(() => <DeferredCommand model={hud.deferred} />);
 		dock.slot("progress").set(() => <ProgressHud model={hud.progress} />);
 		dock.slot("status").set(() => <StatusHud model={hud.status} />);
+		dock.slot("jobs").set(() => <JobLines model={hud.jobs} />);
 		dock
 			.slot("attachments")
 			.set(() => (this.shell.native() ? undefined : <ComposerChips composer={this.composer} />));
@@ -455,7 +620,7 @@ export class AppFrame {
 			.set(() => (
 				<EditorGap
 					widgets={hud.widgets}
-					statusOccupied={hud.status.occupied}
+					statusOccupied={() => hud.status.occupied() || hud.jobs.visible().length > 0}
 					band={() => composerShape(this.#shape()).id === "band"}
 				/>
 			));
@@ -472,6 +637,7 @@ export class AppFrame {
 		));
 		dock.slot("pills").set(() => <HudPills model={hud.pills} />);
 		dock.slot("tray").set(() => <Tray model={hud.tray} />);
+		dock.slot("tangents").set(() => <Tangents model={hud.tangents} />);
 	}
 }
 

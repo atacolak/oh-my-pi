@@ -13,7 +13,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../thinking/levels";
+import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils";
@@ -64,6 +64,52 @@ export function getModelPreset(settings: Settings, name: string): PresetLookup {
 	if (!owned) return { kind: "missing" };
 	const parsed = parseModelPreset(owned.entry);
 	return typeof parsed === "string" ? { kind: "invalid", reason: parsed } : { kind: "found", preset: parsed };
+}
+
+/**
+ * Preset `name` for this process only. `--preset` seeds the runtime
+ * `modelRoles` and `defaultThinkingLevel` before a session resolves its models,
+ * writes nothing to config, and leaves the per-role flags to layer on top.
+ * The roles replace the whole record, as a switch does. A preset a project
+ * config owns routes the run but is marked untrusted, so its roles never
+ * widen the operator's model grants.
+ */
+export function applyModelPresetOverrides(
+	settings: Settings,
+	name: string,
+):
+	| { kind: "applied"; defaultThinkingLevel: ModelPreset["defaultThinkingLevel"] }
+	| Exclude<PresetLookup, { kind: "found" }> {
+	const owned = settings.getOwnedModelPreset(name);
+	if (!owned) return { kind: "missing" };
+	const preset = parseModelPreset(owned.entry);
+	if (typeof preset === "string") return { kind: "invalid", reason: preset };
+	// `null` tombstones hide roles from lower layers. The preset's record wins whole.
+	const roles: Record<string, string | null> = {};
+	for (const role of Object.keys(settings.getModelRoles())) {
+		if (!Object.hasOwn(preset.modelRoles, role)) roles[role] = null;
+	}
+	Object.assign(roles, preset.modelRoles);
+	settings.overrideModelRolesWhole(roles, { untrusted: owned.source === "project" });
+	if (preset.defaultThinkingLevel !== undefined) {
+		cfgDefaultThinkingLevel.override(settings, preset.defaultThinkingLevel);
+	}
+	return { kind: "applied", defaultThinkingLevel: preset.defaultThinkingLevel };
+}
+
+/**
+ * Launch-side seeding for `--preset`: the preset's `defaultThinkingLevel`
+ * outranks the model's own default, matching `/modelpreset switch`, but an
+ * explicit `--thinking` or selector level still wins, and a restored session
+ * keeps the effort it saved.
+ */
+export function applyPresetLaunchThinkingLevel(
+	session: Pick<AgentSession, "setThinkingLevel">,
+	presetLevel: ConfiguredThinkingLevel | undefined,
+	explicitLevel: ConfiguredThinkingLevel | undefined,
+): void {
+	if (presetLevel === undefined || explicitLevel !== undefined || presetLevel === ThinkingLevel.Inherit) return;
+	session.setThinkingLevel(presetLevel);
 }
 
 /** Saved preset names, sorted; names a `--config`/runtime `null` tombstone hides are left out. */
@@ -155,11 +201,14 @@ const SOURCE_LABELS: Record<SettingProvenance, string> = {
 	default: "default",
 };
 
-/** Status line after saving `name`, naming the higher layer whose same-name preset still wins, if any. */
-export function modelPresetSavedMessage(settings: Settings, name: string): string {
+/** Distinguish a routine save from one that won't take effect because a higher layer still wins. */
+export function modelPresetSaveOutcome(settings: Settings, name: string): { message: string; shadowed: boolean } {
 	const owner = modelPresetShadowOwner(settings, name);
-	if (owner === undefined) return `Saved model preset "${name}"`;
-	return `Saved model preset "${name}" to the global config, but the ${SOURCE_LABELS[owner]} still defines a preset of the same name, which takes precedence`;
+	if (owner === undefined) return { message: `Saved model preset "${name}"`, shadowed: false };
+	return {
+		message: `Saved model preset "${name}" to the global config, but the ${SOURCE_LABELS[owner]} still defines a preset of the same name, which takes precedence`,
+		shadowed: true,
+	};
 }
 
 /** Serialize default-role mutations with the model hub's assign/unassign paths. */
@@ -258,7 +307,9 @@ function resolvePresetDefault(
 		preset.defaultThinkingLevel ?? parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(options.settings));
 	if (!roleValue) {
 		const model = pickAutomaticDefault(session, candidates);
-		return model ? { model, thinkingLevel: fallbackLevel } : "no model with configured credentials is available";
+		return model
+			? { model, thinkingLevel: automaticThinkingLevel(model, fallbackLevel) }
+			: "no model with configured credentials is available";
 	}
 	const resolved = resolveModelRoleValue(roleValue, candidates, options);
 	if (!resolved.model) return `default model \`${roleValue}\` is not available`;
@@ -267,7 +318,9 @@ function resolvePresetDefault(
 	}
 	return {
 		model: resolved.model,
-		thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : fallbackLevel,
+		thinkingLevel: resolved.explicitThinkingLevel
+			? resolved.thinkingLevel
+			: automaticThinkingLevel(resolved.model, fallbackLevel),
 	};
 }
 

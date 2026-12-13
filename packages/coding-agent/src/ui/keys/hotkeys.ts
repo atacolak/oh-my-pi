@@ -6,7 +6,7 @@
 import type { Keybinding } from "../../config/keybindings/app-keybindings";
 import { canonicalKeyId } from "../../config/keybindings/key-id";
 import type { KeybindingsManager } from "../../config/keybindings/keybindings";
-import { keyHintPlatform } from "./format";
+import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { formatKeyHint, formatKeyHints } from "./hints";
 
 /** One piece of a shortcut cell: key alternatives (ids like `ctrl+r`; none: unbound), a typed token (`#<number>`), or prose. */
@@ -87,6 +87,16 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				...exitRows,
 				{ keys: [act("app.suspend")], action: "Suspend to background" },
 				{ keys: [act("app.display.reset")], action: "Reset terminal display" },
+				{
+					keys: [act("app.transcript.pageUp"), { text: " / " }, act("app.transcript.pageDown")],
+					action: "Scroll the transcript a page (fullscreen screen)",
+				},
+				{
+					keys: [act("app.transcript.top"), { text: " / " }, act("app.transcript.bottom")],
+					action: "Transcript start / end and follow (fullscreen screen)",
+				},
+				{ keys: [act("app.transcript.search")], action: "Find text in the fullscreen transcript" },
+				{ keys: [act("app.transcript.copySelection")], action: "Copy selected fullscreen transcript text" },
 				{ keys: [act("app.thinking.cycle")], action: "Cycle thinking level" },
 				{ keys: [act("app.model.cycleForward")], action: "Cycle role models (slow/default/smol)" },
 				{ keys: [act("app.model.cycleBackward")], action: "Cycle role models (backward)" },
@@ -106,7 +116,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.thinking.toggle")], action: "Toggle thinking block visibility" },
 				{ keys: [act("app.editor.external")], action: "Edit message in external editor" },
 				{ keys: [act("app.local.open")], action: "Open a local:// file in external editor" },
-				{ keys: [act("app.retry")], action: "Retry last failed assistant turn" },
+				{ keys: [act("app.retry")], action: "Retry last failed turn, or abort and retry the request in flight" },
 				{ keys: [act("app.clipboard.pasteImage")], action: "Paste image or text from clipboard" },
 				{
 					keys: pushToTalk ? [{ text: "Hold " }, act("app.stt.pushToTalk")] : [act("app.stt.pushToTalk")],

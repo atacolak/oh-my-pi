@@ -13,7 +13,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/anthropic-state";
 import { isFireworksFastModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getSupportedEfforts, minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger } from "@oh-my-pi/pi-utils";
 import { classifyDifficulty } from "../auto-thinking/classifier";
@@ -25,11 +25,19 @@ import {
 	findScopedModelIndex,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	pickDefaultAvailableModel,
 	type ResolvedModelRoleValue,
 	resolveImplicitDefaultRole,
 	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
+import {
+	type FastServiceTier,
+	MODEL_SPEED_TIERS,
+	type ModelSpeed,
+	serviceTierSettingToTier,
+	supportedModelSpeeds,
+} from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { containsMagicKeyword } from "./magic-keywords";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
@@ -39,10 +47,13 @@ import {
 	automaticThinkingLevel,
 	clampAutoThinkingEffort,
 	clampThinkingLevelToCeiling,
+	effortCeilingFor,
 	modelSupportsEffortCeiling,
 	resolveProvisionalAutoLevel,
 	resolveThinkingLevelForModel,
 	shouldDisableReasoning,
+	takesPerMessageEffort,
+	type ThinkingLevelCeiling,
 	toReasoningEffort,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -56,21 +67,6 @@ import type { SessionManager } from "./session-manager";
 
 import { cfgDefaultThinkingLevel, cfgProvidersFireworksTier, cfgTiers } from "./settings";
 import { cfgDisabledProviders, cfgEnabledModels } from "../config/model-settings";
-
-/**
- * Whether `model` takes effort per message, so changing it mid-conversation keeps the cached prefix:
- * Anthropic per-message `output_config`, or OpenAI `configuration_update` items (standard reasoning mode only).
- */
-function takesPerMessageEffort(model: Model): boolean {
-	const { compat } = model;
-	if (compat === undefined) return false;
-	if ("supportsPerMessageEffort" in compat && compat.supportsPerMessageEffort === true) return true;
-	return (
-		"supportsConfigurationUpdate" in compat &&
-		compat.supportsConfigurationUpdate === true &&
-		model.reasoningMode !== "pro"
-	);
-}
 
 /**
  * Role-model cycle in `roleOrder` for a session running `currentModel` whose
@@ -156,7 +152,6 @@ export interface ModelControlsHost {
 	magicKeywordEnabled(keyword: MagicKeywordId): boolean;
 	emit(event: AgentSessionEvent): void;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 }
 
 /** Owns model selection, thinking effort, role cycling, and service tiers. */
@@ -165,7 +160,7 @@ export class ModelControls {
 	#scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	#thinkingLevel: ThinkingLevel | undefined;
 	/** Hard per-session effort ceiling (e.g. a task spawn's `task.maxEffort` cap); recovery paths re-clamp to it. */
-	readonly #thinkingLevelCeiling: Effort | undefined;
+	readonly #thinkingLevelCeiling: ThinkingLevelCeiling | undefined;
 	#autoThinking = false;
 	#autoResolvedLevel: Effort | undefined;
 	#serviceTierByFamily: ServiceTierByFamily;
@@ -177,7 +172,7 @@ export class ModelControls {
 		options: {
 			scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 			thinkingLevel?: ConfiguredThinkingLevel;
-			thinkingLevelCeiling?: Effort;
+			thinkingLevelCeiling?: ThinkingLevelCeiling;
 			serviceTierByFamily?: ServiceTierByFamily;
 		},
 	) {
@@ -185,22 +180,7 @@ export class ModelControls {
 		this.#scopedModels = options.scopedModels ?? [];
 		this.#serviceTierByFamily = options.serviceTierByFamily ?? {};
 		this.#thinkingLevelCeiling = options.thinkingLevelCeiling;
-		if (options.thinkingLevel === AUTO_THINKING) {
-			// Keep auto pending until the first turn while exposing a valid wire effort.
-			this.#autoThinking = true;
-			this.#thinkingLevel = clampThinkingLevelToCeiling(
-				this.#model,
-				resolveProvisionalAutoLevel(this.#model),
-				this.#thinkingLevelCeiling,
-			);
-		} else {
-			this.#thinkingLevel = clampThinkingLevelToCeiling(
-				this.#model,
-				options.thinkingLevel,
-				this.#thinkingLevelCeiling,
-			);
-		}
-		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
+		this.restoreThinkingLevel(options.thinkingLevel);
 	}
 
 	get #model(): Model | undefined {
@@ -212,9 +192,9 @@ export class ModelControls {
 		return this.#thinkingLevel;
 	}
 
-	/** Hard per-session effort ceiling every thinking-level change is clamped to. */
-	get thinkingLevelCeiling(): Effort | undefined {
-		return this.#thinkingLevelCeiling;
+	/** Hard per-session effort ceiling on `model`; every thinking-level change is clamped to the active model's. */
+	thinkingLevelCeilingFor(model: Model | undefined): Effort | undefined {
+		return effortCeilingFor(this.#thinkingLevelCeiling, model);
 	}
 
 	/** Configured selector, preserving `auto` while classification is active. */
@@ -263,11 +243,11 @@ export class ModelControls {
 				? clampThinkingLevelToCeiling(
 						this.#model,
 						resolveProvisionalAutoLevel(this.#model),
-						this.#thinkingLevelCeiling,
+						this.thinkingLevelCeilingFor(this.#model),
 					)
 				: resolveThinkingLevelForModel(
 						this.#model,
-						clampThinkingLevelToCeiling(this.#model, level, this.#thinkingLevelCeiling),
+						clampThinkingLevelToCeiling(this.#model, level, this.thinkingLevelCeilingFor(this.#model)),
 					);
 		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
 	}
@@ -394,15 +374,11 @@ export class ModelControls {
 		const offline = cfgOffline.get(settings);
 		const provider = this.#model?.provider;
 		const disabled = disabledProviderIds(settings);
-		const ceiling = this.#thinkingLevelCeiling;
-		const models = modelRegistry
-			.getAvailable()
-			.filter(
-				model =>
-					!disabled.has(model.provider) &&
-					(!offline || model.provider === provider) &&
-					(ceiling === undefined || modelSupportsEffortCeiling(model, ceiling)),
-			);
+		const models = modelRegistry.getAvailable().filter(model => {
+			if (disabled.has(model.provider) || (offline && model.provider !== provider)) return false;
+			const ceiling = this.thinkingLevelCeilingFor(model);
+			return ceiling === undefined || modelSupportsEffortCeiling(model, ceiling);
+		});
 		const lookup = { getAvailable: () => models };
 		let refused: unknown;
 		for (const pattern of change.patterns) {
@@ -583,6 +559,45 @@ export class ModelControls {
 		return filterAvailableModelsByEnabledPatterns(all, patterns, this.#host.settings, roleLookup);
 	}
 
+	/**
+	 * Adopt a default model when the session has none: the configured `default`
+	 * role resolved within the `enabledModels` scope, else the first credentialed
+	 * available model — preferring `preferredProvider`'s models so a fresh sign-in
+	 * lands on the provider just authenticated rather than an ambient one (an
+	 * `amazon-bedrock`/`google-vertex` transport self-resolving stray credentials,
+	 * issue #9967). No-op when a model is already selected or nothing usable is
+	 * available. Applies session-only (never persists).
+	 */
+	async adoptDefaultModel(preferredProvider?: string): Promise<Model | undefined> {
+		if (this.#model) return undefined;
+		const candidates = this.getAvailableModels();
+		const role = resolveModelRoleValue(this.#host.settings.getModelRole("default"), candidates, {
+			settings: this.#host.settings,
+			matchPreferences: getModelMatchPreferences(this.#host.settings),
+		});
+		const preferred = preferredProvider
+			? candidates.filter(candidate => candidate.provider === preferredProvider)
+			: [];
+		const pool = preferred.length > 0 ? preferred : candidates;
+		const pick =
+			role.model ??
+			pickDefaultAvailableModel(
+				pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
+				provider => this.#host.modelRegistry.hasConcreteAuth(provider),
+			);
+		if (!pick) return undefined;
+		try {
+			await this.setModel(pick, "default");
+			if (role.model && role.explicitThinkingLevel && role.thinkingLevel !== undefined) {
+				this.setThinkingLevel(role.thinkingLevel);
+			}
+			return pick;
+		} catch (error) {
+			logger.warn("Default model adoption failed after sign-in", { error: String(error) });
+			return undefined;
+		}
+	}
+
 	// =========================================================================
 	// Thinking Level Management
 	// =========================================================================
@@ -603,7 +618,7 @@ export class ModelControls {
 			const provisional = clampThinkingLevelToCeiling(
 				this.#model,
 				resolveProvisionalAutoLevel(this.#model),
-				this.#thinkingLevelCeiling,
+				this.thinkingLevelCeilingFor(this.#model),
 			);
 			const wasAuto = this.#autoThinking;
 			const previousLevel = this.#thinkingLevel;
@@ -629,7 +644,7 @@ export class ModelControls {
 		this.#autoThinking = false;
 		this.#autoResolvedLevel = undefined;
 		const model = this.#model;
-		const ceiling = this.#thinkingLevelCeiling;
+		const ceiling = this.thinkingLevelCeilingFor(model);
 		const resolved = resolveThinkingLevelForModel(model, clampThinkingLevelToCeiling(model, level, ceiling));
 		const effectiveLevel =
 			resolved === ThinkingLevel.Off ? resolved : clampThinkingLevelToCeiling(model, resolved, ceiling);
@@ -667,7 +682,7 @@ export class ModelControls {
 	getAvailableEffortSelectors(): ConfiguredThinkingLevel[] {
 		if (!this.#model?.reasoning) return [];
 		const efforts = this.getAvailableThinkingLevels();
-		const ceiling = this.#thinkingLevelCeiling;
+		const ceiling = this.thinkingLevelCeilingFor(this.#model);
 		const selectable =
 			ceiling === undefined
 				? efforts
@@ -676,7 +691,7 @@ export class ModelControls {
 	}
 
 	/**
-	 * Cycle to next thinking level: off → auto → minimal..max → off.
+	 * Cycle through off, auto, and the model's explicit selectors.
 	 * @returns New selector, or undefined if model doesn't support thinking
 	 */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined {
@@ -710,7 +725,7 @@ export class ModelControls {
 		// Models with reasoning but no controllable effort surface (devin-agent
 		// Cascade routes effort via sibling model ids, not a wire param) have
 		// nothing to pick — skip classification rather than discard its result.
-		if (getSupportedEfforts(model).length === 0) return;
+		if (minimumSupportedEffort(model) === undefined) return;
 
 		let resolved: Effort | undefined;
 		if (this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink")) {
@@ -760,7 +775,7 @@ export class ModelControls {
 		const effort = clampThinkingLevelToCeiling(
 			model,
 			resolved ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
-			this.#thinkingLevelCeiling,
+			this.thinkingLevelCeilingFor(model),
 		);
 		if (effort === undefined) return;
 		this.#resolveAutoThinkingLevel(effort);
@@ -779,7 +794,7 @@ export class ModelControls {
 		if (!this.#host.magicKeywordEnabled("chillax") || !containsMagicKeyword(promptText, "chillax")) return false;
 		const model = this.#model;
 		if (!model?.reasoning || !takesPerMessageEffort(model)) return false;
-		const floor = getSupportedEfforts(model)[0];
+		const floor = minimumSupportedEffort(model);
 		if (floor === undefined) return false;
 		if (this.#autoThinking) {
 			this.#resolveAutoThinkingLevel(floor);
@@ -822,11 +837,9 @@ export class ModelControls {
 	}
 
 	/**
-	 * True when the currently selected model's family is set to a fast tier —
-	 * `priority`, or `ultrafast` on the OpenAI family — the `/fast` on/off state
-	 * for the active model. Returns false when no model is selected or the
-	 * model exposes no service-tier family (e.g. Fireworks, which has its own
-	 * Providers › Fireworks Tier toggle).
+	 * True when the active model's family has selected `priority` or `ultrafast`.
+	 * Returns false when there is no model or service-tier family, e.g. Fireworks
+	 * (which has its own Providers › Fireworks Tier toggle).
 	 *
 	 * For "is a fast tier actually applied to the next request?" use
 	 * {@link isFastModeActive} instead.
@@ -837,7 +850,7 @@ export class ModelControls {
 		return tier === "priority" || tier === "ultrafast";
 	}
 
-	/** True when the active model's OpenAI family is set to `ultrafast` (`/fast ultra`). */
+	/** True when the active model's OpenAI family is set to `ultrafast`. */
 	isUltrafastModeEnabled(): boolean {
 		const model = this.#model;
 		return (
@@ -856,7 +869,7 @@ export class ModelControls {
 	 */
 	isFastModeActive(): boolean {
 		const model = this.#model;
-		if (!model || !this.#realizesFastTier(model, this.#serviceTierByFamily)) return false;
+		if (!model || !this.#realizedFastTier(model, this.#serviceTierByFamily)) return false;
 		const family = serviceTierFamily(model);
 		if (family && this.#withheldTierFamilies.has(family)) return false;
 		return (
@@ -865,17 +878,17 @@ export class ModelControls {
 	}
 
 	/**
-	 * Whether a fresh session started on `model` would realize a fast tier from
-	 * the configured `tier.*` settings, ignoring this session's `/fast` toggles.
-	 * Feeds the next launch's startup status prepaint.
+	 * The fast tier a fresh session on `model` would realize from `tier.*` settings,
+	 * ignoring live session toggles. Feeds the next launch's startup status prepaint.
 	 */
-	isFastModeConfiguredFor(model: Model): boolean {
-		return this.#realizesFastTier(model, cfgTiers.get(this.#host.settings));
+	configuredFastTier(model: Model): FastServiceTier | undefined {
+		return this.#realizedFastTier(model, cfgTiers.get(this.#host.settings));
 	}
 
-	#realizesFastTier(model: Model, tiers: ServiceTierByFamily): boolean {
+	#realizedFastTier(model: Model, tiers: ServiceTierByFamily): FastServiceTier | undefined {
 		const tier = serviceTierForModel(this.#host.settings, model, tiers);
-		return tier === "ultrafast" ? shouldSendServiceTier(tier, model) : realizesPriorityServiceTier(tier, model);
+		if (tier === "ultrafast") return shouldSendServiceTier(tier, model) ? tier : undefined;
+		return realizesPriorityServiceTier(tier, model) ? "priority" : undefined;
 	}
 
 	/**
@@ -941,8 +954,8 @@ export class ModelControls {
 	}
 
 	/**
-	 * `/fast on|off` targets the family of the currently selected model: it sets
-	 * (or clears) that family's `priority` tier. `off` also clears `ultrafast`.
+	 * Sets the active model family's tier to `priority`, or clears its fast tier
+	 * (`priority` or `ultrafast`) when disabling.
 	 * Returns `false` when the model has no service-tier family, or when it is an
 	 * OpenAI-family model that cannot take `priority` (a Codex model whose
 	 * discovered tier list omits it), so callers can report that fast mode is
@@ -951,27 +964,13 @@ export class ModelControls {
 	setFastMode(enabled: boolean): boolean {
 		const model = this.#model;
 		const family = model ? serviceTierFamily(model) : undefined;
-		if (!model || !family) {
-			this.#host.emitNotice(
-				"info",
-				"The current model has no service-tier control for /fast to toggle.",
-				"priority",
-			);
-			return false;
-		}
+		if (!model || !family) return false;
 		if (!enabled) {
 			const tier = this.#serviceTierByFamily[family];
 			if (tier === "priority" || tier === "ultrafast") this.setServiceTierFamily(family, undefined);
 			return true;
 		}
-		if (family === "openai" && !shouldSendServiceTier("priority", model)) {
-			this.#host.emitNotice(
-				"info",
-				"The current model does not offer the priority (Fast) service tier.",
-				"priority",
-			);
-			return false;
-		}
+		if (family === "openai" && !shouldSendServiceTier("priority", model)) return false;
 		if (family === "anthropic" && this.#serviceTierByFamily.anthropic === "priority") {
 			clearAnthropicFastModeFallback(this.#host.providerSessionState);
 		}
@@ -981,9 +980,10 @@ export class ModelControls {
 	}
 
 	/**
-	 * `/fast ultra` sets the OpenAI family to `ultrafast`. Enabling requires the
-	 * active model to realize it (first-party OpenAI, or a Codex model whose
-	 * discovery advertises the tier); otherwise the tier is left unchanged and
+	 * Sets the OpenAI family to `ultrafast`. Enabling requires the active model
+	 * to realize the tier (first-party OpenAI, or a Codex model whose discovery
+	 * advertises it) or at least the `priority` fallback the selection resolves
+	 * to on a model without Ultrafast; otherwise the tier is left unchanged and
 	 * `false` is returned. Disabling clears only an `ultrafast` selection.
 	 */
 	setUltrafastMode(enabled: boolean): boolean {
@@ -992,12 +992,25 @@ export class ModelControls {
 			if (this.#serviceTierByFamily.openai === "ultrafast") this.setServiceTierFamily("openai", undefined);
 			return true;
 		}
-		if (!model || serviceTierFamily(model) !== "openai" || !shouldSendServiceTier("ultrafast", model)) {
-			this.#host.emitNotice("info", "The current model does not offer the Ultrafast service tier.", "priority");
-			return false;
-		}
-		this.#rearmServiceTier(model, "ultrafast");
+		if (!model || serviceTierFamily(model) !== "openai") return false;
+		const realizesUltrafast = shouldSendServiceTier("ultrafast", model);
+		if (!realizesUltrafast && !realizesPriorityServiceTier("priority", model)) return false;
+		this.#rearmServiceTier(model, realizesUltrafast ? "ultrafast" : "priority");
 		this.setServiceTierFamily("openai", "ultrafast");
+		return true;
+	}
+
+	/**
+	 * Set the active model family's tier from a `:<speed>` suffix (`/model opus:fast`); `std` clears it.
+	 * Returns false, leaving tiers unchanged, when the model cannot run the speed.
+	 */
+	setModelSpeed(speed: ModelSpeed): boolean {
+		const model = this.#model;
+		const family = model ? serviceTierFamily(model) : undefined;
+		if (!model || !family || !supportedModelSpeeds(model).includes(speed)) return false;
+		if (speed === "fast") return this.setFastMode(true);
+		if (speed === "ultrafast") return this.setUltrafastMode(true);
+		this.setServiceTierFamily(family, serviceTierSettingToTier(MODEL_SPEED_TIERS[speed]));
 		return true;
 	}
 

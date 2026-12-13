@@ -18,7 +18,8 @@ import { $env } from "@oh-my-pi/pi-utils";
 import { buildModel } from "../src/build";
 import { isExcludedModel, isRetiredProvider } from "../src/compat/behavior";
 import { collapseVariants } from "../src/compat/collapse";
-import { providerEntries, providerEntry, seedModels } from "../src/compat/providers";
+import { isKimiCodeEndpoint } from "../src/compat/kimi-code";
+import { providerBaseUrl, providerEntries, providerEntry, seedModels } from "../src/compat/providers";
 import type { CompiledProvider } from "../src/compat/types";
 import { encodeModelCatalog } from "../src/model-catalog-format";
 import { createModelManager } from "../src/model-manager";
@@ -41,7 +42,7 @@ import {
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
 	mapModelsDevToModels,
 	NANO_GPT_THINKING_SUFFIX_RE,
-	openCodeGoBaseUrlForApi,
+	openCodeProviderBaseUrlForApi,
 	projectOpenAIProReasoningAliases,
 	stripFireworksDeepSeekThinkingToggle,
 } from "../src/provider-models/openai-compat";
@@ -51,6 +52,7 @@ import { cleanModelName } from "../src/utils";
 import { mergeCopilotApiHeaders } from "../src/wire/github-copilot";
 import {
 	applyCanonicalLimitFallback,
+	applyCatalogScores,
 	applyGeneratedModelPolicies,
 	applyOllamaCloudOutputCap,
 	applyPricingPeerFallback,
@@ -88,7 +90,15 @@ const DISCOVERY_ONLY_PROVIDERS = new Set(["ollama", "vllm", "lm-studio", "litell
  * runtime discovery is authoritative per credential (mirrors the GitLab Duo
  * fallback-only policy below).
  */
-const CREDENTIAL_SCOPED_PROVIDERS = new Set(["arkanecloud", "devin", "sambanova", "otari", "modal", "refuseless"]);
+const CREDENTIAL_SCOPED_PROVIDERS = new Set([
+	"arkanecloud",
+	"devin",
+	"sambanova",
+	"otari",
+	"modal",
+	"refuseless",
+	"verda",
+]);
 /**
  * Providers whose authored seed is the complete documented fallback
  * catalog: their previous-snapshot rows are never resurrected, so an id
@@ -96,7 +106,7 @@ const CREDENTIAL_SCOPED_PROVIDERS = new Set(["arkanecloud", "devin", "sambanova"
  * return as a previous-snapshot zombie. `local` lists exactly the on-device
  * workers this build ships, so a replaced one (Kokoro → Phonon) drops out.
  */
-const STATIC_SEED_COMPLETE_PROVIDERS = new Set(["yolo-auto", "coralbricks", "local"]);
+const STATIC_SEED_COMPLETE_PROVIDERS = new Set(["yolo-auto", "coralbricks", "coralbricks-subscription", "local"]);
 
 /**
  * The rows one provider's authored seed (`rules/providers/<id>.kdl`) contributes
@@ -437,10 +447,29 @@ function applyCodexPricingFallback(models: readonly ModelSpec[]): ModelSpec[] {
  */
 function applyKimiCodeMaxTokens(models: readonly ModelSpec[]): ModelSpec[] {
 	return models.map(model => {
-		if (model.provider !== "kimi-code") return model;
-		const capped = kimiCodeMaxTokens(model.id, model.maxTokens);
+		if (!isKimiCodeEndpoint(model)) return model;
+		const capped = kimiCodeMaxTokens(model.provider, model.id, model.maxTokens);
 		return capped === model.maxTokens ? model : { ...model, maxTokens: capped };
 	});
+}
+
+/**
+ * Both Kimi Code regions serve the same roster from region-scoped hosts, and
+ * generation usually holds a credential for at most one of them. When the
+ * global provider was not discovered live, mirror the mainland `kimi-code`
+ * rows onto the global host so `kimi-code-global` still ships a usable bundled
+ * roster. A live global `/models` snapshot is authoritative and is kept as-is.
+ */
+function projectKimiCodeGlobalModels(models: ModelSpec[]): ModelSpec[] {
+	// The global host is rule-owned (`base-url` node in providers/kimi-code-global.kdl).
+	const globalBaseUrl = providerBaseUrl("kimi-code-global");
+	if (!globalBaseUrl) {
+		throw new Error("kimi-code-global declares no managed base URL (`base-url` in providers/kimi-code-global.kdl)");
+	}
+	const projected = models
+		.filter(model => model.provider === "kimi-code")
+		.map(model => ({ ...model, provider: "kimi-code-global", baseUrl: globalBaseUrl }));
+	return [...models, ...projected];
 }
 
 /**
@@ -607,12 +636,20 @@ async function generateModels(selectedProvider?: string) {
 		...authoritativeSpecialDiscoveryProviders,
 		...modelsDevSnapshotExcludedProviders,
 		"firepass",
+		// Live-discovered or re-projected from `kimi-code` below; never resurrected from the previous snapshot.
+		"kimi-code-global",
 	]);
 
 	// Previous-snapshot entries may carry an older ThinkingConfig vocabulary;
 	// applyGeneratedModelPolicies re-bakes `thinking` for every model, so the
 	// inbound shape is irrelevant beyond identity/pricing/compat fields.
 	allModels = mergePreviousSnapshotModels(allModels, prevModelsJson, previousSnapshotExcludedProviders);
+	const kimiCodeGlobalDiscovered = catalogProviderModelBatches.some(
+		batch => batch.descriptor.providerId === "kimi-code-global" && batch.succeeded && batch.models.length > 0,
+	);
+	if (!kimiCodeGlobalDiscovered) {
+		allModels = projectKimiCodeGlobalModels(allModels);
+	}
 	allModels = applyGlobalModelsDevFallback(allModels, modelsDevModels);
 	// Previous-snapshot fallbacks can retain a retired client fingerprint. Force
 	// every bundled Copilot model onto the same identity used by live discovery.
@@ -632,11 +669,11 @@ async function generateModels(selectedProvider?: string) {
 	allModels = applyKimiCodeMaxTokens(allModels);
 	allModels = applyFireworksDeepSeekReasoningShape(allModels);
 	// Previous-snapshot fallbacks keep their old baseUrl; re-base every OpenCode
-	// Go row so retained rows follow gateway endpoint moves (#15722). System One
-	// judge rows are not served by the Go gateway; they keep their seeded endpoint.
+	// Go and Console row so retained rows follow gateway endpoint moves (#15722,
+	// Zen → Console `/inference`). System One judge rows keep their seeded endpoint.
 	allModels = allModels.map(model =>
-		model.provider === "opencode-go" && model.api !== "typesafe"
-			? { ...model, baseUrl: openCodeGoBaseUrlForApi(model.api) }
+		(model.provider === "opencode-go" || model.provider === "opencode-zen") && model.api !== "typesafe"
+			? { ...model, baseUrl: openCodeProviderBaseUrlForApi(model.provider, model.api) }
 			: model,
 	);
 	// Normalize display names: gateway author prefixes ("OpenAI: …"), alias
@@ -704,10 +741,22 @@ async function generateModels(selectedProvider?: string) {
 		? {}
 		: { ...prevModelsJson };
 	if (selectedProvider !== undefined) delete MODELS[selectedProvider];
+	const regenerated: Model<Api>[] = [];
 	for (const [provider, models] of Object.entries(modelSpecs)) {
 		if (selectedProvider !== undefined && provider !== selectedProvider) continue;
 		MODELS[provider] = Object.fromEntries(
-			Object.entries(sortObj(models)).map(([id, model]) => [id, buildGeneratedModel(model)]),
+			Object.entries(sortObj(models)).map(([id, spec]) => {
+				const model = buildGeneratedModel(spec);
+				regenerated.push(model);
+				return [id, model];
+			}),
+		);
+	}
+	// Without the catalog (fetch failed) rows keep the scores they came with rather than lose all.
+	if (modelsDevModels.length > 0) {
+		applyCatalogScores(
+			regenerated,
+			modelsDevModels.map(spec => buildModel(spec)),
 		);
 	}
 
@@ -754,7 +803,9 @@ function canonicalizeModelCompat(model: ModelSpec<Api>): void {
  * previous snapshot (or a copied reference row) are dropped so `buildModel`
  * reapplies only the current KDL policy. A tokenizer the row's own id resolves
  * is policy output too; a copied one survives only for ids policy cannot
- * classify (e.g. GitLab Duo aliases of Claude models).
+ * classify (e.g. GitLab Duo aliases of Claude models). Per-account discovery
+ * tags (`accountAccess`) are keyed by the generating machine's account ids and
+ * describe only its accounts, so they never reach the bundle.
  */
 export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 	const spec = { ...model };
@@ -762,6 +813,7 @@ export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 	delete spec.promptCache;
 	delete spec.promptCacheConfig;
 	delete spec.kindConfig;
+	delete spec.accountAccess;
 	return buildModel(spec);
 }
 

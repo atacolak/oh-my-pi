@@ -31,7 +31,7 @@ export interface SessionActorWakeTarget extends SessionRestartTarget {
 	generation?: string;
 }
 
-/** Variables hcom derives an owner's identity from; a spec that declares identity owns all of them. */
+/** Native launch keys and retired keys to scrub from inherited broker state. */
 export const SESSION_OWNER_IDENTITY_KEYS = [
 	"ACTOR_NAME",
 	SESSION_OWNER_WAKE_TARGET_ENV,
@@ -42,22 +42,9 @@ export const SESSION_OWNER_IDENTITY_KEYS = [
 	"HCOM_LAUNCHED",
 ] as const;
 
-/**
- * The identity this launcher declares for the session owner it boots. hcom
- * binds a session to `HCOM_PROCESS_ID`, with `HCOM_INSTANCE_NAME` as its
- * recovery fallback; a launcher that carries no process binding declares
- * nothing, and the nested-owner latch never crosses.
- */
+/** Only native launch metadata crosses the owner boundary; durable identity comes from the journal. */
 export function sessionOwnerIdentity(env: Record<string, string | undefined>): Record<string, string> {
-	const identity: Record<string, string> = {};
-	if (env.ACTOR_NAME) identity.ACTOR_NAME = env.ACTOR_NAME;
-	const processId = env.HCOM_PROCESS_ID;
-	if (processId === undefined || processId.length === 0) return identity;
-	identity.HCOM_PROCESS_ID = processId;
-	identity.HCOM_LAUNCHED = "1";
-	const instanceName = env.HCOM_INSTANCE_NAME;
-	if (instanceName !== undefined && instanceName.length > 0) identity.HCOM_INSTANCE_NAME = instanceName;
-	return identity;
+	return env.ACTOR_NAME ? { ACTOR_NAME: env.ACTOR_NAME } : {};
 }
 
 /** Broker coordinates of the PTY that hosts this session owner. */
@@ -274,13 +261,15 @@ export async function sessionOwnerSpec(options: SessionOwnerLaunchOptions): Prom
 	if (application === undefined) throw new Error("CLI entry command is empty");
 	const env = { ...options.env };
 	delete env[SESSION_OWNER_CONTEXT_ENV];
-	for (const key of SESSION_OWNER_IDENTITY_KEYS) delete env[key];
+	for (const key of Object.keys(env)) {
+		if (key.startsWith("HCOM_") || (SESSION_OWNER_IDENTITY_KEYS as readonly string[]).includes(key)) delete env[key];
+	}
 	return {
 		name: options.name,
 		application,
 		args: [...entryArgs, SESSION_OWNER_WORKER_ARG, ...options.argv],
 		env,
-		identity: { ...options.identity },
+		identity: Object.fromEntries(Object.entries(options.identity).filter(([key]) => !key.startsWith("HCOM_"))),
 		cwd: options.projectDir,
 		pty: true,
 		persist: true,

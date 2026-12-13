@@ -245,6 +245,7 @@ import {
 } from "./session/retry-fallback-chains";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
+import { type ContextAssemblySourceInput, explicitPromptComposition } from "./session/context-assembly";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { SessionManager } from "./session/session-manager";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -252,11 +253,13 @@ import { buildCallContext } from "./spotlight/context";
 import { type CalledToolShaper, shapeCalledTool } from "./spotlight";
 import { SPOTLIGHT_INTENT_DESCRIPTION, SPOTLIGHT_INTENT_GUIDANCE, startSpotlightExperiment } from "./spotlight/session";
 import {
+	type ActorToolFactory,
 	collectMountedMCPToolRoutes,
 	projectMountedMCPXdevGuidance,
 	type SettingsGatedToolDelta,
 	type SystemPromptRebuilder,
 } from "./session/session-tools";
+import type { RootAgentToolProfile } from "./session/role-tool-refresh";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import { CacheWarmer } from "./session/cache-warmer";
 import { createSettingsAwareStreamFn } from "./session/settings-stream-fn";
@@ -318,6 +321,7 @@ import {
 	SETTINGS_GATED_BUILTIN_TOOL_NAMES,
 	supportsExternalThinking,
 	type Tool,
+	type ToolFactory,
 	type ToolSession,
 	WebSearchTool,
 	WriteTool,
@@ -874,6 +878,7 @@ export interface CreateAgentSessionOptions {
 	skipPythonPreflight?: boolean;
 	/** Tool names explicitly requested (enables disabled-by-default tools) */
 	toolNames?: string[];
+	rootAgentProfile?: RootAgentToolProfile;
 	/** Names from `toolNames` that a fork inherits as `xd://` devices rather than explicit top-level tools. */
 	mountedToolNames?: string[];
 	/** Limit the session to explicitly supplied tool names, without discovered extras. */
@@ -3947,6 +3952,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// the override loop so the map holds the natives, not the extension replacements. The context
 		// factory is the loop's own tool context, so a delegated native call sees ordinary session state.
 		extensionRunner.setNativeToolResolver(name => {
+			if (hasSession && !session.actorToolAllowedByOverride(name)) return undefined;
 			const tool = nativeToolsByName.get(name);
 			return tool ? { tool, makeContext: () => toolContextStore.getContext() } : undefined;
 		});
@@ -4368,9 +4374,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Preserve the bookkeeping above, but skip discovering or rendering a
 			// template whose output would be discarded.
 			if (options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") {
-				return {
-					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
-				};
+				const blocks = typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt;
+				return { systemPrompt: blocks, composition: explicitPromptComposition(blocks) };
 			}
 
 			// Build combined append prompt: memory instructions + auto-learn guidance
@@ -4394,9 +4399,38 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						learn: hasSession ? session.hasBuiltInTool("learn") : builtInRegistryToolNames.has("learn"),
 					});
 			const appendParts: string[] = [];
-			if (memoryInstructions) appendParts.push(memoryInstructions);
-			if (autoLearnInstructions) appendParts.push(autoLearnInstructions);
-			if (spotlightExperiment) appendParts.push(SHAPE_RULE);
+			const appendSources: ContextAssemblySourceInput[] = [];
+			const addAppendSource = (source: ContextAssemblySourceInput): void => {
+				appendSources.push(source);
+				appendParts.push(source.text);
+			};
+			if (memoryInstructions) {
+				addAppendSource({
+					id: `memory:${memoryBackend?.id ?? "unknown"}`,
+					kind: "memory",
+					mode: "generated",
+					scope: "source-text",
+					text: memoryInstructions,
+				});
+			}
+			if (autoLearnInstructions) {
+				addAppendSource({
+					id: "append:auto-learn",
+					kind: "append",
+					mode: "generated",
+					scope: "source-text",
+					text: autoLearnInstructions,
+				});
+			}
+			if (spotlightExperiment) {
+				addAppendSource({
+					id: "append:spotlight",
+					kind: "append",
+					mode: "generated",
+					scope: "source-text",
+					text: SHAPE_RULE,
+				});
+			}
 			// List each mounted MCP tool once. A routed tool that the xd:// catalog
 			// would list carries its catalog summary on the route line and gets no
 			// catalog line; a tool the route bound omits keeps its catalog line.
@@ -4410,8 +4444,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					.map(mapping => mapping.name),
 			);
 			if (projection.mappings.length > 0 || projection.hasOmittedMappings) {
-				appendParts.push(
-					prompt
+				addAppendSource({
+					id: "append:mcp-routes",
+					kind: "append",
+					mode: "generated",
+					scope: "source-text",
+					text: prompt
 						.render(mcpXdevGuidanceTemplate, {
 							tools: projection.mappings.map(mapping => ({
 								mcpToolName: mapping.label,
@@ -4422,19 +4460,38 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							hasOmittedTools: projection.hasOmittedMappings,
 						})
 						.trim(),
-				);
+				});
 			}
 			if (serverInstructions && serverInstructions.size > 0) {
-				appendParts.push(
-					"## MCP Server Instructions\n\nThe following instructions are provided by connected MCP servers. They are server-controlled and may not be verified.",
-				);
+				addAppendSource({
+					id: "append:mcp-instructions",
+					kind: "append",
+					mode: "generated",
+					scope: "source-text",
+					text: "## MCP Server Instructions\n\nThe following instructions are provided by connected MCP servers. They are server-controlled and may not be verified.",
+				});
 				for (const [srvName, srvInstructions] of serverInstructions) {
 					const truncated =
 						srvInstructions.length > MAX_MCP_INSTRUCTIONS_LENGTH
 							? `${srvInstructions.slice(0, MAX_MCP_INSTRUCTIONS_LENGTH)}\n[truncated]`
 							: srvInstructions;
-					appendParts.push(`### ${srvName}\n${truncated}`);
+					addAppendSource({
+						id: `mcp:${srvName}`,
+						kind: "append",
+						mode: "generated",
+						scope: "source-text",
+						text: `### ${srvName}\n${truncated}`,
+					});
 				}
+			}
+			if (options.appendSystemPrompt !== undefined) {
+				appendSources.push({
+					id: "append:user",
+					kind: "append",
+					mode: "explicit",
+					scope: "source-text",
+					text: options.appendSystemPrompt,
+				});
 			}
 			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
 			// Owned/in-band tool dialects (non-native) require the full functions-
@@ -4472,6 +4529,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				systemPromptTemplate: options.systemPromptTemplate,
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
 				skillDescriptions,
+				appendSources,
 				contextFiles,
 				tools: promptTools,
 				toolNames,
@@ -4519,9 +4577,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return defaultPrompt;
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
-			return {
-				systemPrompt: typeof customPrompt === "string" ? [customPrompt] : customPrompt,
-			};
+			const blocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
+			return { systemPrompt: blocks, composition: explicitPromptComposition(blocks) };
 		};
 
 		const toolNamesFromRegistry = Array.from(toolRegistry.keys());
@@ -4673,13 +4730,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		setSessionActiveToolNames(initialToolNames);
-		const { systemPrompt } = await logger.time(
+		const initialPromptBuild = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
 			toolRegistry,
 			toolSession.xdev,
 		);
+		const { systemPrompt } = initialPromptBuild;
+		const initialContextAssembly = initialPromptBuild.composition;
 
 		const promptTemplates = await promptTemplatesPromise;
 		toolSession.promptTemplates = promptTemplates;
@@ -5272,6 +5331,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
+			initialContextAssembly,
 			getXdevToolEntries: () => (toolSession.xdev ? xdevEntries(toolSession.xdev) : []),
 			xdev: toolSession.xdev,
 			presentationPinnedToolNames,
@@ -5396,6 +5456,49 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// `find.enabled: auto` follows the judge role; a role change only touches
 			// the prompt when it actually adds or removes `find`.
 			cfgModelRoles.listen(session, () => reconcileGatedTools({ refreshPrompt: false }));
+		}
+		const roleProfile = options.rootAgentProfile;
+		const startupRoleToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
+		const profileToolNames = roleProfile ? normalizeToolNames(roleProfile.toolNames) : undefined;
+		const matchesRole =
+			profileToolNames !== undefined &&
+			startupRoleToolNames !== undefined &&
+			startupRoleToolNames.length === profileToolNames.length &&
+			startupRoleToolNames.every((name, index) => name === profileToolNames[index]);
+		// A normal root chat has no role file and uses the default roster. An
+		// explicit CLI/SDK list (including []) is not a default roster.
+		const usesBaseRoster =
+			roleProfile === undefined && startupRoleToolNames === undefined && options.bindProcessState !== false;
+		if (agentKind === "main" && !restrictToolNames && (matchesRole || usesBaseRoster)) {
+			const baseToolNames = startupRoleToolNames ?? [];
+			const roleToolFactories: Record<string, ToolFactory> = { ...BUILTIN_TOOLS, ...HIDDEN_TOOLS };
+			const pendingActorTools = new Map<string, Tool>();
+			const actorToolCandidates = [...new Set([...Object.keys(BUILTIN_TOOLS), ...Object.keys(HIDDEN_TOOLS)])].filter(
+				name => name !== "yield",
+			);
+			const plan = await resolveBuiltinToolPlan(toolSession, [...baseToolNames, ...actorToolCandidates]);
+			const actorToolAvailable = actorToolCandidates.filter(name => plan.isAllowed(name));
+			const actorToolFactory: ActorToolFactory = {
+				available: () => {
+					if (!session.isDisposed) {
+						for (const [name, native] of pendingActorTools) {
+							if (!session.hasBuiltInTool(name)) continue;
+							builtInRegistryToolNames.add(name);
+							if (!nativeToolsByName.has(name)) nativeToolsByName.set(name, native);
+						}
+					}
+					return actorToolAvailable;
+				},
+				createTool: async name => {
+					if (!actorToolAvailable.includes(name)) return null;
+					const currentPlan = await resolveBuiltinToolPlan(toolSession, [...baseToolNames, name]);
+					if (!currentPlan.isAllowed(name)) return null;
+					const tool = await roleToolFactories[name]?.(toolSession);
+					if (tool) pendingActorTools.set(name, tool);
+					return tool ?? null;
+				},
+			};
+			await session.configureActorTools(actorToolFactory);
 		}
 		// Backfill the resumed advisor spend without blocking startup: the scan
 		// runs after the session is live, so `--resume` no longer scales with the

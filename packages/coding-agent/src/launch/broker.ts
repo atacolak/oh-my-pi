@@ -189,12 +189,18 @@ interface DaemonSpawnEnvironment {
  * child. Specs without a declaration inherit as before.
  */
 function daemonSpawnEnvironment(spec: DaemonSpec, defaults: Record<string, string> = {}): DaemonSpawnEnvironment {
-	if (spec.identity === undefined) {
-		return { env: workerEnvFromParent({ ...defaults, ...spec.env }), undeclaredIdentity: [] };
-	}
 	const env = workerEnvFromParent({ ...defaults, ...spec.env });
+	for (const key of Object.keys(env)) {
+		if (key.startsWith("HCOM_")) delete env[key];
+	}
+	if (spec.identity === undefined) {
+		return { env, undeclaredIdentity: [] };
+	}
 	for (const key of SESSION_OWNER_IDENTITY_KEYS) delete env[key];
 	Object.assign(env, spec.identity);
+	for (const key of Object.keys(env)) {
+		if (key.startsWith("HCOM_")) delete env[key];
+	}
 	return {
 		env,
 		undeclaredIdentity: SESSION_OWNER_IDENTITY_KEYS.filter(key => env[key] === undefined),

@@ -5,6 +5,7 @@
  * are informational); decoders substitute the default when an older server
  * omits them.
  */
+import { contextAssemblyDefs } from "../../../session/context-assembly-schema";
 import { absentAs, doc, type WireDefs } from "./dsl";
 
 const JSON_OBJECT = "Record<string, unknown>";
@@ -31,12 +32,18 @@ const NATIVE_SESSION_INFO = {
 } as const;
 
 export const stateDefs = {
+	...contextAssemblyDefs,
 	NativeSessionTerminal: { protocolVersion: "1", projectDir: "string", name: "string", id: "string" },
 	NativeSessionInfo: NATIVE_SESSION_INFO,
+	SessionIdentityNameConflict: { code: "'duplicate_handle'", handle: "string", sessionIds: "string[]" },
 	NativeSessionList: {
 		sessions: "NativeSessionInfo[]",
 		total: "number.integer",
 		truncated: "boolean",
+		"conflicts?": doc(
+			"SessionIdentityNameConflict[]",
+			"Historical name conflicts across the catalog, independent of pagination. Resolve explicitly by UUID; no winner is implied.",
+		),
 		"nextOffset?": "number.integer",
 		"attachableSockets?": "number.integer",
 		"unverifiedSockets?": "number.integer",
@@ -93,18 +100,12 @@ export const stateDefs = {
 		"'inbox' | 'queue' | 'steer'",
 		"Recorded delivery path. New mail is always `inbox`; `queue` and `steer` appear only in historical records.",
 	),
-	AgentMailInboxDelivery: doc(
-		"'inbox'",
-		"Only inbox storage is accepted; legacy queue/steer envelopes are refused.",
-	),
+	AgentMailInboxDelivery: doc("'inbox'", "Only inbox storage is accepted; legacy queue/steer envelopes are refused."),
 	AgentMailAdmission: doc(
 		"'stored' | 'admitted' | 'queued' | 'steering'",
 		"Recorded admission. New mail is always `stored`; older input-admission values appear only in historical records.",
 	),
-	AgentMailFolder: doc(
-		"'inbox' | 'requests'",
-		"New mail is stored only in inbox. The requests folder is historical.",
-	),
+	AgentMailFolder: doc("'inbox' | 'requests'", "New mail is stored only in inbox. The requests folder is historical."),
 	AgentMailContactRule: doc(
 		"'allow' | 'block' | 'reset'",
 		"Recipient-owned directional rule. Reset restores default deny.",
@@ -152,7 +153,10 @@ export const stateDefs = {
 	AgentMailReadResult: doc(
 		{
 			messages: "AgentMailRecord[]",
-			total: doc("number.integer", "All records matching the read folder/thread filter; stable across `before` pages."),
+			total: doc(
+				"number.integer",
+				"All records matching the read folder/thread filter; stable across `before` pages.",
+			),
 			truncated: doc("boolean", "True when older matches remain before the returned page."),
 			"nextBefore?": doc(
 				"string",
@@ -337,6 +341,16 @@ export const stateDefs = {
 		warningsTruncated: "boolean",
 		"execution?": "SessionExecution",
 	},
+	ActorToolState: {
+		active: doc("string[]", "Tools the running model can call now, sorted."),
+		available: doc(
+			"string[]",
+			"Tools this conversation may select, including registered tools that are currently off, sorted.",
+		),
+		added: doc("string[]", "Saved per-conversation additions relative to the role, sorted."),
+		removed: doc("string[]", "Saved per-conversation removals relative to the role, sorted."),
+		revision: doc("string", "Opaque snapshot revision; pass it to apply_actor_tools."),
+	},
 	SessionState: {
 		"model?": "ModelInfo",
 		"thinkingLevel?": "ThinkingLevel",
@@ -351,6 +365,10 @@ export const stateDefs = {
 		interruptMode: absentAs("InterruptMode", "immediate"),
 		"sessionFile?": "string",
 		sessionId: "string",
+		"contextAssemblyReceipt?": doc(
+			"ContextAssemblyReceipt | null",
+			"Metadata captured by this owner at its most recent matching effective assembly; absent on older owners, null when unavailable.",
+		),
 		"sessionName?": "string",
 		autoCompactionEnabled: absentAs("boolean", false),
 		fastModeEnabled: absentAs("boolean", false),

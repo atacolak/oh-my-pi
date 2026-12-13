@@ -2640,6 +2640,107 @@ pub struct ModelInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextAssemblyBlock {
+	pub index: i64,
+	pub chars: i64,
+	pub sha256: String,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub tokens: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextAssemblySource {
+	pub id: String,
+	pub kind: ContextAssemblySourceKind,
+	pub mode: ContextAssemblySourceMode,
+	pub scope: ContextAssemblySourceScope,
+	pub revision: String,
+	pub chars: i64,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub tokens: Option<i64>,
+	#[serde(rename = "blockIndex", deserialize_with = "Deserialize::deserialize")]
+	pub block_index: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextAssemblyPrompt {
+	pub digest: String,
+	pub chars: i64,
+	pub overridden: bool,
+	pub attribution: ContextAssemblyPromptAttribution,
+	pub blocks: Vec<ContextAssemblyBlock>,
+	pub sources: Vec<ContextAssemblySource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextAssemblyTool {
+	#[serde(rename = "internalName")]
+	pub internal_name: String,
+	#[serde(rename = "wireName")]
+	pub wire_name: String,
+	pub origin: ContextAssemblyToolOrigin,
+	pub presentation: ContextAssemblyToolPresentation,
+	#[serde(rename = "schemaDigest", deserialize_with = "Deserialize::deserialize")]
+	pub schema_digest: Option<String>,
+	#[serde(rename = "schemaTokens", deserialize_with = "Deserialize::deserialize")]
+	pub schema_tokens: Option<i64>,
+	#[serde(rename = "descriptionDigest", deserialize_with = "Deserialize::deserialize")]
+	pub description_digest: Option<String>,
+	#[serde(rename = "descriptionTokens", deserialize_with = "Deserialize::deserialize")]
+	pub description_tokens: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextAssemblyTools {
+	pub digest: String,
+	pub accepted: Vec<ContextAssemblyTool>,
+	#[serde(rename = "withoutSchema")]
+	pub without_schema: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextAssemblyTokens {
+	pub method: ContextAssemblyTokensMethod,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub tokenizer: Option<String>,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub provider: Option<String>,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub model: Option<String>,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub prompt: Option<i64>,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub tools: Option<i64>,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub total: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextAssemblyReceipt {
+	pub version: LitNumber1,
+	#[serde(rename = "assemblyId")]
+	pub assembly_id: String,
+	#[serde(rename = "sessionId")]
+	pub session_id: String,
+	#[serde(rename = "sessionFile", deserialize_with = "Deserialize::deserialize")]
+	pub session_file: Option<String>,
+	#[serde(rename = "bootId", deserialize_with = "Deserialize::deserialize")]
+	pub boot_id: Option<String>,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub generation: Option<String>,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub provider: Option<String>,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub model: Option<String>,
+	#[serde(rename = "capturedAt")]
+	pub captured_at: i64,
+	pub base: ContextAssemblyPrompt,
+	pub effective: ContextAssemblyPrompt,
+	pub tools: ContextAssemblyTools,
+	pub tokens: ContextAssemblyTokens,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeSessionTerminal {
 	#[serde(rename = "protocolVersion")]
 	pub protocol_version: LitNumber1,
@@ -2687,10 +2788,21 @@ pub struct NativeSessionInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionIdentityNameConflict {
+	pub code: LitDuplicateHandle,
+	pub handle: String,
+	#[serde(rename = "sessionIds")]
+	pub session_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NativeSessionList {
 	pub sessions: Vec<NativeSessionInfo>,
 	pub total: i64,
 	pub truncated: bool,
+	/// Historical name conflicts across the catalog, independent of pagination. Resolve explicitly by UUID; no winner is implied.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub conflicts: Option<Vec<SessionIdentityNameConflict>>,
 	#[serde(rename = "nextOffset", default, skip_serializing_if = "Option::is_none")]
 	pub next_offset: Option<i64>,
 	#[serde(rename = "attachableSockets", default, skip_serializing_if = "Option::is_none")]
@@ -3669,6 +3781,20 @@ pub struct SessionDiagnostics {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActorToolState {
+	/// Tools the running model can call now, sorted.
+	pub active: Vec<String>,
+	/// Tools this conversation may select, including registered tools that are currently off, sorted.
+	pub available: Vec<String>,
+	/// Saved per-conversation additions relative to the role, sorted.
+	pub added: Vec<String>,
+	/// Saved per-conversation removals relative to the role, sorted.
+	pub removed: Vec<String>,
+	/// Opaque snapshot revision; pass it to apply_actor_tools.
+	pub revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
 	#[serde(rename = "sessionId")]
 	pub session_id: String,
@@ -3691,6 +3817,9 @@ pub struct SessionState {
 	pub interrupt_mode: InterruptMode,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
+	/// Metadata captured by this owner at its most recent matching effective assembly; absent on older owners, null when unavailable.
+	#[serde(rename = "contextAssemblyReceipt", default, skip_serializing_if = "Option::is_none")]
+	pub context_assembly_receipt: Option<ContextAssemblyReceipt>,
 	#[serde(rename = "sessionName", default, skip_serializing_if = "Option::is_none")]
 	pub session_name: Option<String>,
 	#[serde(rename = "autoCompactionEnabled", default = "default_session_state_auto_compaction_enabled")]
@@ -6000,6 +6129,19 @@ pub struct OpenSessionParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyActorToolsParams {
+	#[serde(rename = "expectedSessionId")]
+	pub expected_session_id: String,
+	#[serde(rename = "expectedSessionFile")]
+	pub expected_session_file: String,
+	#[serde(rename = "expectedBootId")]
+	pub expected_boot_id: String,
+	pub revision: String,
+	pub add: Vec<String>,
+	pub remove: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListSessionsParams {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub query: Option<String>,
@@ -6840,6 +6982,198 @@ impl AssistantErrorEventReason {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContextAssemblySourceKind {
+	#[serde(rename = "prompt")]
+	Prompt,
+	#[serde(rename = "context")]
+	Context,
+	#[serde(rename = "rule")]
+	Rule,
+	#[serde(rename = "skill")]
+	Skill,
+	#[serde(rename = "tool")]
+	Tool,
+	#[serde(rename = "memory")]
+	Memory,
+	#[serde(rename = "append")]
+	Append,
+	#[serde(rename = "prelude")]
+	Prelude,
+	#[serde(rename = "workspace")]
+	Workspace,
+	#[serde(rename = "repo")]
+	Repo,
+}
+
+impl ContextAssemblySourceKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Prompt => "prompt",
+			Self::Context => "context",
+			Self::Rule => "rule",
+			Self::Skill => "skill",
+			Self::Tool => "tool",
+			Self::Memory => "memory",
+			Self::Append => "append",
+			Self::Prelude => "prelude",
+			Self::Workspace => "workspace",
+			Self::Repo => "repo",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContextAssemblySourceMode {
+	#[serde(rename = "eager")]
+	Eager,
+	#[serde(rename = "discoverable")]
+	Discoverable,
+	#[serde(rename = "discovered")]
+	Discovered,
+	#[serde(rename = "explicit")]
+	Explicit,
+	#[serde(rename = "generated")]
+	Generated,
+	#[serde(rename = "unknown")]
+	Unknown,
+}
+
+impl ContextAssemblySourceMode {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Eager => "eager",
+			Self::Discoverable => "discoverable",
+			Self::Discovered => "discovered",
+			Self::Explicit => "explicit",
+			Self::Generated => "generated",
+			Self::Unknown => "unknown",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContextAssemblySourceScope {
+	#[serde(rename = "emitted-block")]
+	EmittedBlock,
+	#[serde(rename = "source-text")]
+	SourceText,
+	#[serde(rename = "source-schema")]
+	SourceSchema,
+	#[serde(rename = "source-catalog")]
+	SourceCatalog,
+}
+
+impl ContextAssemblySourceScope {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::EmittedBlock => "emitted-block",
+			Self::SourceText => "source-text",
+			Self::SourceSchema => "source-schema",
+			Self::SourceCatalog => "source-catalog",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContextAssemblyPromptAttribution {
+	#[serde(rename = "complete")]
+	Complete,
+	#[serde(rename = "partial")]
+	Partial,
+	#[serde(rename = "unavailable")]
+	Unavailable,
+}
+
+impl ContextAssemblyPromptAttribution {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Complete => "complete",
+			Self::Partial => "partial",
+			Self::Unavailable => "unavailable",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContextAssemblyToolOrigin {
+	#[serde(rename = "built-in")]
+	BuiltIn,
+	#[serde(rename = "extension")]
+	Extension,
+	#[serde(rename = "mcp")]
+	Mcp,
+	#[serde(rename = "xd")]
+	Xd,
+	#[serde(rename = "actor")]
+	Actor,
+	#[serde(rename = "unknown")]
+	Unknown,
+}
+
+impl ContextAssemblyToolOrigin {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::BuiltIn => "built-in",
+			Self::Extension => "extension",
+			Self::Mcp => "mcp",
+			Self::Xd => "xd",
+			Self::Actor => "actor",
+			Self::Unknown => "unknown",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContextAssemblyToolPresentation {
+	#[serde(rename = "schema")]
+	Schema,
+	#[serde(rename = "xd-url")]
+	XdUrl,
+}
+
+impl ContextAssemblyToolPresentation {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Schema => "schema",
+			Self::XdUrl => "xd-url",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContextAssemblyTokensMethod {
+	#[serde(rename = "local-encoding")]
+	LocalEncoding,
+	#[serde(rename = "local-fallback")]
+	LocalFallback,
+	#[serde(rename = "estimate")]
+	Estimate,
+	#[serde(rename = "provider-billed")]
+	ProviderBilled,
+	#[serde(rename = "unavailable")]
+	Unavailable,
+}
+
+impl ContextAssemblyTokensMethod {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::LocalEncoding => "local-encoding",
+			Self::LocalFallback => "local-fallback",
+			Self::Estimate => "estimate",
+			Self::ProviderBilled => "provider-billed",
+			Self::Unavailable => "unavailable",
+		}
+	}
+}
+
 /// The constant `1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct LitNumber1;
@@ -6902,6 +7236,27 @@ impl NativeSessionInfoState {
 			Self::Idle => "idle",
 			Self::Sleeping => "sleeping",
 			Self::Unknown => "unknown",
+		}
+	}
+}
+
+/// The constant `"duplicate_handle"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitDuplicateHandle;
+
+impl Serialize for LitDuplicateHandle {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("duplicate_handle")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitDuplicateHandle {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("duplicate_handle") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"duplicate_handle\", got {value}")))
 		}
 	}
 }
@@ -7619,6 +7974,44 @@ impl Command for GetStateCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<SessionState>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Read this conversation's saved tool overrides, effective and available tools, and snapshot revision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetActorToolsCommand {}
+
+impl Command for GetActorToolsCommand {
+	const NAME: &'static str = "get_actor_tools";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ActorToolState;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ActorToolState>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Change this conversation's saved tool overrides after the host asks the operator to approve the exact change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyActorToolsCommand {
+	#[serde(rename = "expectedSessionId")]
+	pub expected_session_id: String,
+	#[serde(rename = "expectedSessionFile")]
+	pub expected_session_file: String,
+	#[serde(rename = "expectedBootId")]
+	pub expected_boot_id: String,
+	pub revision: String,
+	pub add: Vec<String>,
+	pub remove: Vec<String>,
+}
+
+impl Command for ApplyActorToolsCommand {
+	const NAME: &'static str = "apply_actor_tools";
+	const TIMEOUT_MS: Option<u64> = Some(180000);
+	type Output = ActorToolState;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ActorToolState>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

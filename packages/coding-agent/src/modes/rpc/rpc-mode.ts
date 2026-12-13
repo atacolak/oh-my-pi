@@ -27,6 +27,7 @@ import {
 } from "../../extensibility/extensions";
 import type { MCPManager } from "../../mcp/manager";
 import type { AgentSession } from "../../session/agent-session";
+import { NativeLifecycleOwner } from "../../session/native-lifecycle-owner";
 import { initializeExtensions } from "../runtime-init";
 import { isRpcHostToolResult, isRpcHostToolUpdate } from "./host-tools";
 import { RpcClientConnection, RpcClientRegistry } from "./client-connection";
@@ -520,6 +521,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	const extensionUserMessageTracker = new RpcExtensionUserMessageTracker();
 	const btw = new RpcBtwController(session, output);
+	// Registered by the owner itself, so lifecycle facts exist with no client attached.
+	const lifecycle = new NativeLifecycleOwner({ session });
+	lifecycle.start();
+	let heldInputWork = (): boolean => false;
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
 	const goalController = new RpcGoalController(session, () => void settleWatcher.check());
 	// A scheduled or held goal turn will start a turn: every settle report treats it as busy,
@@ -528,7 +533,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		() => goalController.continuationPending,
 		() => settleWatcher,
 	);
-	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled);
+	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled, {
+		edges: lifecycle,
+		heldWork: () => heldInputWork(),
+	});
 	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
 		costCapRefusal: () => session.costCapRefusal,
 		settledWithoutRun: () => void settleWatcher.check(),
@@ -577,6 +585,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			} catch (rebindError) {
 				logger.warn("RPC session socket rebind failed", { error: String(rebindError) });
 			}
+			// The owner now describes the moved identity: a new session gets its own start fact.
+			lifecycle.start();
 			return result;
 		} finally {
 			sessionChangesInProgress--;
@@ -908,6 +918,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		mcpManager: options.mcpManager,
 	});
 	surface.start();
+	heldInputWork = () => surface.hasPendingInputWork;
 	await goalController.reconcile();
 	await goalController.settled();
 
@@ -932,6 +943,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	 */
 	const disposeAndExit = async (): Promise<never> => {
 		try {
+			// The owner has committed to releasing the session, whatever happens during teardown.
+			lifecycle.stopped();
 			// The process ends regardless; report an unsaved side answer instead of skipping dispose.
 			await btw.close().catch(btwError => {
 				const message = toError(btwError).message;

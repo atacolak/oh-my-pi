@@ -169,11 +169,7 @@ import { formatQueueShorthand } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import { isTranscriptEntry, type SessionContext } from "../session/session-context";
 import type { SessionManager } from "../session/session-manager";
 import { MAIL_APPROVAL_CONTEXT_TTL_MS } from "../session/mail-approval-context";
-import type {
-	AgentMailApproval,
-	AgentMailApprovalRequest,
-	AgentMailEndpointIdentity,
-} from "../session/session-mail";
+import type { AgentMailApproval, AgentMailApprovalRequest, AgentMailEndpointIdentity } from "../session/session-mail";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import { readSessionHeaderIdSync } from "../session/session-storage";
 import {
@@ -193,6 +189,7 @@ import { attestCliRestartReceiver, resolveCliEntryCmd, validateCliEntryCmd } fro
 import type { ModelRuntimeUpgrade, RuntimeRestartOptions } from "./rpc/model-runtime-upgrade";
 import { getRpcRefreshPreflight, isGracefulRestartSettled, isSessionExitIdle } from "./rpc/rpc-refresh-preflight";
 import { getSessionIdleSleepSeconds } from "../session/idle-sleep-policy";
+import { NativeLifecycleOwner } from "../session/native-lifecycle-owner";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "../system-prompt";
 import { labelEchoesHandle } from "../task/label";
 import { agentTypeBadge, formatTaskId } from "@oh-my-pi/pi-tui/tools/task";
@@ -2175,6 +2172,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	#subagentCostHydratedRoot?: string;
 	#mcpStatusOrder: string[] = [];
 	#servedSessionSocket: ServedSessionSocket | undefined;
+	/** Historical lifecycle facts this owner reports; independent of any attached view. */
+	#nativeLifecycle: NativeLifecycleOwner | undefined;
+	/** What the committed teardown means for the lifecycle: replacing the owner records no release. */
+	#retireKind: "sleep" | "stop" | "restart" = "stop";
 	#mcpPendingServers = new Set<string>();
 	#mcpConnectedServers = new Set<string>();
 	#mcpFailedServers = new Map<string, { error: string; sourcePath?: string }>();
@@ -3134,6 +3135,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// other's turn instead of dying.
 		this.editor.disableSubmit = false;
 		this.#ownerReady = true;
+		this.#nativeLifecycle?.start();
 		this.#idleMaintenanceActivity.ready = true;
 		this.syncIdleMaintenanceView();
 		// Publish native send readiness even when no user input triggers another frame.
@@ -4767,10 +4769,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * different session, when another consent dialog is already open, or when
 	 * the complete review cannot be shown.
 	 */
-	async requestMailSendApproval(
-		request: AgentMailApprovalRequest,
-		signal?: AbortSignal,
-	): Promise<AgentMailApproval> {
+	async requestMailSendApproval(request: AgentMailApprovalRequest, signal?: AbortSignal): Promise<AgentMailApproval> {
 		if (request.sender.sessionId !== this.sessionManager.getSessionId()) return "cancel";
 		if (this.#mailConsentDialog !== undefined) return "cancel";
 		const review: MailConsentReview = {
@@ -8359,9 +8358,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!socket || this.#servedSessionSocket) return;
 		const { serveInteractiveSessionSocket } = await import("./rpc/rpc-command-surface");
 		const generation = owner?.generation ?? sessionOwnerContext()?.id;
+		const lifecycle = (this.#nativeLifecycle ??= new NativeLifecycleOwner({ session: this.session }));
+		lifecycle.start();
 		this.#servedSessionSocket = await serveInteractiveSessionSocket({
 			session: this.session,
 			socket,
+			lifecycle,
 			subagentEventBus: this.#subagentEventBus,
 			firstResponder: this.dialogFirstResponder,
 			mcpManager: this.mcpManager,
@@ -8369,6 +8371,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			upgradeRuntime: (target, canRestart, options) => void this.restart(target, canRestart, options),
 			exitSession: canExit => this.exitIdleSession(canExit),
 			hasPendingHostWork: () => this.hasPendingTerminalWork(),
+			// The local terminal decides. Never broadcast this question to RPC viewers,
+			// including the connection that proposed the change.
+			confirmActorToolChange: (title, message) =>
+				this.#extensionUiController.showHookConfirm(title, message, {
+					signal: AbortSignal.any([this.#dialogLifetime.signal, AbortSignal.timeout(60_000)]),
+					initialIndex: 1,
+				}),
 			modelRuntimeUpgrade,
 			...(generation ? { terminalControl: { generation, refresh: () => this.refreshTerminalAttachment() } } : {}),
 		});
@@ -8580,9 +8589,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			!this.hasPendingTerminalWork() &&
 			canExit();
 		if (!canClose()) return false;
+		this.#retireKind = "sleep";
 		try {
-			if (!(await this.#teardown(canClose))) return false;
+			if (!(await this.#teardown(canClose))) {
+				this.#retireKind = "stop";
+				return false;
+			}
 		} catch (error) {
+			this.#retireKind = "stop";
 			this.#handleTeardownError("close", error);
 			return false;
 		}
@@ -8749,9 +8763,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 		}
 		this.#beginClose();
+		this.#retireKind = "restart";
 		try {
 			await this.#teardown();
 		} catch (error) {
+			this.#retireKind = "stop";
 			this.#handleTeardownError("restart", error);
 			return;
 		}
@@ -8873,6 +8889,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			saveDraft: text => this.sessionManager.saveDraft(text),
 			disposeSession: async reason => {
+				// Release committed: the lifecycle records what this owner's teardown means.
+				if (this.#retireKind === "sleep") this.#nativeLifecycle?.sleeping();
+				else if (this.#retireKind === "stop") this.#nativeLifecycle?.stopped();
 				this.#abortLoopCondition();
 				this.#cancelLoopAutoSubmit();
 				this.#streamPublisher?.dispose();

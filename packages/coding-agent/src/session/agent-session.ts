@@ -106,6 +106,7 @@ import {
 	logger,
 	postmortem,
 	prompt,
+	resolveEquivalentPath,
 	Snowflake,
 	stringProperty,
 	toError,
@@ -299,6 +300,12 @@ import type { VibeModeState } from "../vibe/state";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
 import { type AgentViewSession, isLocalAgentSession } from "./agent-session-handle";
 import {
+	buildActorToolChangeNotice,
+	latestActorToolOverride,
+	type ActorToolChangeNoticeDetails,
+	type ActorToolOverrideSnapshot,
+} from "./actor-tool-change";
+import {
 	asyncJobSnapshot,
 	asyncJobTree,
 	cancelOwnedAsyncJob,
@@ -416,6 +423,8 @@ import {
 	type SessionMailHost,
 } from "./session-mail";
 import { readRuntimeBootIdentity } from "../launch/runtime-generation";
+import type { ContextAssemblyReceipt } from "./context-assembly";
+import { retainContextAssembly } from "./retained-context-assembly";
 import {
 	buildLaunchCompletionBatchMessage,
 	isLaunchCompletionOwner,
@@ -526,7 +535,14 @@ import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
-import { promptDigestOfEntry, SessionTools, type SessionToolsHost } from "./session-tools";
+import {
+	promptDigestOfEntry,
+	SessionTools,
+	type ActorToolChange,
+	type ActorToolFactory,
+	type ActorToolState,
+	type SessionToolsHost,
+} from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { ToolChoiceQueue } from "./tool-choice-queue";
@@ -1144,6 +1160,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Messages queued to be included with the next user prompt as context ("asides"). */
 	#pendingNextTurnMessages: CustomMessage[] = [];
+	/** Committed `actor-tool-change` notices whose live run predates them. The next model
+	 *  request receives each once through the context sink; the journal entry already
+	 *  exists, so they are never re-emitted or persisted again. */
+	#pendingActorToolChangeNotices: CustomMessage<ActorToolChangeNoticeDetails>[] = [];
 	#scheduledHiddenNextTurnGeneration: number | undefined = undefined;
 	/** Queued messages a session path took out of the agent queues to put back later (follow-ups
 	 *  parked behind an IRC wake turn, a session switch's rollback snapshot), in queue order. */
@@ -2727,6 +2747,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			xdev: config.xdev,
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
+			initialContextAssembly: config.initialContextAssembly,
+			getContextAssemblyIdentity: () => {
+				const { bootId, importedGeneration } = readRuntimeBootIdentity();
+				const file = this.sessionManager.getSessionFile();
+				return {
+					sessionId: this.sessionManager.getSessionId(),
+					sessionFile: file ? resolveEquivalentPath(file, { throughMissing: true }) : null,
+					bootId,
+					generation: importedGeneration,
+					provider: this.model?.provider ?? null,
+					model: this.model?.id ?? null,
+				};
+			},
 			skills: config.skills,
 			skillLoadPolicy: config.skillLoadPolicy,
 			skillWarnings: config.skillWarnings,
@@ -2753,9 +2786,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cancel: toolCallId => this.#ttsr.cancelBridgedToolCall(toolCallId),
 		});
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
-		this.agent.setOnModelCallSystemPrompt(prompt => {
+		this.agent.setOnModelCallSystemPrompt((prompt, appendInput) => {
 			this.#tools.recordPrimaryModelCall(prompt);
 			this.#recordModelCallSystemPrompt(prompt);
+			const notice = this.#tools.takePendingToolRosterNotice({
+				baseDelivered: prompt === this.#tools.baseSystemPrompt,
+			});
+			if (notice) appendInput(notice);
+			for (const pending of this.#takePendingActorToolChangeNotices()) {
+				appendInput(pending, { transcript: false });
+			}
 		});
 		this.#obfuscator = config.obfuscator;
 		const providerBoundaryHost: SessionProviderBoundaryHost = {
@@ -3190,6 +3230,65 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Registers teardown to run when this session is disposed (e.g. handle listeners bound to it). */
 	addDisposer(dispose: () => void): void {
 		this.#disposers.push(dispose);
+	}
+
+	/**
+	 * Commits one operator tool-selection change as a visible `actor-tool-change`
+	 * message. The atomic journal entry is the only record of the persistent
+	 * override (`details.override`) that resume restores, and it is painted inline
+	 * without a turn. A live run that predates the change receives the notice at
+	 * its next model request through the context sink: never steering, never a
+	 * second journal entry, never a duplicate event.
+	 *
+	 * The journal entry becomes durable before any model or UI state is published.
+	 * Once it is, a later presentation failure is reported through a notice instead
+	 * of rejecting: the caller must not roll back a selection the journal committed.
+	 */
+	async recordActorToolChange(
+		added: readonly string[],
+		removed: readonly string[],
+		override: ActorToolOverrideSnapshot,
+	): Promise<void> {
+		const publish = await this.#persistActorToolChange(added, removed, override);
+		await publish();
+	}
+
+	async #persistActorToolChange(
+		added: readonly string[],
+		removed: readonly string[],
+		override: ActorToolOverrideSnapshot,
+	): Promise<() => Promise<void>> {
+		const notice = buildActorToolChangeNotice({
+			sessionId: this.sessionManager.getSessionId(),
+			added,
+			removed,
+			override,
+			timestamp: Date.now(),
+		});
+		await this.sessionManager.appendCustomMessageAtomically(notice);
+		return () => this.#publishActorToolChange(notice);
+	}
+
+	async #publishActorToolChange(notice: CustomMessage<ActorToolChangeNoticeDetails>): Promise<void> {
+		try {
+			this.agent.appendMessage(notice);
+			this.#pendingActorToolChangeNotices.push(notice);
+			await this.#emitSessionEvent({ type: "message_start", message: notice }, { detachExtensions: true });
+			await this.#emitSessionEvent({ type: "message_end", message: notice }, { detachExtensions: true });
+		} catch (error) {
+			this.emitNotice(
+				"warning",
+				`Session ${notice.details?.sessionId ?? "unknown"} journaled its tool change, but the inline notice could not be published: ${error instanceof Error ? error.message : String(error)}. The selection is already committed; do not roll it back.`,
+				"actor-tool-change",
+			);
+		}
+	}
+
+	#takePendingActorToolChangeNotices(): CustomMessage<ActorToolChangeNoticeDetails>[] {
+		if (this.#pendingActorToolChangeNotices.length === 0) return [];
+		const pending = this.#pendingActorToolChangeNotices;
+		this.#pendingActorToolChangeNotices = [];
+		return pending;
 	}
 
 	/**
@@ -6436,7 +6535,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#transcriptPinHolders > 0 || Boolean(identity?.actorHandle || identity?.assignments?.length);
 	}
 
-	#assertTranscriptNotPinned(action: string): void {
+	#assertTranscriptNotPinned(action: string, options: { allowActorToolOverrides?: boolean } = {}): void {
+		if (!options.allowActorToolOverrides && this.#tools.hasActorToolOverrides)
+			throw new Error(`Cannot ${action}: this actor has session-specific tool overrides`);
 		if (!this.isTranscriptPinned) return;
 		const reason = this.#transcriptPinHolders > 0 ? "a named viewer" : "an exclusive session identity";
 		throw new Error(`Cannot ${action}: ${reason} pins this transcript`);
@@ -6916,6 +7017,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#cacheWarmer.onRefreshEnd = undefined;
 			this.#cacheWarmer.cancel();
 		}
+		// Retain the last matching assembly only on cooperative disposal, never on inspection
+		// or constructor startup. In particular, a refused restart must not touch a journal.
+		const finalAssembly = this.contextAssemblyReceipt;
+		if (finalAssembly) await retainContextAssembly(this.sessionManager, finalAssembly);
 		this.#recordSessionExit(options.reason ?? "dispose");
 		this.#cancelExitRecorder?.();
 		this.#cancelExitRecorder = undefined;
@@ -7513,6 +7618,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.agent.state.systemPrompt;
 	}
 
+	get contextAssemblyReceipt(): ContextAssemblyReceipt | null {
+		return this.#tools.contextAssemblyReceipt;
+	}
+
 	/** Base system prompt blocks the next turn builds on, before any `before_agent_start` override. */
 	get baseSystemPrompt(): string[] {
 		return this.#tools.baseSystemPrompt;
@@ -7624,6 +7733,46 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	reconcileBuiltinTools(options?: { refreshPrompt?: boolean }): Promise<void> {
 		return this.#tools.reconcileBuiltinTools(options);
+	}
+
+	getActorToolState(): ActorToolState {
+		return this.#tools.getActorToolState();
+	}
+
+	actorToolAllowedByOverride(name: string): boolean {
+		return this.#tools.actorToolAllowedByOverride(name);
+	}
+
+	async configureActorTools(factory: ActorToolFactory): Promise<void> {
+		const saved = latestActorToolOverride(this.sessionManager.getEntries(), this.sessionManager.getSessionId());
+		await this.#tools.configureActorTools(
+			factory,
+			saved ? { added: [...saved.added], removed: [...saved.removed] } : undefined,
+		);
+	}
+
+	async applyActorToolChange(change: ActorToolChange, assertTarget?: () => void): Promise<ActorToolState> {
+		const manager = this.sessionManager;
+		const id = manager.getSessionId();
+		const guard = () => {
+			if (this.#isDisposed) throw new Error("This conversation is closed. Open it before changing its tools.");
+			if (this.isSessionTransitioning) {
+				throw new Error("The conversation is switching or navigating history. Wait for it to finish, then retry.");
+			}
+			if (manager.getSessionId() !== id) {
+				throw new Error("The selected conversation changed. Check which chat is open before retrying.");
+			}
+			if (this.getPlanModeState()?.enabled) throw new Error("Leave Plan mode before changing this chat's tools.");
+			if (this.getVibeModeState()?.enabled) throw new Error("Leave Vibe mode before changing this chat's tools.");
+			if (this.#agentKind !== "main") throw new Error("Tools can only be changed on the main chat, not a subagent.");
+			assertTarget?.();
+		};
+		guard();
+		using _identity = manager.beginIdentityMutation();
+		if (manager.getSessionFile()) await manager.prepareIdentityJournal();
+		return await this.#tools.applyActorToolChange(change, guard, (added, removed, override) =>
+			this.#persistActorToolChange(added, removed, override),
+		);
 	}
 
 	/** Updates source provenance when a live registry entry is replaced or restored. */
@@ -8794,13 +8943,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// input that has not reached #dispatchPrompt yet.
 			const promptGeneration = this.#promptGeneration;
 			const sessionGeneration = this.#sessionGeneration;
-			options = { ...options, assertInputTarget: () => {
-				if (this.#isDisposed || this.#sessionTransitionDepth > 0 ||
-					this.#promptGeneration !== promptGeneration || this.#sessionGeneration !== sessionGeneration) {
-					throw new PromptDroppedError("Targeted input was superseded before admission.");
-				}
-				targetGuard();
-			} };
+			options = {
+				...options,
+				assertInputTarget: () => {
+					if (
+						this.#isDisposed ||
+						this.#sessionTransitionDepth > 0 ||
+						this.#promptGeneration !== promptGeneration ||
+						this.#sessionGeneration !== sessionGeneration
+					) {
+						throw new PromptDroppedError("Targeted input was superseded before admission.");
+					}
+					targetGuard();
+				},
+			};
 		}
 		options?.assertInputTarget?.();
 		return this.#admitSubmission(() => {
@@ -9617,8 +9773,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted" |
-			"assertInputTarget" | "onPromptCommitted"
+			| "toolChoice"
+			| "images"
+			| "skipCompactionCheck"
+			| "solutionSpace"
+			| "onPromptAdmitted"
+			| "assertInputTarget"
+			| "onPromptCommitted"
 		> & {
 			prependMessages?: AgentMessage[];
 			skipPostPromptRecoveryWait?: boolean;
@@ -9833,27 +9994,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A mount delta or catalog rebuild during the await invalidates it: any
 			// additions carried by the delivered base are recorded as announced,
 			// while remaining notice content waits for the next context check.
-			// The roster notice is re-derived from the live delta here and always
-			// delivered, keeping the model's stated availability in lockstep with
-			// the wire tool list even when a roster change landed during maintenance.
 			const xdevMountNotice = previewXdevMountNotice
 				? this.#tools.takePendingXdevMountNotice({
 						baseCatalogDelivered: baseXdevCatalogDelivered,
 						expectedContentKey: previewXdevMountNotice.contentKey,
 					})
 				: undefined;
-			const toolRosterNotice = isUserQueuedMessage(message)
-				? this.#tools.takePendingToolRosterNotice({ baseDelivered: baseXdevCatalogDelivered })
-				: undefined;
 			const evalPreludeNotice = isUserQueuedMessage(message) ? this.#tools.takeEvalPreludeNotice() : undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
 			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
-			if (xdevMountNotice || toolRosterNotice || evalPreludeNotice || sessionAgentNotice || skillNotice) {
+			if (xdevMountNotice || evalPreludeNotice || sessionAgentNotice || skillNotice) {
 				messages.splice(
 					xdevMountNoticeIndex,
 					0,
 					...(xdevMountNotice ? [xdevMountNotice] : []),
-					...(toolRosterNotice ? [toolRosterNotice] : []),
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),
 					...(sessionAgentNotice ? [sessionAgentNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
@@ -14247,6 +14401,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (!switched) throw new Error("Session reload cancelled");
 	}
+	#actorToolJournalSwitchRefusal(targetSessionId: string | undefined): Error {
+		const target = targetSessionId ? `conversation ${targetSessionId}` : "another journal";
+		const resume = targetSessionId ? `omp --resume ${targetSessionId}` : "omp --resume";
+		return new Error(
+			`Cannot switch to ${target}: a session-specific tool selection belongs to its own journal. Reopen that exact saved session with ${resume} instead.`,
+		);
+	}
 	#assertResumeProfile(profile: string | undefined): void {
 		if (profile === this.#rootAgentName) return;
 		throw new Error(
@@ -14300,8 +14461,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
 		if (switchingToDifferentSession) {
-			this.#assertTranscriptNotPinned("switch sessions");
 			const header = await readSessionHeader(sessionPath);
+			const sharesJournalIdentity = header?.id === this.sessionManager.getSessionId();
+			if (!sharesJournalIdentity && this.#tools.hasActorToolOverrides) {
+				throw this.#actorToolJournalSwitchRefusal(header?.id);
+			}
+			this.#assertTranscriptNotPinned("switch sessions", { allowActorToolOverrides: sharesJournalIdentity });
 			if (header) this.#assertResumeProfile(header.rootAgent);
 		}
 		// Emit session_before_switch event (can be cancelled)
@@ -14399,6 +14564,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#sessionInit = undefined;
 			await this.sessionManager.setSessionFile(sessionPath);
 			this.#assertResumeProfile(this.sessionManager.getHeader()?.rootAgent);
+			const adoptedSessionId = this.sessionManager.getSessionId();
+			if (adoptedSessionId !== previousSessionState.sessionId) {
+				if (this.#tools.hasActorToolOverrides) throw this.#actorToolJournalSwitchRefusal(adoptedSessionId);
+				const adopted = latestActorToolOverride(this.sessionManager.getEntries(), adoptedSessionId);
+				if (adopted && (adopted.added.length > 0 || adopted.removed.length > 0)) {
+					throw this.#actorToolJournalSwitchRefusal(adoptedSessionId);
+				}
+			}
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;

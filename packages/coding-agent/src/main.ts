@@ -42,7 +42,12 @@ import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-fla
 import { assertActorProfileBinding } from "./cli/flag-tables";
 import { processFileArguments } from "./cli/file-processor";
 import { buildInitialMessage } from "./cli/initial-message";
-import { resolveLaunchAgent, rootAgentModelSelector, rootAgentToolNames } from "./cli/launch-agent";
+import {
+	resolveLaunchAgent,
+	rootAgentModelSelector,
+	rootAgentToolNames,
+	rootAgentToolProfile,
+} from "./cli/launch-agent";
 import { formatKeyHint, KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import type { SessionPickerOptions } from "@oh-my-pi/pi-tui/apps/session-picker";
 import { fetchBuild } from "./cli/build-service";
@@ -484,10 +489,7 @@ export async function submitInteractiveInput(
 	> &
 		Partial<Pick<InteractiveMode, "loopPrompt" | "pauseLoop">> & {
 			/** Only a real local TUI supplies this; other callers leave mail approval unavailable. */
-			requestMailSendApproval?(
-				request: AgentMailApprovalRequest,
-				signal?: AbortSignal,
-			): Promise<AgentMailApproval>;
+			requestMailSendApproval?(request: AgentMailApprovalRequest, signal?: AbortSignal): Promise<AgentMailApproval>;
 		},
 	session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage" | "resume" | "isStreaming"> &
 		Partial<Pick<AgentSession, "sessionId">>,
@@ -1699,7 +1701,10 @@ export async function buildSessionOptions(
 	const switchedAgent = Boolean(parsed.agent && parsed.agent !== persistedRootAgent);
 	const launchAgentName = parsed.agent ?? persistedRootAgent;
 	const launchAgentCwd = path.resolve(
-		parsed.agentCwd ?? (!switchedAgent ? sessionManager?.getHeader()?.rootAgentCwd : undefined) ?? options.cwd ?? getProjectDir(),
+		parsed.agentCwd ??
+			(!switchedAgent ? sessionManager?.getHeader()?.rootAgentCwd : undefined) ??
+			options.cwd ??
+			getProjectDir(),
 	);
 	let launchAgent: AgentDefinition | undefined;
 	try {
@@ -2048,7 +2053,11 @@ export async function buildSessionOptions(
 		options.toolNames = parsed.tools;
 	} else if (launchAgent) {
 		const tools = rootAgentToolNames(launchAgent);
-		if (tools) options.toolNames = tools;
+		if (tools) {
+			options.toolNames = tools;
+			const profile = rootAgentToolProfile(launchAgent, tools);
+			if (profile) options.rootAgentProfile = profile;
+		}
 	}
 
 	if (parsed.noLsp) {
@@ -2223,6 +2232,7 @@ export async function runRootCommand(
 		// session-critical database connection picks the right busy timeout.
 		// See getDbBusyTimeoutMs().
 		const isProtocolMode = mode === "rpc" || mode === "rpc-ui" || mode === "acp";
+		const rpcAutoTitle = parsedArgs.autoTitle === true && (mode === "rpc" || mode === "rpc-ui");
 		// Protocol modes own stdin; treating it as prompt text would consume JSON-RPC frames before their transports start.
 		const pipedInput = isProtocolMode ? undefined : await logger.time("readPipedInput", readPipedInput);
 		// Without a terminal on stdin the TUI cannot run, so such a launch is always
@@ -2379,12 +2389,7 @@ export async function runRootCommand(
 		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui") {
 			Bun.env.PI_NO_PTY = "1";
 		}
-		if (
-			parsedArgs.noTitle ||
-			parsedArgs.mode === "rpc" ||
-			parsedArgs.mode === "rpc-ui" ||
-			parsedArgs.mode === "acp"
-		) {
+		if (parsedArgs.noTitle || (isProtocolMode && !rpcAutoTitle)) {
 			Bun.env.PI_NO_TITLE = "1";
 		}
 
@@ -2894,7 +2899,7 @@ export async function runRootCommand(
 			options.allowSessionModelFallback = isInteractive;
 			options.settingsApproval = isInteractive;
 			options.tuiTranscript = isInteractive;
-			options.autoTitle = isInteractive;
+			options.autoTitle = isInteractive || rpcAutoTitle;
 			options.deferSkillDescriptionCompression = isInteractive;
 			options.settings = settingsInstance;
 			options.telemetry = startupTelemetry;

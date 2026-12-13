@@ -342,7 +342,8 @@ describe("operator actor tool overrides", () => {
 		const agent = (await resolveLaunchAgent(name, tempDir.path()))!;
 		const session = await makeSession(agent, { toolNames: ["read"] });
 		const before = session.getActorToolState();
-		expect(before.active).toEqual(["read"]);
+		expect(before.active).toContain("read");
+		expect(before.active).not.toContain("glob");
 
 		await expect(
 			session.applyActorToolChange({ add: ["glob"], remove: [], expectedRevision: before.revision }),

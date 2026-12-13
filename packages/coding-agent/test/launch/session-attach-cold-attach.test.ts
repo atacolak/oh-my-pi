@@ -3,14 +3,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type SessionOwnerAttachSelection, createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
+import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { readSessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	FileSessionStorage,
-	isSessionLeaseHeld,
-	type SessionReservation,
-} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { FileSessionStorage, isSessionLeaseHeld } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 interface CreatedSession {
@@ -35,29 +31,14 @@ async function createSession(dir: string, cwd: string, content: string): Promise
 	return { sessionId: session.id, sessionPath };
 }
 
-async function ownerAttachFor(
-	sessionPath: string,
-	reservation: SessionReservation,
-	recent?: SessionOwnerAttachSelection["recent"],
-): Promise<SessionOwnerAttachSelection> {
-	const session = await readSessionInfo(sessionPath);
-	if (!session) throw new Error("Expected a readable session header");
-	return { session, reservation, recent };
-}
-
 describe("createSessionManager adopts the startup gate's reservation", () => {
 	it("opens the cold --resume target under the strict reservation and releases it on close", async () => {
 		using tempDir = TempDir.createSync("@omp-cold-attach-");
 		const cwd = tempDir.path();
 		const { sessionId, sessionPath } = await createSession(tempDir.path(), cwd, "before");
-		const storage = new FileSessionStorage();
-		const reservation = storage.reserveSession(sessionId, sessionPath);
-		const ownerAttach = await ownerAttachFor(sessionPath, reservation);
 		const parsed = parseArgs(["--resume", sessionId, "--session-dir", tempDir.path()]);
 
-		const manager = await createSessionManager(parsed, cwd, Settings.isolated(), async () => "declined", {
-			ownerAttach,
-		});
+		const manager = await createSessionManager(parsed, cwd, Settings.isolated(), async () => "declined");
 		if (!manager) throw new Error("Expected a resumed manager");
 		try {
 			expect(manager.getSessionFile()).toBe(sessionPath);
@@ -81,16 +62,9 @@ describe("createSessionManager adopts the startup gate's reservation", () => {
 		fs.utimesSync(older.sessionPath, now - 120, now - 120);
 		fs.utimesSync(newer.sessionPath, now, now);
 
-		const storage = new FileSessionStorage();
-		const reservation = storage.reserveSession(older.sessionId, older.sessionPath);
-		const ownerAttach = await ownerAttachFor(older.sessionPath, reservation, {
-			sessionPath: older.sessionPath,
-		});
 		const parsed = parseArgs(["--continue", "--session-dir", tempDir.path()]);
 
-		const manager = await createSessionManager(parsed, cwd, Settings.isolated(), async () => "declined", {
-			ownerAttach,
-		});
+		const manager = await createSessionManager(parsed, cwd, Settings.isolated(), async () => "declined");
 		if (!manager) throw new Error("Expected a continued manager");
 		try {
 			expect(manager.getSessionFile()).toBe(older.sessionPath);

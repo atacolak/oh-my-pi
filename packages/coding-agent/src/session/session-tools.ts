@@ -1364,6 +1364,9 @@ export class SessionTools {
 
 	async configureActorTools(factory: ActorToolFactory, saved?: ActorToolOverride): Promise<void> {
 		this.#actorFactory = factory;
+		for (const [name, tool] of this.#toolRegistry) {
+			if (tool instanceof ExtensionToolWrapper) tool.setActorGrantCheck(() => this.actorToolAllowedByOverride(name));
+		}
 		if (!saved) return;
 		await this.runToolRegistryMutation(() => this.#installActorOverride(saved));
 	}
@@ -1400,11 +1403,11 @@ export class SessionTools {
 				removed.add(name);
 			}
 			const override = { added: [...added], removed: [...removed] };
+			const notify = await record(granted, revoked, override);
 			await this.#installActorOverride(override, granted, revoked);
 			assertTarget();
 			this.#actorAdded = added;
 			this.#actorRemoved = removed;
-			const notify = await record(granted, revoked, override);
 			await notify();
 			return this.getActorToolState();
 		});
@@ -1638,7 +1641,10 @@ export class SessionTools {
 	#wrapRuntimeTool(tool: AgentTool): AgentTool {
 		const wrapped = wrapToolWithMetaNotice(tool);
 		const extensionRunner = this.#host.extensionRunner();
-		return extensionRunner ? new ExtensionToolWrapper(wrapped, extensionRunner) : wrapped;
+		if (!extensionRunner) return wrapped;
+		const actorTool = new ExtensionToolWrapper(wrapped, extensionRunner);
+		actorTool.setActorGrantCheck(() => this.actorToolAllowedByOverride(actorTool.name));
+		return actorTool;
 	}
 
 	/** Installs and activates the ephemeral vibe tool set. */
@@ -2209,6 +2215,7 @@ export class SessionTools {
 		const validToolNames: string[] = [];
 		for (const { name, tool } of selectedTools) {
 			if (mountNames.has(name) || evalBound.has(name)) continue;
+			if (tool instanceof ExtensionToolWrapper) tool.setActorGrantCheck(() => this.actorToolAllowedByOverride(name));
 			tools.push(this.#wrapToolForAcpPermission(tool));
 			validToolNames.push(name);
 		}

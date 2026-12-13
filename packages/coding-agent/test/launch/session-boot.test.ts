@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcServer, ipcEndpoint } from "@oh-my-pi/pi-natives";
-import type { DaemonSpec } from "../src/launch/daemon-types";
+import type { DaemonSpec } from "../../src/launch/daemon-types";
 import { removeSyncWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { describe, expect, test } from "bun:test";
 import type { DaemonBrokerClient } from "../../src/launch/client";

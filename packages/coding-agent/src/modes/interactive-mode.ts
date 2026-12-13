@@ -288,7 +288,21 @@ import {
 	getRunningSubagentBadgeRegistry,
 } from "./view-model/overlays/running-subagent-badge";
 import { SessionObserverRegistry } from "../task/session-observer-registry";
-import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
+import {
+	createSessionDetach,
+	createSessionTeardown,
+	type SessionDetach,
+	type SessionTeardown,
+} from "./session-teardown";
+import { NativeLifecycleOwner } from "../session/native-lifecycle-owner";
+import { prepareSessionOwnerIdleRetirement } from "../launch/client";
+import { sessionOwnerContext } from "../launch/session-owner";
+import { getSessionIdleSleepSeconds } from "../session/idle-sleep-policy";
+import { serveInteractiveSessionSocket, type ServedSessionSocket } from "./rpc/rpc-command-surface";
+import type { RpcSessionSocket } from "./rpc/rpc-socket";
+import type { ModelRuntimeUpgrade } from "./rpc/model-runtime-upgrade";
+import { DialogFirstResponder } from "./rpc/dialog-first-responder";
+import { isSessionExitIdle } from "./rpc/rpc-refresh-preflight";
 import { sanitizeStatusText } from "./view-model/chrome/shared";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "./skill-command";
 import type {
@@ -1546,9 +1560,49 @@ export class InteractiveMode implements InteractiveModeContext {
 			scheduledTurn: () => activity.scheduledTurn?.(target) === true,
 			// Delivered only while unblocked, so `target` is the session on screen.
 			onRecap: recap => activity.presentRecap?.(recap),
+			sleep:
+				target === this.session && sessionOwnerContext()
+					? {
+							seconds: () =>
+								getSessionIdleSleepSeconds(
+									this.session.settings,
+									this.sessionManager.getSessionIdentityMetadata(),
+								),
+							canExit: () => this.#canIdleSleep(),
+							exit: canExit => this.#retireIdleOwner(canExit),
+						}
+					: undefined,
 		});
 		if (previous !== target) previous?.refreshIdleMaintenance();
 		target.refreshIdleMaintenance();
+	}
+
+	#canIdleSleep(): boolean {
+		const manager = this.sessionManager;
+		const journal = manager.getCanonicalSessionFile();
+		const hasOwner = journal
+			? manager.hasSessionOwnership()
+			: !manager.isSessionOnDisk() && !manager.requiresSessionFile();
+		return (
+			!this.#isShuttingDown &&
+			!this.#teardownFailed &&
+			!this.#dialogLifetime.signal.aborted &&
+			!this.#servedSessionSocket?.surface.hasPendingInputWork &&
+			!this.#servedSessionSocket?.socket.hasConnectedClients &&
+			hasOwner &&
+			isSessionExitIdle(this.session)
+		);
+	}
+
+	async #retireIdleOwner(canExit: () => boolean): Promise<boolean> {
+		const owner = sessionOwnerContext();
+		if (!owner || !canExit()) return false;
+		await using terminalRetirement = await prepareSessionOwnerIdleRetirement(owner);
+		if (!terminalRetirement || !canExit()) return false;
+		const socket = this.#servedSessionSocket?.socket;
+		using rpcRetirement = socket?.prepareIdleRetirement();
+		if ((socket && !rpcRetirement) || !canExit()) return false;
+		return await this.exitIdleSession(canExit);
 	}
 	get viewSession(): AgentViewSession {
 		return this.#focusController.target ?? this.session;
@@ -1695,6 +1749,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	#pinnedHudOverride: boolean | undefined;
 	#eventBus?: EventBus;
 	#subagentEventBus?: EventBus;
+	#servedSessionSocket: ServedSessionSocket | undefined;
+	readonly dialogFirstResponder = new DialogFirstResponder();
+	#lifecycle: NativeLifecycleOwner | undefined;
+	#detachSession: SessionDetach | undefined;
+	#hangupUnsubscribe: (() => void) | undefined;
 	#eventBusUnsubscribers: Array<() => void> = [];
 	/** Mirror of `tui.mouse`. */
 	#mouseCapture = false;
@@ -2514,6 +2573,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#cleanupUnsubscribe = postmortem.register("session-teardown", reason => {
 			void this.#signalTeardown!(reason);
 		});
+
+		// A hangup detaches the view without disposing the session or cancelling its attach endpoint.
+		this.#detachSession = createSessionDetach({
+			getDraftText: () => richTextToPlainCopy(obfuscateRichText(this.composer.richText(), this.session.obfuscator)),
+			saveDraft: text => this.sessionManager.saveDraft(text),
+			stopView: () => this.#teardownView(true),
+		});
+		this.#hangupUnsubscribe = postmortem.registerHangupHandler(this.#detachSession);
 
 		// Process-global consent gate (subagents resolve through it); `Settings.instance` persists the decision to disk.
 		setAutoQaConsentHandler(
@@ -6693,7 +6760,68 @@ export class InteractiveMode implements InteractiveModeContext {
 		return "deny";
 	}
 
+	/**
+	 * Publish this terminal session's command surface on its attach endpoint.
+	 * The session owns the listener: a client disconnect detaches only that
+	 * client, never the session or a running turn. `owner` carries the broker
+	 * generation of the PTY this publication belongs to, which enables the
+	 * transport-local `terminal_refresh` request for an attaching mirror.
+	 */
+	async attachSessionSocket(
+		socket: RpcSessionSocket | undefined,
+		owner?: { generation: string },
+		modelRuntimeUpgrade?: ModelRuntimeUpgrade,
+	): Promise<void> {
+		if (!socket || this.#servedSessionSocket) return;
+		const lifecycle = (this.#lifecycle ??= new NativeLifecycleOwner({ session: this.session }));
+		lifecycle.start();
+		const generation = owner?.generation ?? sessionOwnerContext()?.id;
+		this.#servedSessionSocket = await serveInteractiveSessionSocket({
+			session: this.session,
+			socket,
+			subagentEventBus: this.#subagentEventBus,
+			mcpManager: this.mcpManager,
+			firstResponder: this.dialogFirstResponder,
+			isShuttingDown: () => this.#isShuttingDown,
+			upgradeRuntime: () => void this.restart(),
+			exitSession: canExit => this.exitIdleSession(canExit),
+			lifecycle,
+			modelRuntimeUpgrade,
+			...(generation ? { terminalControl: { generation, refresh: () => this.refreshTerminalAttachment() } } : {}),
+		});
+	}
+
+	/**
+	 * Reinitialize this session's terminal I/O for a newly attached mirror:
+	 * restart the renderer and force a full repaint from the live component
+	 * tree. The session, its socket, the draft, pending dialogs and any running
+	 * turn stay exactly as they are; only the renderer restarts.
+	 */
+	refreshTerminalAttachment(): void {
+		void this.shell.stop();
+		void this.#frame.start({ resizeScrollback: cfgTuiResizeScrollback.get(this.settings) });
+	}
+
+	/**
+	 * Detach this TUI when the terminal hangs up: persist the draft for
+	 * `--resume`, stop the renderer and its input handling, and keep the
+	 * session, its background jobs, and its attach endpoint serving.
+	 */
+	async detachForHangup(): Promise<void> {
+		await this.#detachSession?.();
+	}
+
 	stop(): void {
+		void this.#servedSessionSocket?.close();
+		this.#servedSessionSocket = undefined;
+		this.#hangupUnsubscribe?.();
+		this.#hangupUnsubscribe = undefined;
+		this.#detachSession = undefined;
+		this.#teardownView();
+	}
+
+	/** Release this mode's TUI-side resources; a hangup keeps pending dialogs answerable by an attached client. */
+	#teardownView(keepPendingDialogs = false): void {
 		this.#cancelStartupBackground?.();
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status
@@ -6709,8 +6837,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#closeAttempt?.abort();
 		this.syncIdleMaintenanceView(null);
 		this.#hidePlanReview();
-		// Pending approvals deny; it stays aborted so queued ones deny on arrival.
-		this.#dialogLifetime.abort();
+		// A real close denies pending approvals; a hangup keeps the lifetime armed for attached clients.
+		if (!keepPendingDialogs) this.#dialogLifetime.abort();
 		this.#streamPublisher?.dispose();
 		this.#streamPublisher = undefined;
 		void this.#recorder?.stop();
@@ -6802,7 +6930,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.session.isDisposed || this.#dialogLifetime.signal.aborted) return;
 		const worktreePlan = await this.#planOwnedWorktreeExit(signal);
 		try {
-			await this.#teardown({ clearResume: true });
+			await this.#teardown({ clearResume: true, beforeDispose: () => this.#lifecycle?.stopped() });
 		} catch (error) {
 			this.#handleTeardownError("close", error);
 			return;
@@ -6818,6 +6946,26 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		await this.#quitHostOwned(0);
+	}
+
+	/** Cooperative sleep retains the journal, draft and worktrees; never forces another owner out. */
+	async exitIdleSession(canExit: () => boolean): Promise<boolean> {
+		if (this.#isShuttingDown || this.#teardownFailed || !canExit()) return false;
+		const controller = new AbortController();
+		if (!(await this.session.confirmClose(controller.signal))) return false;
+		// Both extension decisions and draft storage may await. Admission stays open
+		// until a saved draft and a fresh idle/identity check permit disposal.
+		const canClose = (): boolean =>
+			!this.#isShuttingDown && !this.session.isDisposed && !this.#dialogLifetime.signal.aborted && canExit();
+		if (!canClose()) return false;
+		try {
+			await this.#teardown({ beforeDispose: () => this.#lifecycle?.sleeping() });
+		} catch (error) {
+			this.#handleTeardownError("close", error);
+			return false;
+		}
+		await this.#quitHostOwned(0);
+		return true;
 	}
 
 	#handleTeardownError(action: "close" | "restart", error: unknown): void {
@@ -6961,7 +7109,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Shared `shutdown()`/`restart()` teardown: dispose the session and hand the terminal back.
 	 * `reason` is the dispose reason; absent, running turns are stopped as by a quit.
 	 */
-	async #teardown(options?: { clearResume?: boolean; reason?: postmortem.Reason }): Promise<void> {
+	async #teardown(options?: {
+		clearResume?: boolean;
+		reason?: postmortem.Reason;
+		beforeDispose?: () => void;
+	}): Promise<void> {
 		// A loop condition, auto-submit or goal continuation must not fire into a disposing session.
 		this.#abortLoopCondition();
 		this.#cancelLoopAutoSubmit();
@@ -6981,6 +7133,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#disposeSideRequests();
 			this.#focusController.dispose();
 
+			options?.beforeDispose?.();
 			// The memoized teardown shared with signals (registered in `init()`; before that, dispose directly).
 			if (this.#signalTeardown) await this.#signalTeardown(options?.reason);
 			else
@@ -7017,6 +7170,11 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** True while a foreground submission is accepted but not yet handed to the session. */
 	hasPendingSubmission(): boolean {
 		return this.#pendingSubmittedInput !== undefined;
+	}
+
+	/** Accepted host input that can still turn into work; socket attaches report it as held work. */
+	hasPendingTerminalWork(): boolean {
+		return this.#servedSessionSocket?.surface.hasPendingInputWork === true || this.hasPendingSubmission();
 	}
 
 	async checkShutdownRequested(): Promise<void> {

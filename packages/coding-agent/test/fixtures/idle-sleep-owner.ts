@@ -53,12 +53,10 @@ const { session } = await createAgentSession({
 	rules: [],
 	promptTemplates: [],
 	slashCommands: [],
-	deferSkillDescriptionCompression: true,
-	cacheWarming: false,
 });
 const mode = new InteractiveMode(session, "automatic idle sleep fixture");
 await mode.init({ suppressWelcomeIntro: true });
-mode.editor.setText("retain this unsent draft");
+mode.composer.setText("retain this unsent draft");
 await manager.saveDraft("retain this unsent draft");
 const endpointDir = path.join(cwd, "run");
 await mode.attachSessionSocket(createAgentSessionSocket(session, { endpointDir }));

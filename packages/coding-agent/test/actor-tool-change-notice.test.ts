@@ -58,7 +58,7 @@ describe("actor tool change journal notice", () => {
 	let authStorage: AuthStorage;
 
 	beforeAll(async () => {
-		await initTheme(false);
+		await initTheme();
 	});
 
 	beforeEach(async () => {

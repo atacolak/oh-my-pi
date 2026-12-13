@@ -6252,21 +6252,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const roleProfile = options.rootAgentProfile;
 		const startupRoleToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
 		const profileToolNames = roleProfile ? normalizeToolNames(roleProfile.toolNames) : undefined;
-		if (
-			agentKind === "main" &&
-			!restrictToolNames &&
+		const roleRoster =
 			roleProfile !== undefined &&
 			startupRoleToolNames !== undefined &&
 			profileToolNames !== undefined &&
 			startupRoleToolNames.length === profileToolNames.length &&
-			startupRoleToolNames.every((name, index) => name === profileToolNames[index])
-		) {
+			startupRoleToolNames.every((name, index) => name === profileToolNames[index]);
+		// A role whose roster matches startup owns the baseline; an unprofiled chat with no
+		// explicit toolNames exposes the policy-allowed built-ins. A caller-supplied ceiling
+		// that is not the role roster stays a ceiling, not an actor roster.
+		const actorToolsAvailable =
+			agentKind === "main" && !restrictToolNames && (roleRoster || startupRoleToolNames === undefined);
+		if (actorToolsAvailable) {
+			const rosterNames = roleRoster ? (profileToolNames ?? []) : [];
 			const roleToolFactories: Record<string, ToolFactory> = { ...BUILTIN_TOOLS, ...HIDDEN_TOOLS };
 			const pendingActorTools = new Map<string, Tool>();
 			const actorToolCandidates = [...new Set([...Object.keys(BUILTIN_TOOLS), ...Object.keys(HIDDEN_TOOLS)])].filter(
 				name => name !== "yield",
 			);
-			const plan = await resolveBuiltinToolPlan(toolSession, [...profileToolNames, ...actorToolCandidates]);
+			const plan = await resolveBuiltinToolPlan(toolSession, [...rosterNames, ...actorToolCandidates]);
 			const actorToolAvailable = actorToolCandidates.filter(name => plan.isAllowed(name));
 			const actorToolFactory: ActorToolFactory = {
 				available: () => {
@@ -6281,7 +6285,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				},
 				createTool: async name => {
 					if (!actorToolAvailable.includes(name)) return null;
-					const currentPlan = await resolveBuiltinToolPlan(toolSession, [...profileToolNames, name]);
+					const currentPlan = await resolveBuiltinToolPlan(toolSession, [...rosterNames, name]);
 					if (!currentPlan.isAllowed(name)) return null;
 					const tool = await roleToolFactories[name]?.(toolSession);
 					if (tool) pendingActorTools.set(name, tool);

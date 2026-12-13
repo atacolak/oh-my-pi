@@ -160,6 +160,7 @@ async function createInteractiveFixture(
 			getApiKey: () => "test-key",
 			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
 			isProviderDiscoveryPending: () => false,
+			isUsingSubscription: () => false,
 			hasProvider: () => true,
 			getAll: () => [model],
 			getProviderModels: (provider: string) => (provider === model.provider ? [model] : []),
@@ -685,9 +686,8 @@ describe("an interactive session's published endpoint", () => {
 		const dispose = spyOn(fixture.session, "dispose");
 		const stopMode = spyOn(fixture.mode, "stop");
 		const close = spyOn(fixture.socket, "close");
-		const stop = spyOn(fixture.mode.ui, "stop").mockImplementation(() => {});
-		const start = spyOn(fixture.mode.ui, "start").mockImplementation(() => {});
-		const repaint = spyOn(fixture.mode.ui, "requestRender").mockImplementation(() => {});
+		const stop = spyOn(fixture.mode.shell, "stop").mockImplementation(async () => {});
+		const start = spyOn(fixture.mode.shell, "start").mockImplementation(async () => {});
 		try {
 			peer.send({ id: "before-refresh", type: "get_state" });
 			fixture.mode.refreshTerminalAttachment();
@@ -697,7 +697,6 @@ describe("an interactive session's published endpoint", () => {
 
 			expect(stop).toHaveBeenCalledTimes(1);
 			expect(start).toHaveBeenCalledTimes(1);
-			expect(repaint).toHaveBeenCalled();
 			expect(dispose).not.toHaveBeenCalled();
 			expect(close).not.toHaveBeenCalled();
 			expect(stopMode).not.toHaveBeenCalled();

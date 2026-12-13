@@ -130,8 +130,6 @@ async function createFixture(responses: MockHandler[]): Promise<Fixture> {
 	session.subscribe(() => {});
 	const socket = createAgentSessionSocket(session, { endpointDir: root });
 	const mode = new InteractiveMode(session, "test");
-	mode.ui.requestRender = () => {};
-	mode.ui.terminal.drainInput = async () => {};
 	const quit = Promise.withResolvers<void>();
 	vi.spyOn(postmortem, "quit").mockImplementation(async () => {
 		quit.resolve();

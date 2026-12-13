@@ -5152,16 +5152,40 @@ export class SessionManager {
 	 * transcript sees the exact committed notice rather than a partial append.
 	 */
 	async appendCustomMessageAtomically(message: CustomMessage): Promise<void> {
-		await this.appendEntriesAtomically(() => {
-			this.appendCustomMessageEntry(
-				message.customType,
-				message.content,
-				message.display,
-				message.details,
-				message.attribution,
-				message.timestamp,
+		await this.#withAtomicPersistenceLock(() =>
+			this.#appendEntriesAtomicallyLocked(
+				() => {
+					this.appendCustomMessageEntry(
+						message.customType,
+						message.content,
+						message.display,
+						message.details,
+						message.attribution,
+						message.timestamp,
+					);
+				},
+				{ appendOnly: true, assertCurrent: () => this.#assertJournalUnchangedForAppend() },
+			),
+		);
+	}
+
+	/** Refuse a notice append when another writer changed the journal since this manager last wrote it. */
+	#assertJournalUnchangedForAppend(): void {
+		const file = this.#sessionFile;
+		const expected = this.#expectedDiskSize;
+		if (!file || expected === null || !this.#persist) return;
+		let actual: number;
+		try {
+			actual = this.#storage.statSync(file).size;
+		} catch (error) {
+			if (isEnoent(error)) return;
+			throw error;
+		}
+		if (actual !== expected) {
+			throw new Error(
+				`Session journal changed on disk (${expected} bytes expected, ${actual} found); refusing to append the notice.`,
 			);
-		});
+		}
 	}
 
 	appendCustomMessageEntry<T = unknown>(

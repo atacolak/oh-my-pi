@@ -1,3 +1,4 @@
+import type { DialogFirstResponder } from "./rpc/dialog-first-responder";
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
@@ -781,6 +782,8 @@ export interface InteractiveModeContext {
 	checkShutdownRequested(): Promise<void>;
 
 	// Extension UI integration
+	/** Races TUI dialogs against this session's attached socket clients. */
+	readonly dialogFirstResponder: DialogFirstResponder;
 	setToolUIContext(uiContext: ExtensionUIContext, hasUI: boolean): void;
 	/** Stack extension autocomplete behavior on top of the built-in editor provider. */
 	addAutocompleteProvider(factory: AutocompleteProviderFactory): void;

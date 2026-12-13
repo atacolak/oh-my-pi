@@ -198,7 +198,6 @@ await mode.init({ suppressWelcomeIntro: true, clearInitialTerminalHistory: false
 await mode.renderInitialMessages({ preserveExistingChat: true });
 mode.showStatus(`${START_MARKER}: type "${TYPED_PROMPT}" then Enter`);
 process.stderr.write(bootInstructions.join("\n") + "\n");
-mode.ui.requestRender(true);
 
 const inputLoop = (async () => {
 	for (;;) {

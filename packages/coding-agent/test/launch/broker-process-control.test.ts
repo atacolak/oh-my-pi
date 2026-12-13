@@ -5,7 +5,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
-import type { DaemonSnapshot } from "../src/launch/daemon-types";
+import type { DaemonSnapshot } from "../../src/launch/daemon-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type DaemonBrokerStartOptions, startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
 import { createDaemonBrokerClient, DaemonBrokerRejectedError, type DaemonBrokerClient } from "../../src/launch/client";

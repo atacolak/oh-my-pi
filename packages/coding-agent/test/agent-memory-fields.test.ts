@@ -76,7 +76,7 @@ it("applies parsed numeric policy over persisted settings without dropping expli
 			retainEveryNTurns: 3,
 		},
 	})?.memory;
-	applyAgentMemoryPolicy(settings, policy);
+	applyAgentMemoryPolicy(settings, typeof policy === "object" ? policy : undefined);
 	expect(cfgHindsightAutoRecall.get(settings)).toBe(false);
 	expect(cfgHindsightAutoRetain.get(settings)).toBe(false);
 	expect(cfgHindsightRecallMaxTokens.get(settings)).toBe(16384);
@@ -112,7 +112,7 @@ it("applies recall gears supported by the active release or composed registry", 
 			description: "legacy release compatibility",
 			memory: { recallBudget },
 		})?.memory;
-		applyAgentMemoryPolicy(settings, policy);
+		applyAgentMemoryPolicy(settings, typeof policy === "object" ? policy : undefined);
 		return cfgHindsightRecallBudget.get(settings);
 	};
 	const nativeGears = cfgHindsightRecallBudget.accepts("default");

@@ -125,6 +125,8 @@ export function fakeSettleSession() {
 		waitForStreamEnd: () => flags.whenCleared("isStreaming"),
 		waitForRunEnd: () => flags.whenCleared("isRunActive"),
 		waitForSessionTransition: () => flags.whenCleared("isSessionTransitioning"),
+		hasPendingAsyncWork: () => false,
+		settleAsyncWork: async () => {},
 		waitForQueueDrain: () => flags.whenQueueDrained(),
 	};
 }

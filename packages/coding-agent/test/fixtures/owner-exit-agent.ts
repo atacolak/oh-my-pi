@@ -35,8 +35,6 @@ const { session } = await createAgentSession({
 	enableLsp: false,
 });
 const mode = new InteractiveMode(session, "owner exit fixture");
-mode.ui.requestRender = () => {};
-mode.ui.terminal.drainInput = async () => {};
 const endpointDir = path.join(process.cwd(), "run");
 await mode.attachSessionSocket(createAgentSessionSocket(session, { endpointDir }));
 const receipt = await getRpcRuntimeRestartReceipt(session);

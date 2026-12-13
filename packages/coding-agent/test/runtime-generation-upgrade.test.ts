@@ -942,8 +942,6 @@ describe("InteractiveMode.restart across an in-place upgrade", () => {
 			modelRegistry,
 		});
 		const mode = new InteractiveMode(session, "test");
-		mode.ui.requestRender = () => {};
-		mode.ui.terminal.drainInput = async () => {};
 		process.argv = [originalArgv[0], originalArgv[1], ...argv];
 		const exec = vi.spyOn(natives, "execReplace").mockImplementation(() => undefined as never);
 		const nativeSpawn = Bun.spawn;
@@ -961,7 +959,7 @@ describe("InteractiveMode.restart across an in-place upgrade", () => {
 				session,
 				socket,
 				upgradeRuntime: (selected, canRestart?: () => boolean) => {
-					pendingRestart = mode.restart(selected, canRestart);
+					pendingRestart = mode.restart();
 				},
 			});
 			try {
@@ -974,7 +972,7 @@ describe("InteractiveMode.restart across an in-place upgrade", () => {
 				await served.close();
 			}
 		} else {
-			await mode.restart(target);
+			await mode.restart();
 		}
 		const command =
 			process.platform === "win32"

@@ -45,6 +45,7 @@ import type {
 } from "../../extensibility/extensions";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
 import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
+import type { DialogFirstResponder } from "../rpc/dialog-first-responder";
 import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
 import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
@@ -112,6 +113,75 @@ import { extensionOverlay } from "./extension-ui-blocks";
 /** Footer hint for a guest-rendered ask selector: the host can't know the guest's bindings, so the defaults. */
 function guestAskHelpText(enterAction: string, extra = ""): string {
 	return `${formatKeyHints(["up", "down"])} navigate  ${formatKeyHint("enter")} ${enterAction}  ${extra}${formatKeyHint("escape")} cancel`;
+}
+
+/**
+ * Race the terminal presentation of every dialog against attached socket
+ * clients. The non-dialog surface (status, widgets, theme, editor text) stays
+ * exactly the terminal's; request/response dialogs are wrapped.
+ */
+function withFirstResponder(uiContext: ExtensionUIContext, responder: DialogFirstResponder): ExtensionUIContext {
+	const descriptors = Object.getOwnPropertyDescriptors(uiContext);
+	descriptors.select = {
+		configurable: true,
+		enumerable: true,
+		writable: true,
+		value: (title: string, options: ExtensionUISelectItem[], dialogOptions?: ExtensionUIDialogOptions) =>
+			responder.select(merged => uiContext.select(title, options, merged), title, options, dialogOptions),
+	};
+	descriptors.confirm = {
+		configurable: true,
+		enumerable: true,
+		writable: true,
+		value: (title: string, message: string, dialogOptions?: ExtensionUIDialogOptions) =>
+			responder.confirm(merged => uiContext.confirm(title, message, merged), title, message, dialogOptions),
+	};
+	descriptors.input = {
+		configurable: true,
+		enumerable: true,
+		writable: true,
+		value: (title: string, placeholder?: string, dialogOptions?: ExtensionUIDialogOptions) =>
+			responder.input(merged => uiContext.input(title, placeholder, merged), title, placeholder, dialogOptions),
+	};
+	descriptors.editor = {
+		configurable: true,
+		enumerable: true,
+		writable: true,
+		value: (
+			title: string,
+			prefill?: string,
+			dialogOptions?: ExtensionUIDialogOptions,
+			editorOptions?: { promptStyle?: boolean },
+		) =>
+			responder.editor(
+				merged => uiContext.editor(title, prefill, merged, editorOptions),
+				title,
+				prefill,
+				dialogOptions,
+				editorOptions,
+			),
+	};
+	const askDialog = uiContext.askDialog;
+	if (askDialog) {
+		descriptors.askDialog = {
+			configurable: true,
+			enumerable: true,
+			writable: true,
+			value: (questions: ExtensionAskDialogQuestion[], dialogOptions?: ExtensionUIDialogOptions) =>
+				responder.askDialog(merged => askDialog(questions, merged), questions, dialogOptions),
+		};
+	}
+	const formDialog = uiContext.formDialog;
+	if (formDialog) {
+		descriptors.formDialog = {
+			configurable: true,
+			enumerable: true,
+			writable: true,
+			value: (html: string, dialogOptions?: ExtensionUIDialogOptions) =>
+				responder.formDialog(merged => formDialog(html, merged), html, dialogOptions),
+		};
+	}
+	return Object.create(Object.getPrototypeOf(uiContext), descriptors) as ExtensionUIContext;
 }
 
 const ASK_OTHER_OPTION = "Other (type your own)";
@@ -356,8 +426,9 @@ export class ExtensionUiController {
 			setToolsExpanded: expanded => this.ctx.setToolsExpanded(expanded),
 			openTerminal: launchTerminal,
 		};
-		this.ctx.setToolUIContext(uiContext, true);
-		this.#toolUIContext = uiContext;
+		const enrichedUiContext = withFirstResponder(uiContext, this.ctx.dialogFirstResponder);
+		this.ctx.setToolUIContext(enrichedUiContext, true);
+		this.#toolUIContext = enrichedUiContext;
 		this.ctx.session.setUsageFallbackConfirmer?.((confirmation, signal) => {
 			const reserve =
 				confirmation.remainingPercent === undefined
@@ -497,7 +568,13 @@ export class ExtensionUiController {
 			},
 		};
 
-		extensionRunner.initialize(actions, contextActions, commandActions, uiContext, "tui");
+		extensionRunner.initialize(
+			actions,
+			contextActions,
+			commandActions,
+			withFirstResponder(uiContext, this.ctx.dialogFirstResponder),
+			"tui",
+		);
 		extensionRunner.onError((error: ExtensionError) => {
 			this.showExtensionError(error.extensionPath, error.error);
 		});

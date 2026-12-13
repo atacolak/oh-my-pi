@@ -237,6 +237,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 	declare label: string;
 	declare strict: boolean;
 	readonly #agent: ExtensionAgentIdentity | undefined;
+	#roleGrantRevoked = false;
+	#actorGrantAllowed: (() => boolean) | undefined;
 
 	constructor(
 		private tool: AgentTool<TParameters, TDetails>,
@@ -245,6 +247,20 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 	) {
 		this.#agent = agent;
 		applyToolProxy(tool, this);
+	}
+
+	/** Queued calls may still hold this instance after its role grant is withdrawn. */
+	revokeRoleGrant(): void {
+		this.#roleGrantRevoked = true;
+	}
+
+	setActorGrantCheck(check: () => boolean): void {
+		this.#actorGrantAllowed = check;
+	}
+
+	#assertRoleGrant(): void {
+		if (this.#roleGrantRevoked || this.#actorGrantAllowed?.() === false)
+			throw new Error(`Tool permission revoked: ${this.name}`);
 	}
 
 	/**
@@ -263,6 +279,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		onUpdate?: AgentToolUpdateCallback<TDetails, TParameters>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<TDetails, TParameters>> {
+		this.#assertRoleGrant();
 		const secrets = context?.toolSecrets;
 		if (!secrets) return withToolApprovalScope(() => this.#execute(toolCallId, params, signal, onUpdate, context));
 		try {

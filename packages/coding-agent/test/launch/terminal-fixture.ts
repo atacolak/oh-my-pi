@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { DaemonSpec } from "../src/launch/daemon-types";
+import type { DaemonSpec } from "../../src/launch/daemon-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { startDaemonBrokerFromEnvironment } from "../../src/launch/broker";

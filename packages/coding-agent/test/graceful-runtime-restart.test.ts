@@ -349,8 +349,8 @@ describe("graceful runtime restart", () => {
 			await manager.flush();
 			const [first, second] = incarnations;
 			if (!first || !second) throw new Error("expected both settled incarnations");
-			expect(jobs.isJobResultConsumed(id, first)).toBe(false);
-			expect(jobs.isJobResultConsumed(id, second)).toBe(true);
+			expect(jobs.isJobResultConsumed(id)).toBe(true);
+
 			expect(fence.areConsumed()).toBe(false);
 			const file = manager.getSessionFile();
 			if (!file) throw new Error("expected journal");

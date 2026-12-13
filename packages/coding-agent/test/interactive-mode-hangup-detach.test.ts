@@ -19,8 +19,8 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { Composer } from "@oh-my-pi/pi-coding-agent/ui/composer/composer";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 import { getProjectDir, postmortem, setProjectDir, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
 import * as utils from "@oh-my-pi/pi-utils";
 import { createTestSession, type TestSessionContext } from "./utilities";
@@ -79,6 +79,7 @@ class SocketPeer {
 
 describe("terminal hangup detaches the view, not the session", () => {
 	let tmp: string;
+	let terminal: ModeTerminal | undefined;
 	let originalProject: string;
 	let testSession: TestSessionContext | undefined;
 	let mode: InteractiveMode | undefined;
@@ -125,6 +126,8 @@ describe("terminal hangup detaches the view, not the session", () => {
 	afterEach(async () => {
 		mode?.stop();
 		mode = undefined;
+		terminal?.dispose();
+		terminal = undefined;
 		await socket?.close();
 		socket = undefined;
 		if (testSession) {
@@ -150,8 +153,8 @@ describe("terminal hangup detaches the view, not the session", () => {
 		cfgStartupShowSplash.override(session.settings, false);
 		cfgMarketplaceAutoUpdate.override(session.settings, "off");
 		vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => {});
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, new Composer());
-		spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
+		terminal = createModeTerminal();
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
 		socket = createAgentSessionSocket(session, { endpointDir: tmp });
 		await mode.attachSessionSocket(socket);
 		await mode.init({ suppressWelcomeIntro: true, autoStartCollab: false });
@@ -174,7 +177,7 @@ describe("terminal hangup detaches the view, not the session", () => {
 	it("keeps the session and its attach endpoint serving after the hangup path runs", async () => {
 		const { session, endpoint } = await startMode();
 		const draft = "unsent draft before the terminal vanished";
-		mode!.editor.setText(draft);
+		mode!.composer.setText(draft);
 
 		// The endpoint answered before the hangup, so the post-detach answer
 		// cannot come from a listener that was already dead.

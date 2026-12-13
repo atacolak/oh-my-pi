@@ -18,8 +18,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { consumeSessionOwnerContext } from "../../src/launch/session-owner";
-import { MAIN_AGENT_ID } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 
 const [controlDir, endpointDir, sessionDir] = process.argv.slice(2);
@@ -87,7 +86,7 @@ backgroundJobs.register(
 );
 
 const socket = createAgentSessionSocket(session, { endpointDir });
-const mode = new InteractiveMode(session, "fixture", undefined, undefined, undefined, undefined, new Composer());
+const mode = new InteractiveMode(session, "fixture");
 await mode.attachSessionSocket(socket, { generation: owner.id });
 await mode.init({ suppressWelcomeIntro: true });
 

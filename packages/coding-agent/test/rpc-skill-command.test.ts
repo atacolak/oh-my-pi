@@ -123,6 +123,7 @@ describe("dispatchRpcSkillPrompt", () => {
 				isStreaming: false,
 				hasAdmittedSubmission: false,
 				queuedMessageCount: 0,
+				hasPendingAsyncWork: () => false,
 			},
 			frame => options.onResult?.(frame),
 		);

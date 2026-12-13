@@ -5923,15 +5923,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#openRun();
 			this.#runEpoch++;
 			this.#maintenance.noteTurnStarted();
-			// One indexed row per run. The trigger kind is left unset until the caller
-			// that knows it (a prompt source) can name it; inventing "user" here would
-			// mislabel mail- and job-driven runs. The leaf is the exact entry the run
-			// starts from, which is what makes an episode row joinable to its `.jsonl`
-			// slice without guessing by timestamp.
-			this.sessionManager.startAgentEpisode({
-				focusTitle: this.sessionManager.getSessionName() ?? null,
-				startEntryId: this.sessionManager.getLeafId(),
-			});
+
 		}
 		// This must happen before event fan-out awaits: streamed tool-call deltas
 		// can otherwise queue validation that a delayed turn-start reset erases.

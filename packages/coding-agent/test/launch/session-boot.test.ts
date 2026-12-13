@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcServer, ipcEndpoint } from "@oh-my-pi/pi-natives";
-import type { DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonSpec } from "../../src/launch/daemon-types";
 import { removeSyncWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { describe, expect, test } from "bun:test";
 import type { DaemonBrokerClient } from "../../src/launch/client";
@@ -254,6 +254,7 @@ describe("bootBrokeredOwner", () => {
 		} as unknown as DaemonBrokerClient;
 		const previousIdentity = new Map(SESSION_OWNER_IDENTITY_KEYS.map(key => [key, process.env[key]]));
 		for (const key of previousIdentity.keys()) delete process.env[key];
+		process.env.ACTOR_NAME = "argon";
 		process.env.HCOM_PROCESS_ID = "launcher-process-id";
 		process.env.HCOM_INSTANCE_NAME = "argon";
 		process.env.HCOM_LAUNCHED = "1";
@@ -276,11 +277,8 @@ describe("bootBrokeredOwner", () => {
 			await server.close();
 			removeSyncWithRetries(endpointDir);
 		}
-		expect(launched?.identity).toEqual({
-			HCOM_PROCESS_ID: "launcher-process-id",
-			HCOM_INSTANCE_NAME: "argon",
-			HCOM_LAUNCHED: "1",
-		});
+		// The native actor handle supersedes the launcher's retired HCOM binding (b787e9806f).
+		expect(launched?.identity).toEqual({ ACTOR_NAME: "argon" });
 		expect(launched?.env).toEqual({ [SESSION_RUN_DIR_ENV]: endpointDir, PI_NO_TITLE: process.env.PI_NO_TITLE ?? "" });
 	});
 });

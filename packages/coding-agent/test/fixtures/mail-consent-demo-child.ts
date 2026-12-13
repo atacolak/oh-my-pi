@@ -23,7 +23,7 @@ import { assignSessionIdentity } from "@oh-my-pi/pi-coding-agent/session/session
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AGENT_MAIL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-mail";
 import { NativeSessionService } from "@oh-my-pi/pi-coding-agent/session/session-service";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -106,7 +106,9 @@ const mock = createMockModel({
 				: typeof lastUser.content === "string"
 					? lastUser.content
 					: lastUser.content
-							.map(block => (isRecord(block) && block.type === "text" && typeof block.text === "string" ? block.text : ""))
+							.map(block =>
+								isRecord(block) && block.type === "text" && typeof block.text === "string" ? block.text : "",
+							)
 							.join("");
 		if (!text.includes("games")) {
 			return { content: [{ type: "text", text: `Type exactly: ${TYPED_PROMPT}` }] };
@@ -127,7 +129,7 @@ const sender = await createAgentSession({
 	modelRegistry: new ModelRegistry(authStorage),
 	settings: Settings.isolated({
 		"compaction.enabled": false,
-		"async.enabled": false,
+		"async.printWake": false,
 		"spelling.autocomplete": "off",
 	}),
 	model,
@@ -196,7 +198,6 @@ await mode.init({ suppressWelcomeIntro: true, clearInitialTerminalHistory: false
 await mode.renderInitialMessages({ preserveExistingChat: true });
 mode.showStatus(`${START_MARKER}: type "${TYPED_PROMPT}" then Enter`);
 process.stderr.write(bootInstructions.join("\n") + "\n");
-mode.ui.requestRender(true);
 
 const inputLoop = (async () => {
 	for (;;) {
@@ -240,7 +241,13 @@ interface JournalMailFacts {
 async function readJournalMail(): Promise<JournalMailFacts> {
 	const manager = await SessionManager.open(recipientSessionFile);
 	try {
-		const facts: JournalMailFacts = { stored: 0, requests: 0, messageIds: [], senderHandles: [], targetBootIdNull: false };
+		const facts: JournalMailFacts = {
+			stored: 0,
+			requests: 0,
+			messageIds: [],
+			senderHandles: [],
+			targetBootIdNull: false,
+		};
 		for (const entry of manager.getEntries()) {
 			if (entry.type !== "custom" || entry.customType !== AGENT_MAIL_CUSTOM_TYPE) continue;
 			const data: unknown = entry.data;

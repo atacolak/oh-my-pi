@@ -1,5 +1,4 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import {
 	getAgentDir,
@@ -9,6 +8,7 @@ import {
 	normalizeProfileName,
 	refreshDirsFromEnv,
 } from "./dirs";
+import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
@@ -79,7 +79,7 @@ export function filterProcessEnv(env: Record<string, string | undefined>): Recor
  * so forwarding them to a child shell makes `git` ignore the command's `cwd`
  * and mutate the wrong worktree or index. Stripped from child shell envs so git
  * rediscovers the repository from the working directory. Mirrors the
- * `env_remove` list in `crates/pi-vcs/src/git/cli.rs`.
+ * `env_remove` list in `crates/vcs/src/git/cli.rs`.
  */
 const GIT_REPO_LOCATION_ENV_NAMES = [
 	"GIT_DIR",
@@ -497,11 +497,11 @@ function loadLaunchCwdDotenv(
 	return { launchEnv, expandedLaunchEnv };
 }
 
-// Eagerly parse the user's $HOME/.env and the current project's .env (from cwd)
-const homeEnv = parseEnvFile(path.join(os.homedir(), ".env"));
+// Eagerly parse the user's $HOME/.env and the launch project's .env
+const homeEnv = parseEnvFile(path.join(homeDir, ".env"));
 const piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
 const agentEnv = parseEnvFile(path.join(getAgentDir(), ".env"));
-const projectEnv = parseEnvFile(path.join(process.cwd(), ".env"));
+const projectEnv = parseEnvFile(path.join(launchProjectDir, ".env"));
 
 for (const key of Object.keys(Bun.env)) {
 	const value = Bun.env[key];
@@ -610,9 +610,8 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 refreshDirsFromEnv();
 
 const launchProjectDotenv = (() => {
-	const cwd = process.cwd();
 	const processValues = filterProcessEnv(process.env);
-	const loaded = loadLaunchCwdDotenv(cwd, processValues, launchEnvValues);
+	const loaded = loadLaunchCwdDotenv(launchProjectDir, processValues, launchEnvValues);
 	const names = new Set(Object.keys(loaded.launchEnv));
 	if (loaded.fallbackLaunchEnv) {
 		for (const key in loaded.fallbackLaunchEnv) names.add(key);

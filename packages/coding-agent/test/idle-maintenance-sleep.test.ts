@@ -41,7 +41,7 @@ interface HarnessOptions {
 	/** Fixed seconds, or a live probe such as the operator's configured default. */
 	seconds?: number | (() => number);
 	canExit?: boolean;
-	settings?: Settings | Record<string, boolean | number>;
+	settings?: Settings | Record<string, unknown>;
 	contextTokens?: number;
 	/** Leading `exit` invocations that reject instead of awaiting a decision. */
 	exitFailures?: number;
@@ -66,10 +66,19 @@ function createHarness(options: HarnessOptions = {}): Harness {
 		queuedMessageCount: 0,
 		hasPendingAsyncWork: () => false,
 		settleAsyncWork: async () => {},
+		sessionManager: { episodeId: null, getSessionName: () => undefined },
+		isRunActive: false,
+		isCompacting: false,
+		isSessionTransitioning: false,
+		waitForRunEnd: async () => {},
 		waitForIdle: async () => {},
 		waitForAdmittedSubmissions: async () => {},
 		messages: [],
 		model: undefined,
+		promptCacheEntry: undefined,
+		isSpotlightCompactionAvailable: () => false,
+		getGoalModeState: () => undefined,
+		getTodoPhases: () => [],
 		getContextUsage: () => {
 			if (options.contextTokens === undefined) return undefined;
 			return { tokens: options.contextTokens };
@@ -328,6 +337,7 @@ describe("IdleMaintenance idle sleep", () => {
 			contextTokens: 500,
 			settings: {
 				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["handoff"],
 				"compaction.idleThresholdTokens": 100,
 				"compaction.idleTimeoutSeconds": 60,
 			},

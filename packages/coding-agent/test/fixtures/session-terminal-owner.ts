@@ -18,9 +18,8 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { consumeSessionOwnerContext } from "../../src/launch/session-owner";
-import { MAIN_AGENT_ID } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 
 const [controlDir, endpointDir, sessionDir] = process.argv.slice(2);
 if (!controlDir || !endpointDir || !sessionDir) {
@@ -87,8 +86,10 @@ backgroundJobs.register(
 );
 
 const socket = createAgentSessionSocket(session, { endpointDir });
-const mode = new InteractiveMode(session, "fixture", undefined, undefined, undefined, undefined, new Composer());
+const mode = new InteractiveMode(session, "fixture");
 await mode.attachSessionSocket(socket, { generation: owner.id });
+// The screen host owns stdout after init. The ready event below still waits for init.
+process.stdout.write("OWNER_READY\n");
 await mode.init({ suppressWelcomeIntro: true });
 
 emit("ready", {
@@ -102,4 +103,8 @@ emit("ready", {
 	sidecarPath: socket.sidecarPath,
 	backgroundPid: backgroundProcess.pid,
 });
-process.stdout.write("OWNER_READY\n");
+
+// The real root command, not InteractiveMode.init, consumes submitted input.
+const { submitInteractiveInput } = await import("../../src/main");
+mode.settleStartupRun();
+while (true) await submitInteractiveInput(mode, session, await mode.getUserInput());

@@ -5,7 +5,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
-import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonSnapshot } from "../../src/launch/daemon-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type DaemonBrokerStartOptions, startDaemonBrokerFromEnvironment } from "../../src/launch/broker";
 import { createDaemonBrokerClient, DaemonBrokerRejectedError, type DaemonBrokerClient } from "../../src/launch/client";
@@ -258,7 +258,7 @@ describe("daemon broker guarded process control", () => {
 		const marker = path.join(projectDir, "generation-marker");
 		const script = [
 			`const marker = ${JSON.stringify(marker)};`,
-			'if (!(await Bun.file(marker).exists())) {',
+			"if (!(await Bun.file(marker).exists())) {",
 			'\tawait Bun.write(marker, "1");',
 			"\tsetTimeout(() => process.exit(0), 300);",
 			"} else {",
@@ -421,9 +421,9 @@ describe("daemon guarded stop protocol", () => {
 	});
 
 	it("keeps a legacy stop request field for field", () => {
-		expect(JSON.stringify(parseDaemonWireRequest(wire({ op: "stop", name: "owner", timeoutMs: 1_500 })).operation)).toBe(
-			'{"op":"stop","name":"owner","timeoutMs":1500}',
-		);
+		expect(
+			JSON.stringify(parseDaemonWireRequest(wire({ op: "stop", name: "owner", timeoutMs: 1_500 })).operation),
+		).toBe('{"op":"stop","name":"owner","timeoutMs":1500}');
 	});
 
 	it("rejects guarded stop without an exact generation", () => {

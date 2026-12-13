@@ -26,8 +26,8 @@ const PACKAGE_ROOT = path.resolve(import.meta.dir, "../..");
 
 interface OwnerReport {
 	pid: number;
-	context: { projectDir: string; name: string; id: string };
-	liveContext: { projectDir: string; name: string; id: string } | null;
+	context: { projectDir: string; runtimeDir: string; name: string; id: string };
+	liveContext: { projectDir: string; runtimeDir: string; name: string; id: string } | null;
 	endpoint: string | null;
 	sidecarPath: string | null;
 	sessionId: string;
@@ -111,7 +111,7 @@ describe("session owner context", () => {
 			name: "mind-a",
 			projectDir: "/p",
 			argv: ["--resume", "sess-1"],
-			identity: { HCOM_PROCESS_ID: "21b683ec", HCOM_LAUNCHED: "1" },
+			identity: { ACTOR_NAME: "native_actor", HCOM_PROCESS_ID: "retired", HCOM_LAUNCHED: "1" },
 			env: { [SESSION_OWNER_CONTEXT_ENV]: "stale", KEEP: "1" },
 		});
 
@@ -122,7 +122,7 @@ describe("session owner context", () => {
 			persist: true,
 			detached: false,
 			restart: "no",
-			identity: { HCOM_PROCESS_ID: "21b683ec", HCOM_LAUNCHED: "1" },
+			identity: { ACTOR_NAME: "native_actor" },
 			env: { KEEP: "1" },
 		});
 		expect(spec.args.slice(-3)).toEqual([SESSION_OWNER_WORKER_ARG, "--resume", "sess-1"]);
@@ -178,7 +178,7 @@ describe("session owner CLI dispatch", () => {
 
 describe("session owner through the broker", () => {
 	it("publishes the owning process's pid and broker coordinates", async () => {
-		await withTerminalBroker(async ({ client, projectDir }) => {
+		await withTerminalBroker(async ({ client, projectDir, runtimeDir }) => {
 			using tempDir = TempDir.createSync("@omp-owner-publish-");
 			const endpointDir = path.join(tempDir.path(), "endpoints");
 			const reportFile = path.join(tempDir.path(), "report.json");
@@ -205,7 +205,7 @@ describe("session owner through the broker", () => {
 				if (started.op !== "terminal_start") throw new Error("unexpected terminal_start result");
 				const report = await waitForJson<OwnerReport>(reportFile);
 
-				expect(report.context).toEqual({ projectDir, name, id: started.daemon.id });
+				expect(report.context).toEqual({ projectDir, runtimeDir, name, id: started.daemon.id });
 				expect(report.liveContext).toEqual(report.context);
 				expect(started.daemon.pid).toBe(report.pid);
 				expect(report.pid).not.toBe(process.pid);

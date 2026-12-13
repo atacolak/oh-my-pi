@@ -75,6 +75,7 @@ function createHarness(options: HarnessOptions = {}) {
 			extensionRunner: () => undefined,
 			clientBridge: () => undefined,
 			agentKind: () => "main",
+			mcpStartupMount: () => false,
 			isDisposed: () => false,
 			isStreaming: () => false,
 			steeringArrivalSignal: () => new AbortController().signal,

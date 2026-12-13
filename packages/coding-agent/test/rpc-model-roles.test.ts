@@ -19,7 +19,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import type { RpcCommand, RpcResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 
 function model(id: string): Model {
 	const found = getBundledModel("anthropic", id);

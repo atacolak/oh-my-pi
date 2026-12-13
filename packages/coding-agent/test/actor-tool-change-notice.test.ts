@@ -19,9 +19,9 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, type CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { type } from "@oh-my-pi/omptype";
-import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 
 const ACTOR_TOOL_CHANGE_MESSAGE_TYPE = "actor-tool-change";
 const NOTICE_MARKER = 'id="actor-tool-change"';
@@ -58,7 +58,7 @@ describe("actor tool change journal notice", () => {
 	let authStorage: AuthStorage;
 
 	beforeAll(async () => {
-		await initTheme(false);
+		await initTheme();
 	});
 
 	beforeEach(async () => {
@@ -146,7 +146,7 @@ describe("actor tool change journal notice", () => {
 
 	it("injects a mid-run change at the next model request without steering or a second journal entry", async () => {
 		const sessionManager = SessionManager.inMemory();
-		let created: AgentSession | undefined;
+		const holder: { current?: AgentSession } = {};
 		let queuedAfterRecord = false;
 		const probe: AgentTool = {
 			name: "probe",
@@ -154,11 +154,11 @@ describe("actor tool change journal notice", () => {
 			description: "Records an operator tool change",
 			parameters: type({}),
 			execute: async () => {
-				await created!.recordActorToolChange(["agent_mail"], [], {
+				await holder.current!.recordActorToolChange(["agent_mail"], [], {
 					added: ["agent_mail"],
 					removed: [],
 				});
-				queuedAfterRecord = created!.agent.hasQueuedMessages();
+				queuedAfterRecord = holder.current!.agent.hasQueuedMessages();
 				return { content: [{ type: "text", text: "RECORDED" }] };
 			},
 		};
@@ -170,7 +170,8 @@ describe("actor tool change journal notice", () => {
 				{ content: ["Done"] },
 			],
 		});
-		created = made.session;
+		holder.current = made.session;
+		const created = made.session;
 
 		await created.prompt("go");
 		await created.waitForIdle();
@@ -209,7 +210,7 @@ describe("actor tool change journal notice", () => {
 		});
 		await Promise.all(dispatched);
 
-		const rendered = Bun.stripANSI(ctx.chatContainer.render(120).join("\n"));
+		const rendered = Bun.stripANSI(renderTranscript(ctx, 120).join("\n"));
 		expect(rendered).toContain("Tool access updated");
 		expect(rendered).toContain("+agent_mail");
 		expect(rendered).toContain("-bash");

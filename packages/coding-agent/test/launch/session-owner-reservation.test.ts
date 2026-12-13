@@ -255,15 +255,17 @@ describe("strict session reservation", () => {
 				} else {
 					const openWriter = FileSessionStorage.prototype.openWriter;
 					let removed = false;
-					const spy = vi
-						.spyOn(FileSessionStorage.prototype, "openWriter")
-						.mockImplementation(function (this: FileSessionStorage, file, options) {
-							if (file === sessionPath && !removed) {
-								removed = true;
-								fs.unlinkSync(file);
-							}
-							return openWriter.call(this, file, options);
-						});
+					const spy = vi.spyOn(FileSessionStorage.prototype, "openWriter").mockImplementation(function (
+						this: FileSessionStorage,
+						file,
+						options,
+					) {
+						if (file === sessionPath && !removed) {
+							removed = true;
+							fs.unlinkSync(file);
+						}
+						return openWriter.call(this, file, options);
+					});
 					stopInterference = () => spy.mockRestore();
 				}
 				manager.appendMessage(userTurn("must not reach a missing or foreign journal"));
@@ -323,12 +325,15 @@ describe("strict session reservation", () => {
 					};
 					const syncWrite = FileSessionStorage.prototype.writeLinesSync;
 					const atomicWrite = FileSessionStorage.prototype.writeLinesAtomic;
-					const syncSpy = vi
-						.spyOn(FileSessionStorage.prototype, "writeLinesSync")
-						.mockImplementation(function (this: FileSessionStorage, file, lines, options) {
-							race(file);
-							return syncWrite.call(this, file, lines, options);
-						});
+					const syncSpy = vi.spyOn(FileSessionStorage.prototype, "writeLinesSync").mockImplementation(function (
+						this: FileSessionStorage,
+						file,
+						lines,
+						options,
+					) {
+						race(file);
+						return syncWrite.call(this, file, lines, options);
+					});
 					let forcedSync = false;
 					const receiver = manager;
 					const atomicSpy = vi

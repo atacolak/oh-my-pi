@@ -26,7 +26,10 @@ import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storag
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { watchNativeLifecycle } from "@oh-my-pi/pi-coding-agent/session/native-lifecycle-feed";
-import { type NativeLifecycleCursor, readNativeLifecycle } from "@oh-my-pi/pi-coding-agent/session/native-lifecycle-index";
+import {
+	type NativeLifecycleCursor,
+	readNativeLifecycle,
+} from "@oh-my-pi/pi-coding-agent/session/native-lifecycle-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { NativeSessionService } from "@oh-my-pi/pi-coding-agent/session/session-service";
 import * as sessionBoot from "@oh-my-pi/pi-coding-agent/launch/session-boot";
@@ -43,7 +46,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/task";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { getProjectDir, setProjectDir, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
 import * as utils from "@oh-my-pi/pi-utils";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
@@ -157,6 +160,7 @@ async function createInteractiveFixture(
 			getApiKey: () => "test-key",
 			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
 			isProviderDiscoveryPending: () => false,
+			isUsingSubscription: () => false,
 			hasProvider: () => true,
 			getAll: () => [model],
 			getProviderModels: (provider: string) => (provider === model.provider ? [model] : []),
@@ -312,11 +316,19 @@ describe("an interactive session's published endpoint", () => {
 		spyOn(dirs, "getHistoryDbPath").mockReturnValue(path.join(getProjectDir(), "fleet-test.db"));
 		const started = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		fixture = await createInteractiveFixture([async () => {
-			started.resolve();
-			await release.promise;
-			return { content: ["private test answer"] };
-		}], undefined, false, undefined, true);
+		fixture = await createInteractiveFixture(
+			[
+				async () => {
+					started.resolve();
+					await release.promise;
+					return { content: ["private test answer"] };
+				},
+			],
+			undefined,
+			false,
+			undefined,
+			true,
+		);
 		const { session, socket } = fixture;
 		const root = path.join(fixture.dir, "sessions");
 		const cold = readNativeLifecycle(root);
@@ -325,7 +337,9 @@ describe("an interactive session's published endpoint", () => {
 		const observer = new AbortController();
 		const working = Promise.withResolvers<NativeLifecycleCursor>();
 		const watching = watchNativeLifecycle({
-			sessionsRoot: root, signal: observer.signal, after: cold.cursor,
+			sessionsRoot: root,
+			signal: observer.signal,
+			after: cold.cursor,
 			onFrame(frame) {
 				if (frame.rows.some(row => row.sessionId === session.sessionId && row.state === "working")) {
 					working.resolve(frame.cursor);
@@ -344,7 +358,10 @@ describe("an interactive session's published endpoint", () => {
 			const resumed = new AbortController();
 			try {
 				const idle = Promise.withResolvers<void>();
-				const reconnected = watchNativeLifecycle({ sessionsRoot: root, signal: resumed.signal, after,
+				const reconnected = watchNativeLifecycle({
+					sessionsRoot: root,
+					signal: resumed.signal,
+					after,
 					onFrame(frame) {
 						const row = frame.rows.find(row => row.sessionId === session.sessionId && row.state === "idle");
 						if (!row) return;
@@ -380,12 +397,14 @@ describe("an interactive session's published endpoint", () => {
 		if (!sessionFile) throw new Error("Missing target journal");
 		await target.close();
 		const originalWake = NativeSessionService.prototype.wake;
-		spyOn(NativeSessionService.prototype, "wake").mockImplementationOnce(
-			async function (this: NativeSessionService, selector, expected) {
-				await fs.promises.rename(sessionFile, path.join(sessionsRoot, `moved-${sessionId}.jsonl`));
-				return originalWake.call(this, selector, expected);
-			},
-		);
+		spyOn(NativeSessionService.prototype, "wake").mockImplementationOnce(async function (
+			this: NativeSessionService,
+			selector,
+			expected,
+		) {
+			await fs.promises.rename(sessionFile, path.join(sessionsRoot, `moved-${sessionId}.jsonl`));
+			return originalWake.call(this, selector, expected);
+		});
 		const ensureOwner = spyOn(sessionBoot, "ensureSessionOwner");
 		const peer = await SocketPeer.connect(fixture.endpoint);
 		try {
@@ -667,9 +686,8 @@ describe("an interactive session's published endpoint", () => {
 		const dispose = spyOn(fixture.session, "dispose");
 		const stopMode = spyOn(fixture.mode, "stop");
 		const close = spyOn(fixture.socket, "close");
-		const stop = spyOn(fixture.mode.ui, "stop").mockImplementation(() => {});
-		const start = spyOn(fixture.mode.ui, "start").mockImplementation(() => {});
-		const repaint = spyOn(fixture.mode.ui, "requestRender").mockImplementation(() => {});
+		const stop = spyOn(fixture.mode.shell, "stop").mockImplementation(async () => {});
+		const start = spyOn(fixture.mode.shell, "start").mockImplementation(async () => {});
 		try {
 			peer.send({ id: "before-refresh", type: "get_state" });
 			fixture.mode.refreshTerminalAttachment();
@@ -679,7 +697,6 @@ describe("an interactive session's published endpoint", () => {
 
 			expect(stop).toHaveBeenCalledTimes(1);
 			expect(start).toHaveBeenCalledTimes(1);
-			expect(repaint).toHaveBeenCalled();
 			expect(dispose).not.toHaveBeenCalled();
 			expect(close).not.toHaveBeenCalled();
 			expect(stopMode).not.toHaveBeenCalled();

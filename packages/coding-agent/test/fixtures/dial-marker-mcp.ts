@@ -35,6 +35,9 @@ function startServer(): void {
 		if (request.id === undefined || request.id === null) return;
 		let result: Record<string, unknown>;
 		switch (request.method) {
+			case "server/discover":
+				result = { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} } };
+				break;
 			case "initialize":
 				result = {
 					protocolVersion: "2025-03-26",

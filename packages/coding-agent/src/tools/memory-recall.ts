@@ -3,7 +3,6 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { RecallResult } from "../hindsight/client";
 import { RECALL_SCORE_FLOOR, RECALL_SCORE_FLOOR_RATIO } from "../hindsight/client";
-import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import { formatCurrentTime, formatMemories, mergeRecallTags } from "../hindsight/content";
 import type { HindsightSessionState } from "../hindsight/state";
 import { clampRecallMaxTokens } from "../hindsight/recall-budget";
@@ -15,10 +14,9 @@ import {
 } from "../hindsight/recall-coverage";
 import { loadRecallCandidates, packByTokens, type RecallGear } from "../hindsight/sweep";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
-import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import type { ToolSession } from ".";
-
 import { cfgMemoryBackend } from "../memory-backend/settings";
+import { hasRecallBackend } from "./memory-tool-support";
 
 const memoryRecallSchema = type({
 	query: type("string").describe("natural language search query"),
@@ -45,7 +43,6 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	get description(): string {
 		const coverage = this.session.getHindsightSessionState?.()?.lastRecallCoverage;
 		return prompt.render(recallDescription, {
-			toolRefs: sessionMemoryToolRefs(this.session),
 			coverage: coverage ? recallCoverageView(coverage) : undefined,
 		});
 	}
@@ -57,10 +54,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): MemoryRecallTool | null {
-		const backend = cfgMemoryBackend.get(session.settings);
-		if (backend !== "hindsight" && backend !== "mnemopi") return null;
-		if (backend === "hindsight" && !isHindsightConfigured(loadHindsightConfig(session.settings))) return null;
-		return new MemoryRecallTool(session);
+		return hasRecallBackend(session) ? new MemoryRecallTool(session) : null;
 	}
 
 	async execute(_id: string, params: MemoryRecallParams, signal?: AbortSignal): Promise<AgentToolResult> {

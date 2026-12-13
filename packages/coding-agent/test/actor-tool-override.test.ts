@@ -13,7 +13,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import type { RootAgentToolProfile } from "@oh-my-pi/pi-coding-agent/session/role-tool-refresh";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { cfgToolsXdev } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -34,7 +34,7 @@ describe("operator actor tool overrides", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		cfgToolsXdev.set(Settings.instance, false);
+		cfgToolsCommands.set(Settings.instance, false);
 		sessions = [];
 	});
 
@@ -133,7 +133,9 @@ describe("operator actor tool overrides", () => {
 		const result = session.agent.state.messages.find(m => m.role === "toolResult" && m.toolName === "glob");
 		expect(result).toMatchObject({ isError: false });
 		expect(JSON.stringify(result)).toContain("roster-probe.txt");
-		const notices = session.sessionManager.getEntries().filter(e => e.type === "custom_message" && e.customType === "actor-tool-change");
+		const notices = session.sessionManager
+			.getEntries()
+			.filter(e => e.type === "custom_message" && e.customType === "actor-tool-change");
 		expect(notices).toMatchObject([
 			{ display: true, details: { removed: ["glob"], added: [] } },
 			{ display: true, details: { removed: [], added: ["glob"] } },
@@ -254,12 +256,20 @@ describe("operator actor tool overrides", () => {
 		const extra = `${JSON.stringify({ type: "custom", id: "external", parentId: null, timestamp: new Date().toISOString(), customType: "other" })}\n`;
 		await fs.appendFile(file, extra);
 
-		await expect(session.applyActorToolChange({
-			remove: ["glob"], add: [], expectedRevision: session.getActorToolState().revision,
-		})).rejects.toThrow();
+		await expect(
+			session.applyActorToolChange({
+				remove: ["glob"],
+				add: [],
+				expectedRevision: session.getActorToolState().revision,
+			}),
+		).rejects.toThrow();
 		expect(await Bun.file(file).text()).toBe(original + extra);
 		expect(session.getActorToolState().active).toContain("glob");
-		expect(manager.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === "actor-tool-change")).toHaveLength(0);
+		expect(
+			manager
+				.getEntries()
+				.filter(entry => entry.type === "custom_message" && entry.customType === "actor-tool-change"),
+		).toHaveLength(0);
 	});
 
 	it("removes glob only from this actor, refuses its queued call, restores the choice at boot, and can grant it back", async () => {
@@ -286,21 +296,30 @@ describe("operator actor tool overrides", () => {
 		expect(sibling.getActorToolState().active).toContain("glob");
 		expect(target.getToolForEvalBridge("glob")).toBeUndefined();
 		await expect(glob.execute("late-glob", { path: "*.md" })).rejects.toThrow(/revoked/);
-		await expect(target.applyActorToolChange({ remove: [], add: ["glob"], expectedRevision: revision })).rejects.toThrow(/stale/i);
+		await expect(
+			target.applyActorToolChange({ remove: [], add: ["glob"], expectedRevision: revision }),
+		).rejects.toThrow(/stale/i);
 		await target.dispose();
 		sessions.splice(sessions.indexOf(target), 1);
 		const resumed = await makeSession(profile, { sessionManager: await SessionManager.open(file) });
 		expect(resumed.getActorToolState().active).not.toContain("glob");
-		await resumed.applyActorToolChange({ remove: [], add: ["glob"], expectedRevision: resumed.getActorToolState().revision });
+		await resumed.applyActorToolChange({
+			remove: [],
+			add: ["glob"],
+			expectedRevision: resumed.getActorToolState().revision,
+		});
 		const regranted = resumed.getToolForEvalBridge("glob");
 		if (!regranted) throw new Error("Restored glob must dispatch");
 		const matches = await regranted.execute("after-grant", { path: ".omp/agents/*.md" });
 		expect(JSON.stringify(matches.content)).toContain(`${name}.md`);
-		expect(resumed.sessionManager.getEntries().filter(entry => entry.type === "custom_message" && entry.customType === "actor-tool-change"))
-			.toMatchObject([
-				{ display: true, details: { removed: ["glob"], added: [] } },
-				{ display: true, details: { removed: [], added: ["glob"] } },
-			]);
+		expect(
+			resumed.sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom_message" && entry.customType === "actor-tool-change"),
+		).toMatchObject([
+			{ display: true, details: { removed: ["glob"], added: [] } },
+			{ display: true, details: { removed: [], added: ["glob"] } },
+		]);
 	});
 
 	it("does not widen a restricted session past its startup ceiling", async () => {
@@ -323,7 +342,8 @@ describe("operator actor tool overrides", () => {
 		const agent = (await resolveLaunchAgent(name, tempDir.path()))!;
 		const session = await makeSession(agent, { toolNames: ["read"] });
 		const before = session.getActorToolState();
-		expect(before.active).toEqual(["read"]);
+		expect(before.active).toContain("read");
+		expect(before.active).not.toContain("glob");
 
 		await expect(
 			session.applyActorToolChange({ add: ["glob"], remove: [], expectedRevision: before.revision }),

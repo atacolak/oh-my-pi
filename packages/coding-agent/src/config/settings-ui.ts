@@ -1,32 +1,29 @@
 import * as path from "node:path";
-import { TERMINAL, replaceTabs } from "@oh-my-pi/pi-tui";
-import { isNativeRendering } from "@oh-my-pi/pi-tui/native/state";
-import {
-	SETTING_TABS,
-	type SettingsDisplayEntry,
-	type SettingsHost,
-	type SettingsUiScope,
-} from "@oh-my-pi/pi-tui/overlays/settings-defs";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { SETTING_TABS, type SettingsDisplayEntry, type SettingsHost, type SettingsUiScope } from "./settings-defs";
 import { isSettingsInitialized, Settings, settings } from "./settings";
 import { orderedSettings } from "./all-settings";
 import { type AnySetting, lookup } from "./registry";
-
 import { cfgPlanAutosave, cfgPlanEnabled } from "../plan-mode/settings";
 import {
-	cfgRetryUsageAwareFallback,
 	cfgDefaultThinkingLevel,
+	cfgRetryUsageAwareFallback,
 	normalizeProviderMaxInFlightRequests,
 	validateProviderMaxInFlightRequests,
 } from "../session/settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { cfgComposerPredictions, cfgTuiVimMode } from "../modes/settings";
+import { cfgComposerPredictions, cfgDisplayUsageEnabled, cfgTuiVimMode, usageItems } from "../modes/settings";
+import { showsUsage } from "../modes/view-model/overlays/usage-row";
 import { cfgAdvisorEnabled } from "../advisor/settings";
 import { cfgContextFilesExtra } from "../session/context-settings";
 import { cfgTaskPerCallModelAllow } from "../task/settings";
 import { cfgToolsRestrictedFolders } from "../tools/settings";
+import { cfgAuthUnpausedProviders } from "./model-settings";
+import { cfgLspLocalBinaries, cfgLspProjectConfig, cfgLspWorkspaceDiagnostics } from "../lsp/settings";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
+import { terminalCapabilities } from "@oh-my-pi/pi-tui/driver/session";
 
 /** Condition over the global settings; hidden (false) until they are initialized. */
 function whenSettings(test: (settings: Settings) => boolean): () => boolean {
@@ -35,11 +32,13 @@ function whenSettings(test: (settings: Settings) => boolean): () => boolean {
 
 const CONDITIONS: Record<string, () => boolean> = {
 	macOS: () => process.platform === "darwin",
-	hasImageProtocol: () => !!TERMINAL.imageProtocol,
-	nativeRendering: () => isNativeRendering(),
+	hasImageProtocol: () => terminalCapabilities().images !== null,
+	nativeRendering: () => nativeRendering(),
 	advisorEnabled: whenSettings(s => cfgAdvisorEnabled.get(s) === true),
 	vimModeEnabled: whenSettings(s => cfgTuiVimMode.get(s) === true),
 	composerPredictionsEnabled: whenSettings(s => cfgComposerPredictions.get(s) === true),
+	usageLinesShown: whenSettings(s => cfgDisplayUsageEnabled.get(s) === true),
+	requestUsageShown: whenSettings(s => showsUsage(usageItems(s), "request")),
 	hindsightActive: whenSettings(s => cfgMemoryBackend.get(s) === "hindsight"),
 	mnemopiActive: whenSettings(s => cfgMemoryBackend.get(s) === "mnemopi"),
 	autolearnActive: whenSettings(s => cfgAutolearnEnabled.get(s) === true),
@@ -50,6 +49,10 @@ const CONDITIONS: Record<string, () => boolean> = {
 	contextFilesExtraNotProject: whenSettings(s => cfgContextFilesExtra.provenance(s) !== "project"),
 	restrictedFoldersNotProject: whenSettings(s => cfgToolsRestrictedFolders.provenance(s) !== "project"),
 	perCallModelAllowNotProject: whenSettings(s => cfgTaskPerCallModelAllow.provenance(s) !== "project"),
+	unpausedProvidersNotProject: whenSettings(s => cfgAuthUnpausedProviders.provenance(s) !== "project"),
+	lspProjectConfigNotProject: whenSettings(s => cfgLspProjectConfig.provenance(s) !== "project"),
+	lspLocalBinariesNotProject: whenSettings(s => cfgLspLocalBinaries.provenance(s) !== "project"),
+	lspWorkspaceDiagnosticsNotProject: whenSettings(s => cfgLspWorkspaceDiagnostics.provenance(s) !== "project"),
 };
 
 function envNote(setting: AnySetting): string {
@@ -68,8 +71,8 @@ function settingsProjectLabel(cwd: string): string {
 	}
 	const base = path.basename(primary ?? cwd);
 	const name = base.endsWith(".git") ? base.slice(0, -4) : base;
-	const cleaned = replaceTabs(sanitizeText(name))
-		.replace(/[\r\n]+/g, " ")
+	const cleaned = sanitizeText(name)
+		.replace(/[\r\n\t]+/g, " ")
 		.trim();
 	return cleaned || "project";
 }

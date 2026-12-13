@@ -1,4 +1,4 @@
-import { replaceTabs, truncateToWidth } from "@oh-my-pi/pi-tui";
+import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { RpcCommandBody } from "../modes/rpc/rpc-client";
 import { runNamedSessionAttach } from "../launch/named-session-attach";

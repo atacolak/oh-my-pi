@@ -5,7 +5,7 @@ import {
 	type DaemonReadySpec,
 	type DaemonSpec,
 	type DaemonSnapshot,
-} from "@oh-my-pi/pi-tui/tools/daemon";
+} from "./daemon-types";
 /**
  * Cross-process daemon broker protocol shared by the tool, client, and broker.
  */
@@ -499,9 +499,7 @@ function parseDaemonOperation(value: unknown): DaemonOperation {
 					? undefined
 					: booleanValue(source.requireProcessHandle, "operation.requireProcessHandle");
 			const expectedPid =
-				source.expectedPid === undefined
-					? undefined
-					: positiveInteger(source.expectedPid, "operation.expectedPid");
+				source.expectedPid === undefined ? undefined : positiveInteger(source.expectedPid, "operation.expectedPid");
 			if (requireProcessHandle === true && expectedPid === undefined) {
 				throw new Error("operation.expectedPid is required when operation.requireProcessHandle is true");
 			}

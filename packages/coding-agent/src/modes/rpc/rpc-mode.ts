@@ -18,7 +18,10 @@
  */
 import * as fs from "node:fs";
 import { $env, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
-import { theme, type Theme } from "@oh-my-pi/pi-tui/theme";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { ExtensionTheme } from "../../extensibility/extensions/render-types";
+import { extensionTheme } from "../../ui/extensions/render-output";
 import {
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
@@ -39,6 +42,7 @@ import {
 	requestRpcConfirm,
 	requestRpcDialog,
 	requestRpcEditor,
+	requestRpcFormDialog,
 	requestRpcInput,
 	requestRpcSelect,
 } from "./rpc-dialog-requests";
@@ -68,6 +72,7 @@ import {
 	dispatchRpcSkillPrompt,
 	fitAbortAndRestoreQueueResponse,
 	fitRemoveQueuedMessageResponse,
+	findRpcOpenSessionTarget,
 	handleRpcCancelSubagent,
 	handleRpcSessionChange,
 	handleRpcSteerSubagent,
@@ -123,11 +128,13 @@ export {
 	handleRpcCancelSubagent,
 	handleRpcSessionChange,
 	handleRpcSteerSubagent,
+	findRpcOpenSessionTarget,
 	openRpcSession,
 	requestRpcAskDialog,
 	requestRpcConfirm,
 	requestRpcDialog,
 	requestRpcEditor,
+	requestRpcFormDialog,
 	requestRpcInput,
 	requestRpcSelect,
 	RpcPendingExtensionRequests,
@@ -539,6 +546,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	});
 	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
 		costCapRefusal: () => session.costCapRefusal,
+		// A follow-up an IRC wake parks off the queue is put back after the wake turn, which never read it.
+		isQueued: message =>
+			session.agent.peekSteeringQueue().includes(message) ||
+			session.agent.peekFollowUpQueue().includes(message) ||
+			session.heldQueuedMessages.has(message),
+		sessionSettled: () => settleWatcher.isSettled(),
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
 	const sessionEvents = new RpcSessionEventForwarder(output);
@@ -576,6 +589,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	let sessionChangesInProgress = 0;
 	const withSessionChange = async <T>(change: () => Promise<T>): Promise<T> => {
 		sessionChangesInProgress++;
+		// The whole change is one unit of settlement: every prompt_result it causes comes before session_settled.
+		const releaseSettle = settleWatcher.hold();
 		try {
 			const result = await change();
 			// The endpoint is named by the session it publishes; a switch or resume to
@@ -590,6 +605,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			return result;
 		} finally {
 			sessionChangesInProgress--;
+			releaseSettle();
 		}
 	};
 	// Each attached view (the stdio client and any socket client) filters its own
@@ -618,6 +634,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!this.askDialogEnabled) return undefined;
 			return (questions, dialogOptions) =>
 				requestRpcAskDialog(this.pendingRequests, this.output, questions, dialogOptions);
+		}
+
+		get formDialog(): ExtensionUIContext["formDialog"] {
+			return (html, dialogOptions) =>
+				requestRpcFormDialog(
+					this.pendingRequests,
+					this.output,
+					frameEncoder.maxIntactFrameBytes,
+					html,
+					dialogOptions,
+				);
 		}
 
 		select(
@@ -756,15 +783,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Autocomplete provider composition is not supported in RPC mode
 		}
 
-		get theme(): Theme {
-			return theme;
+		get theme(): ExtensionTheme {
+			return extensionTheme(currentTheme());
 		}
 
 		getAllThemes(): Promise<{ name: string; path: string | undefined }[]> {
 			return Promise.resolve([]);
 		}
 
-		getTheme(_name: string): Promise<Theme | undefined> {
+		getTheme(_name: string): Promise<ExtensionTheme | undefined> {
 			return Promise.resolve(undefined);
 		}
 
@@ -910,7 +937,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		output,
 		clients,
 		defaultConn: stdioClient,
-		maxResponseBytes: () => frameEncoder.maxResponseBytes,
+		maxResponseBytes: () => frameEncoder.maxIntactFrameBytes,
 		pendingExtensionRequests,
 		promptResults,
 		extensionUserMessageTracker,

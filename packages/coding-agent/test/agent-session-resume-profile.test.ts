@@ -54,7 +54,6 @@ for (const row of [
 				enableMCP: false,
 				enableLsp: false,
 				skipPythonPreflight: true,
-				deferSkillDescriptionCompression: true,
 			});
 			try {
 				const prompt = [...session.systemPrompt];

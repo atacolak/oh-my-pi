@@ -1,5 +1,4 @@
-import { isAgentSessionEvent, isRpcResponse } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
-import type { RpcCommandBody } from "../modes/rpc/rpc-client";
+import { isAgentSessionEvent, isRpcResponse, type RpcCommandBody } from "../modes/rpc/rpc-client";
 import type {
 	RpcSessionState,
 	RpcRefreshPreflight,

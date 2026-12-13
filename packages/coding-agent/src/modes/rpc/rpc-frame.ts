@@ -1,8 +1,6 @@
-import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
-import type { AgentSessionEvent } from "../../session/agent-session-events";
-import { isDeepStrictEqual } from "node:util";
+import { escapeJsonLineBreakers, stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
-import type { RpcChunkFrame, RpcResponse } from "./rpc-types";
+import type { RpcChunkFrame } from "./rpc-types";
 
 /** Maximum UTF-8 size of one newline-delimited RPC frame, including the newline. */
 export const MAX_RPC_FRAME_BYTES = 1024 * 1024;
@@ -12,65 +10,6 @@ export const MAX_RPC_REASSEMBLED_BYTES = 64 * 1024 * 1024;
 const RPC_CHUNK_PAYLOAD_BYTES = 256 * 1024;
 
 export type RpcProtocolVersion = 1 | 2;
-
-const agentEventTypes = new Set<AgentEvent["type"]>([
-	"agent_start",
-	"agent_end",
-	"turn_start",
-	"turn_end",
-	"message_start",
-	"message_update",
-	"message_end",
-	"tool_execution_start",
-	"tool_execution_update",
-	"tool_stream_update",
-	"tool_execution_end",
-]);
-
-const sessionEventTypes = new Set<AgentSessionEvent["type"]>([
-	...agentEventTypes,
-	"auto_compaction_start",
-	"auto_compaction_end",
-	"manual_compaction_start",
-	"manual_compaction_end",
-	"auto_retry_start",
-	"auto_retry_end",
-	"cache_warming_start",
-	"cache_warming_end",
-	"retry_fallback_applied",
-	"retry_fallback_succeeded",
-	"ttsr_triggered",
-	"todo_reminder",
-	"todo_auto_clear",
-	"irc_message",
-	"agent_mail",
-	"notice",
-	"thinking_level_changed",
-	"model_changed",
-	"goal_updated",
-	"queue_update",
-]);
-
-/** Narrow a parsed wire envelope; command correlation and payload decoding belong to its caller. */
-export function isRpcResponse(value: unknown): value is RpcResponse {
-	if (!isRecord(value)) return false;
-	if (value.type !== "response" || typeof value.command !== "string" || typeof value.success !== "boolean")
-		return false;
-	if (value.id !== undefined && typeof value.id !== "string") return false;
-	if (value.code !== undefined && typeof value.code !== "string") return false;
-	return value.success || typeof value.error === "string";
-}
-
-export function isAgentEvent(value: unknown): value is AgentEvent {
-	if (!isRecord(value) || typeof value.type !== "string") return false;
-	return agentEventTypes.has(value.type as AgentEvent["type"]);
-}
-
-/** Select session event kinds from a shared transport that also carries responses and protocol frames. */
-export function isAgentSessionEvent(value: unknown): value is AgentSessionEvent {
-	if (!isRecord(value) || typeof value.type !== "string") return false;
-	return sessionEventTypes.has(value.type as AgentSessionEvent["type"]);
-}
 
 /** Stands in for a `message_update`'s shared snapshot while its frame skeleton serializes. */
 const SHARED_MESSAGE_PLACEHOLDER = `\u0000omp-rpc-shared-message-${crypto.randomUUID()}\u0000`;
@@ -110,7 +49,7 @@ function isStructureHeavy(content: unknown): boolean {
 }
 
 /**
- * `JSON.stringify(frame)`, byte for byte. A streaming `message_update` aliases
+ * `stringifyJsonLine(frame)`, byte for byte. A streaming `message_update` aliases
  * one cumulative snapshot as both `message` and `assistantMessageEvent.partial`;
  * when that snapshot is structure-heavy it is serialized once and spliced into
  * both positions instead of being re-serialized per position on every token.
@@ -125,10 +64,10 @@ function serializeFrame(frame: object): string {
 				message: SHARED_MESSAGE_PLACEHOLDER,
 				assistantMessageEvent: { ...event, partial: SHARED_MESSAGE_PLACEHOLDER },
 			});
-			return skeleton.split(SHARED_MESSAGE_PLACEHOLDER_JSON).join(messageJson);
+			return escapeJsonLineBreakers(skeleton.split(SHARED_MESSAGE_PLACEHOLDER_JSON).join(messageJson));
 		}
 	}
-	return JSON.stringify(frame);
+	return stringifyJsonLine(frame);
 }
 
 interface PendingRpcChunks {
@@ -214,7 +153,7 @@ function encodedMessageSnapshot(encoded: string): { message: unknown } | undefin
 function* encodeChunkedRpcFrames(frame: object, json: string, chunkId: string): Generator<string> {
 	const byteLength = Buffer.byteLength(json, "utf8");
 	if (byteLength > MAX_RPC_REASSEMBLED_BYTES) {
-		yield `${JSON.stringify(overflowFrame(frame))}\n`;
+		yield `${stringifyJsonLine(overflowFrame(frame))}\n`;
 		return;
 	}
 	const bytes = Buffer.from(json, "utf8");
@@ -323,7 +262,7 @@ function compactTerminalFrame(
 		const limit = Math.min(streamedMessages.length, frame.messages.length);
 		while (
 			streamed < limit &&
-			isDeepStrictEqual(streamedMessages[streamed], jsonSnapshot(frame.messages[streamed]))
+			Bun.deepEquals(streamedMessages[streamed], jsonSnapshot(frame.messages[streamed]), true)
 		) {
 			streamed++;
 		}
@@ -368,19 +307,19 @@ function encodeRpcFrameFromJson(
 ): string {
 	if (serializedFrameBytes(json) <= MAX_RPC_FRAME_BYTES) return `${json}\n`;
 	if (isRecord(frame) && frame.type === "response") {
-		return `${JSON.stringify(overflowFrame(frame))}\n`;
+		return `${stringifyJsonLine(overflowFrame(frame))}\n`;
 	}
 
 	const compacted = compactTerminalFrame(frame, streamedMessageCount, streamedMessages);
-	json = JSON.stringify(compacted);
+	json = stringifyJsonLine(compacted);
 	if (serializedFrameBytes(json) <= MAX_RPC_FRAME_BYTES) return `${json}\n`;
 
 	for (const pass of SHRINK_PASSES) {
-		json = JSON.stringify(shrinkValue(compacted, pass));
+		json = stringifyJsonLine(shrinkValue(compacted, pass));
 		if (serializedFrameBytes(json) <= MAX_RPC_FRAME_BYTES) return `${json}\n`;
 	}
 
-	return `${JSON.stringify(overflowFrame(compacted))}\n`;
+	return `${stringifyJsonLine(overflowFrame(compacted))}\n`;
 }
 
 /** Serialize a complete JSONL frame while enforcing the transport byte ceiling. */
@@ -400,10 +339,10 @@ export class RpcFrameEncoder {
 	}
 
 	/**
-	 * Largest UTF-8 JSON size (excluding the newline) of a `response` frame delivered intact under the
-	 * negotiated protocol. A larger response is replaced by a transport-limit error.
+	 * Largest UTF-8 JSON size (excluding the newline) of a frame delivered intact under the negotiated
+	 * protocol. A larger response is replaced by a transport-limit error; other frames are shrunk.
 	 */
-	get maxResponseBytes(): number {
+	get maxIntactFrameBytes(): number {
 		return this.#protocolVersion === 2 ? MAX_RPC_REASSEMBLED_BYTES : MAX_RPC_FRAME_BYTES - 1;
 	}
 
@@ -421,7 +360,7 @@ export class RpcFrameEncoder {
 		if (this.#protocolVersion === 2 && serializedFrameBytes(json) > MAX_RPC_FRAME_BYTES) {
 			const compacted = compactTerminalFrame(frame, this.#streamedMessages.length, this.#streamedMessages);
 			// Reuse the original serialization when compaction was a no-op.
-			const compactedJson = compacted === frame ? json : JSON.stringify(compacted);
+			const compactedJson = compacted === frame ? json : stringifyJsonLine(compacted);
 			if (serializedFrameBytes(compactedJson) > MAX_RPC_FRAME_BYTES) {
 				frames = encodeChunkedRpcFrames(compacted, compactedJson, `rpc-${++this.#chunkCounter}`);
 			} else {

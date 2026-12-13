@@ -9,25 +9,20 @@
  *   content-scanning every session file in the project directory (seconds on
  *   dirs with thousands of sessions). A title has no life beyond its session;
  *   `omp gc` drops rows of archived sessions.
- * - `session_episodes`: one row per agent run — opened when the agent starts, closed
- *   when it ends, and given the idle recap that settled it. A reader asking "what
- *   happened in this run" gets an indexed row instead of reconstructing it from the
- *   JSONL and guessing which recap belonged to which turn.
  * - `session_recaps`: append-only journal of idle recaps
- *   ({@link SessionManager.recordEpisodeRecap}). Recaps are side-channel output that
+ *   ({@link SessionManager.recordRecap}). Recaps are side-channel output that
  *   never enters the session JSONL or LLM context; this table is their only
  *   durable record. `omp gc` drops rows of archived sessions.
- * - `session_identities`: rebuildable projection of each session's native actor
- *   identity metadata (journal `custom` entries are the authority). Scoped by
- *   sessions root so a custom catalog never rewrites another root's rows. The
- *   unique handle constraint advertises at most one session per actor handle.
- *   Validated file fingerprints let the catalog reuse unchanged journals;
- *   missing, changed or inconsistent rows are rebuilt from journal contents.
+ *
+ * - `composer_prediction_offers` and `composer_prediction_accepts`: the
+ *   alternatives offered after a session turn and the ones the user inserted.
  *
  * Holds its own lazily-opened connection instead of {@link HistoryStorage}'s
  * path-pinned singleton: the db path is re-resolved on every call so
  * `setAgentDir`/profile switches (and test isolation) transparently reopen
- * against the right file. Never versions the db — `PRAGMA user_version` is
+ * against the right file. A recap writer or reader that names a db path (the
+ * journal of a session rooted in an agent dir of its own) gets that file
+ * instead. Never versions the db — `PRAGMA user_version` is
  * owned by HistoryStorage's rebuild pass, which drops only its own tables.
  */
 import { Database, type SQLQueryBindings, type Statement } from "bun:sqlite";
@@ -39,13 +34,14 @@ import {
 	sqliteFileIdentity,
 	type SqliteFileIdentity,
 } from "@oh-my-pi/pi-utils";
-import { getHistoryDbPath } from "@oh-my-pi/pi-utils/dirs";
-import { getDbBusyTimeoutMs, isBunTestRuntime } from "@oh-my-pi/pi-utils/env";
-import * as logger from "@oh-my-pi/pi-utils/logger";
-import { deriveEpisodeFacts, type EpisodeFacts } from "./episode-facts";
+import { getHistoryDbPath, isTestOnRealAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { getDbBusyTimeoutMs } from "@oh-my-pi/pi-utils/env";
 import { nativeLifecycleChanged } from "./native-lifecycle-notify";
 import { NATIVE_LIFECYCLE_EPOCH_KEY } from "./native-lifecycle-projection";
+import * as logger from "@oh-my-pi/pi-utils/logger";
+import { deriveEpisodeFacts, type EpisodeFacts } from "./episode-facts";
 import type { SessionEntry } from "./session-entries";
+import type { TimeWindow } from "./time-window";
 
 /** Bumped when a change requires re-deriving and re-indexing every episode row once. */
 const EPISODE_FTS_VERSION = "1";
@@ -65,34 +61,9 @@ CREATE TABLE IF NOT EXISTS session_recaps (
 	created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
 );
 CREATE INDEX IF NOT EXISTS idx_session_recaps_session ON session_recaps(session_id, created_at);
-CREATE TABLE IF NOT EXISTS session_episodes (
-	episode_id TEXT PRIMARY KEY,
-	session_id TEXT NOT NULL,
-	cwd TEXT NOT NULL,
-	started_at_ms INTEGER NOT NULL,
-	ended_at_ms INTEGER,
-	focus_title TEXT,
-	trigger_kind TEXT,
-	trigger_summary TEXT,
-	step_count INTEGER NOT NULL DEFAULT 0,
-	start_entry_id TEXT,
-	end_entry_id TEXT,
-	outcome TEXT NOT NULL DEFAULT 'running',
-	recap TEXT,
-	tool_targets TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_session_episodes_session ON session_episodes(session_id, started_at_ms);
 CREATE TABLE IF NOT EXISTS session_index_meta (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
-);
-CREATE VIRTUAL TABLE IF NOT EXISTS session_episodes_fts USING fts5(
-	episode_id UNINDEXED,
-	focus_title,
-	trigger_summary,
-	recap,
-	tool_targets,
-	tokenize = 'porter unicode61'
 );
 CREATE TABLE IF NOT EXISTS session_identities (
 	session_id TEXT NOT NULL,
@@ -128,6 +99,56 @@ CREATE TABLE IF NOT EXISTS native_session_lifecycle (
 	updated_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER))
 );
 CREATE INDEX IF NOT EXISTS idx_native_lifecycle_sequence ON native_session_lifecycle(sequence);
+CREATE TABLE IF NOT EXISTS composer_prediction_offers (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	session_path TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	turn_id TEXT NOT NULL,
+	text TEXT NOT NULL,
+	UNIQUE (session_id, turn_id, text)
+);
+CREATE INDEX IF NOT EXISTS idx_composer_prediction_offers_path ON composer_prediction_offers(session_path);
+CREATE TABLE IF NOT EXISTS composer_prediction_accepts (
+	offer_id INTEGER PRIMARY KEY REFERENCES composer_prediction_offers(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS session_episodes (
+	episode_id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL,
+	cwd TEXT NOT NULL,
+	started_at_ms INTEGER NOT NULL,
+	ended_at_ms INTEGER,
+	focus_title TEXT,
+	trigger_kind TEXT,
+	trigger_summary TEXT,
+	step_count INTEGER NOT NULL DEFAULT 0,
+	start_entry_id TEXT,
+	end_entry_id TEXT,
+	outcome TEXT NOT NULL DEFAULT 'running',
+	recap TEXT,
+	tool_targets TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_session_episodes_session ON session_episodes(session_id, started_at_ms);
+CREATE TABLE IF NOT EXISTS session_index_meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS session_episodes_fts USING fts5(
+	episode_id UNINDEXED,
+	focus_title,
+	trigger_summary,
+	recap,
+	tool_targets,
+	tokenize = 'porter unicode61'
+);
+`;
+
+const UPSERT_PREDICTION_OFFER = `
+ON CONFLICT(session_id, turn_id, text) DO UPDATE SET session_path = excluded.session_path
+RETURNING id
+`;
+const ACCEPT_PREDICTION = `
+INSERT INTO composer_prediction_accepts (offer_id) VALUES (?)
+ON CONFLICT(offer_id) DO NOTHING
 `;
 
 interface SessionIndexHandle {
@@ -183,13 +204,14 @@ function closeHandle(): void {
 	handle = undefined;
 }
 
-function openSessionIndex(): SessionIndexHandle | undefined {
+/** `journalPath`: the history.db to open; omitted, the process agent dir's, resolved now. */
+function openSessionIndex(journalPath?: string): SessionIndexHandle | undefined {
 	// A test run never writes the user's history.db: under the test runner the
-	// index opens only an agent dir the test chose (`setAgentDir` exports
-	// PI_CODING_AGENT_DIR). Otherwise every test naming a file-backed session
-	// leaves a title row behind in the real index.
-	if (isBunTestRuntime() && !process.env.PI_CODING_AGENT_DIR) return undefined;
-	const dbPath = getHistoryDbPath();
+	// index opens only an agent dir the test chose or a db the caller names.
+	// Otherwise every test naming a file-backed session leaves a title row
+	// behind in the real index.
+	if (journalPath === undefined && isTestOnRealAgentDir()) return undefined;
+	const dbPath = journalPath ?? getHistoryDbPath();
 	// A quarantined history.db is unlinked and recreated at the same path, so
 	// the path alone still matches a handle pinned to the dead inode. Reopen
 	// unless the file behind the path is still the one this handle was opened
@@ -207,24 +229,19 @@ function openSessionIndex(): SessionIndexHandle | undefined {
 		const db = new Database(dbPath);
 		// Install the busy handler BEFORE any lock-taking statement (see #2421).
 		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
-		db.run(`PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\n${SESSION_INDEX_DDL}`);
+		db.run(`PRAGMA journal_mode=WAL;\nPRAGMA synchronous=NORMAL;\nPRAGMA foreign_keys=ON;\n${SESSION_INDEX_DDL}`);
 		// The table predates `tool_targets`; CREATE TABLE IF NOT EXISTS leaves an
 		// existing store untouched, so the column arrives by migration instead.
 		const episodeColumns = db.query("PRAGMA table_info(session_episodes)").all() as Array<{ name: string }>;
 		if (!episodeColumns.some(column => column.name === "tool_targets")) {
 			db.run("ALTER TABLE session_episodes ADD COLUMN tool_targets TEXT");
 		}
-		// Index readers for different catalog roots and ordinary title/recap
-		// writers share this database. Lock before inspecting the schema so
-		// another process cannot complete the same ALTER between check and use.
 		db.transaction(() => {
 			const identityColumns = db
 				.query<{ name: string; pk: number }, []>("PRAGMA table_info(session_identities)")
 				.all();
 			if (!identityColumns.some(column => column.name === "sessions_root" && column.pk === 1)) {
-				// Only this rebuildable projection changed shape; preserve titles
-				// and DB-only recaps while journals rebuild identity claims.
-				db.run("DROP TABLE session_identities");
+				db.run("DROP TABLE IF EXISTS session_identities");
 				db.run(SESSION_INDEX_DDL);
 			} else {
 				if (!identityColumns.some(column => column.name === "file_fingerprint"))
@@ -380,11 +397,12 @@ export function lookupSessionTitle(sessionId: string): string | undefined {
 }
 
 /**
- * Append an idle recap to the session's recap journal. Best-effort: a journal
+ * Append an idle recap to the session's recap journal: the history.db at
+ * `journalPath`, else the process agent dir's. Best-effort: a journal
  * failure must never disturb the recap display, so errors are logged and swallowed.
  */
-export function recordSessionRecap(sessionId: string, cwd: string, recap: string): void {
-	const index = openSessionIndex();
+export function recordSessionRecap(sessionId: string, cwd: string, recap: string, journalPath?: string): void {
+	const index = openSessionIndex(journalPath);
 	if (!index) return;
 	try {
 		index.insertRecap.run(sessionId, cwd, recap);
@@ -393,6 +411,561 @@ export function recordSessionRecap(sessionId: string, cwd: string, recap: string
 	}
 }
 
+/** Journal the alternatives shown for a turn, returning offer IDs in composer rank order. */
+export function recordPredictionOffers(
+	sessionPath: string,
+	sessionId: string,
+	turnId: string,
+	choices: readonly string[],
+): number[] | undefined {
+	const index = openSessionIndex();
+	if (!index) return undefined;
+	try {
+		const insert = index.db.query<{ id: number }, [string, string, string, string]>(`
+INSERT INTO composer_prediction_offers (session_path, session_id, turn_id, text) VALUES (?, ?, ?, ?)
+${UPSERT_PREDICTION_OFFER}
+		`);
+		return index.db.transaction(() => choices.map(text => insert.get(sessionPath, sessionId, turnId, text)!.id))();
+	} catch (error) {
+		logger.debug("Composer prediction offers could not be saved", { sessionId, error: String(error) });
+		return undefined;
+	}
+}
+
+/** Journal an explicit insertion of an offered prediction, once per offer ID. */
+export function recordPredictionAcceptance(offerId: number): void {
+	const index = openSessionIndex();
+	if (!index) return;
+	try {
+		index.db.query(ACCEPT_PREDICTION).run(offerId);
+	} catch (error) {
+		logger.debug("Composer prediction acceptance could not be saved", { offerId, error: String(error) });
+	}
+}
+
+/** Count logged alternatives and accepted offer IDs across the current profile, without creating a history store. */
+export function readPredictionCounts(): { offered: number; accepted: number } {
+	const dbPath = getHistoryDbPath();
+	if (fs.statSync(dbPath, { throwIfNoEntry: false })) {
+		using db = new Database(dbPath, { readonly: true });
+		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
+		if (db.query("SELECT 1 FROM sqlite_master WHERE name = 'composer_prediction_offers'").get()) {
+			return db
+				.query<{ offered: number; accepted: number }, []>(`
+SELECT (SELECT count(*) FROM composer_prediction_offers) AS offered,
+       (SELECT count(*) FROM composer_prediction_accepts) AS accepted
+			`)
+				.get()!;
+		}
+	}
+	return { offered: 0, accepted: 0 };
+}
+
+/** One journaled idle recap. */
+export interface SessionRecap {
+	sessionId: string;
+	/** Working directory of the session that produced the recap. */
+	cwd: string;
+	recap: string;
+	/** Unix seconds. */
+	createdAt: number;
+}
+
+/** Narrows {@link listSessionRecaps}; omitted fields match everything. */
+export interface SessionRecapQuery {
+	/** Recaps of these sessions only; empty matches nothing. */
+	sessionIds?: readonly string[];
+	/** Recaps produced in this exact working directory. */
+	cwd?: string;
+	/** Recaps journaled within this window. */
+	window?: TimeWindow;
+	/** Maximum rows returned. */
+	limit?: number;
+}
+
+interface SessionRecapRow {
+	session_id: string;
+	cwd: string;
+	recap: string;
+	created_at: number;
+}
+
+/**
+ * Journaled recaps matching `query` in the history.db at `journalPath`, else
+ * the process agent dir's, newest first. Best-effort like the writers: an
+ * unavailable index or failed read yields an empty list.
+ */
+export function listSessionRecaps(query: SessionRecapQuery = {}, journalPath?: string): SessionRecap[] {
+	if (query.sessionIds?.length === 0) return [];
+	const index = openSessionIndex(journalPath);
+	if (!index) return [];
+	// A damaged page can decode foreign bytes into these columns; never hand them to callers.
+	const where = ["typeof(recap) = 'text'", "typeof(cwd) = 'text'", "typeof(created_at) = 'integer'"];
+	const params: SQLQueryBindings[] = [];
+	if (query.sessionIds) {
+		where.push(`session_id IN (${query.sessionIds.map(() => "?").join(", ")})`);
+		params.push(...query.sessionIds);
+	}
+	if (query.cwd !== undefined) {
+		where.push("cwd = ?");
+		params.push(query.cwd);
+	}
+	// Journaled in Unix seconds.
+	if (query.window?.since !== undefined) {
+		where.push("created_at >= ?");
+		params.push(query.window.since / 1000);
+	}
+	if (query.window?.until !== undefined) {
+		where.push("created_at < ?");
+		params.push(query.window.until / 1000);
+	}
+	let sql = "SELECT session_id, cwd, recap, created_at FROM session_recaps";
+	if (where.length > 0) sql += ` WHERE ${where.join(" AND ")}`;
+	sql += " ORDER BY created_at DESC, id DESC";
+	if (query.limit !== undefined) {
+		sql += " LIMIT ?";
+		params.push(query.limit);
+	}
+	try {
+		// Ad-hoc SQL (the IN list varies), so prepare and finalize per call
+		// instead of growing the connection's statement cache.
+		using statement = index.db.prepare(sql);
+		return (statement.all(...params) as SessionRecapRow[]).map(row => ({
+			sessionId: row.session_id,
+			cwd: row.cwd,
+			recap: row.recap,
+			createdAt: row.created_at,
+		}));
+	} catch (error) {
+		logger.debug("Session recap journal read failed", { error: String(error) });
+		return [];
+	}
+}
+
+/** Closes the cached connection; the next call reopens it. History recovery closes it so Windows can replace history.db. */
+export interface SessionIdentityProjection {
+	/** Catalog scope this row belongs to; reconciliation only rewrites its own scope. */
+	sessionsRoot: string;
+	sessionId: string;
+	sessionFile: string;
+	cwd: string;
+	rootAgent: string | null;
+	generation: string | null;
+	idleSleepSeconds?: number | null;
+	actorHandle: string | null;
+	assignments: readonly { kind: string; target: string }[];
+	/** Journal entry the row was derived from; a newer entry supersedes it. */
+	entryId: string;
+	/** Digest binding this row to its validated journal contents and exact file stat. */
+	fileFingerprint?: string | null;
+}
+
+interface SessionIdentityRow {
+	session_id: string;
+	sessions_root: string;
+	session_file: string;
+	cwd: string;
+	root_agent: string | null;
+	generation: string | null;
+	idle_sleep_seconds: number | null;
+	actor_handle: string | null;
+	assignments: string;
+	entry_id: string;
+	file_fingerprint: string | null;
+}
+
+function parseProjectedAssignments(value: unknown): { kind: string; target: string }[] {
+	if (typeof value !== "string") return [];
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(value);
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(parsed)) return [];
+	const assignments: { kind: string; target: string }[] = [];
+	for (const item of parsed) {
+		if (typeof item !== "object" || item === null) continue;
+		const { kind, target } = item as Record<string, unknown>;
+		if (typeof kind !== "string" || typeof target !== "string") continue;
+		assignments.push({ kind, target });
+	}
+	return assignments;
+}
+
+/**
+ * Identity projection rows of one catalog scope. Best-effort like the other
+ * readers: an unavailable or damaged index yields nothing, and callers rebuild
+ * their decisions from journals.
+ */
+export function listSessionIdentityProjection(sessionsRoot: string): SessionIdentityProjection[] {
+	const index = openSessionIndex();
+	if (!index) return [];
+	try {
+		using statement = index.db.prepare<SessionIdentityRow, [string]>(
+			"SELECT session_id, sessions_root, session_file, cwd, root_agent, generation, idle_sleep_seconds, actor_handle, assignments, entry_id, file_fingerprint FROM session_identities WHERE sessions_root = ? AND typeof(session_id) = 'text' AND typeof(session_file) = 'text'",
+		);
+		const rows: SessionIdentityProjection[] = [];
+		for (const row of statement.iterate(sessionsRoot)) {
+			rows.push({
+				sessionsRoot: row.sessions_root,
+				sessionId: row.session_id,
+				sessionFile: row.session_file,
+				cwd: typeof row.cwd === "string" ? row.cwd : "",
+				rootAgent: typeof row.root_agent === "string" ? row.root_agent : null,
+				generation: typeof row.generation === "string" ? row.generation : null,
+				idleSleepSeconds: typeof row.idle_sleep_seconds === "number" ? row.idle_sleep_seconds : null,
+				actorHandle: typeof row.actor_handle === "string" ? row.actor_handle : null,
+				assignments: parseProjectedAssignments(row.assignments),
+				entryId: typeof row.entry_id === "string" ? row.entry_id : "",
+				fileFingerprint: typeof row.file_fingerprint === "string" ? row.file_fingerprint : null,
+			});
+		}
+		return rows;
+	} catch (error) {
+		logger.debug("Session identity projection read failed", { sessionsRoot, error: String(error) });
+		return [];
+	}
+}
+
+/** Reject rows that would advertise one actor handle for two sessions in a scope. */
+function assertUniqueProjectedHandles(sessionsRoot: string, rows: readonly SessionIdentityProjection[]): void {
+	const owners = new Map<string, string>();
+	for (const row of rows) {
+		const handle = row.actorHandle?.toLowerCase();
+		if (!handle) continue;
+		const existing = owners.get(handle);
+		if (existing !== undefined && existing !== row.sessionId) {
+			throw new Error(
+				`Actor handle "${handle}" cannot be projected for both "${existing}" and "${row.sessionId}" in ${sessionsRoot}.`,
+			);
+		}
+		owners.set(handle, row.sessionId);
+	}
+}
+
+/**
+ * Rewrite one catalog scope's projection to exactly `rows`. Journal identity
+ * metadata is the authority, so callers derive these rows from journals and
+ * this function only advertises them; rows of other scopes are never touched.
+ * Best-effort: projection failures never decide an identity.
+ */
+export function replaceSessionIdentityProjection(
+	sessionsRoot: string,
+	rows: readonly SessionIdentityProjection[],
+): void {
+	const index = openSessionIndex();
+	if (!index) return;
+	try {
+		assertUniqueProjectedHandles(sessionsRoot, rows);
+		index.db.transaction(() => {
+			const keep = new Set(rows.map(row => row.sessionId));
+			const existing = index.db
+				.prepare<{ session_id: string }, [string]>(
+					"SELECT session_id FROM session_identities WHERE sessions_root = ?",
+				)
+				.all(sessionsRoot);
+			using dropRow = index.db.prepare("DELETE FROM session_identities WHERE sessions_root = ? AND session_id = ?");
+			for (const row of existing) if (!keep.has(row.session_id)) dropRow.run(sessionsRoot, row.session_id);
+			// Release this scope's handles before re-advertising them: a handle
+			// that moved between two rows of the same scope must not collide with
+			// its own previous owner mid-rebuild.
+			index.db.run("UPDATE session_identities SET actor_handle = NULL WHERE sessions_root = ?", [sessionsRoot]);
+			using upsert = index.db.prepare(`
+INSERT INTO session_identities (
+	session_id, sessions_root, session_file, cwd, root_agent, generation, idle_sleep_seconds, actor_handle, assignments, entry_id, file_fingerprint, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER))
+ON CONFLICT(sessions_root, session_id) DO UPDATE SET
+	session_file = excluded.session_file,
+	cwd = excluded.cwd,
+	root_agent = excluded.root_agent,
+	generation = excluded.generation,
+	idle_sleep_seconds = excluded.idle_sleep_seconds,
+	actor_handle = excluded.actor_handle,
+	assignments = excluded.assignments,
+	entry_id = excluded.entry_id,
+	file_fingerprint = excluded.file_fingerprint,
+	updated_at = excluded.updated_at
+			`);
+			for (const row of rows) {
+				upsert.run(
+					row.sessionId,
+					row.sessionsRoot,
+					row.sessionFile,
+					row.cwd,
+					row.rootAgent,
+					row.generation,
+					row.idleSleepSeconds ?? null,
+					row.actorHandle,
+					JSON.stringify(row.assignments),
+					row.entryId,
+					row.fileFingerprint ?? null,
+				);
+			}
+		})();
+	} catch (error) {
+		logger.debug("Session identity projection write failed", { sessionsRoot, error: String(error) });
+	}
+}
+
+/** How a session owner last described its run state. Historical: never a liveness claim. */
+export type NativeLifecycleState = "idle" | "working" | "sleeping" | "stopped" | "unknown";
+
+/** Which owner observation produced a lifecycle fact. */
+export type NativeLifecycleSource =
+	| "owner-start"
+	| "owner-settled"
+	| "owner-work"
+	| "owner-sleep"
+	| "owner-stop"
+	| "owner-unavailable";
+
+/**
+ * One lifecycle observation of a native session, as the owning process saw it.
+ * Carries no message bodies and no display names: the journal holds those.
+ */
+export interface NativeLifecycleFact {
+	sessionId: string;
+	/** Canonical absolute journal path; a relative path is ignored rather than guessed. */
+	sessionFile: string;
+	/** Boot identity of the observing owner process. */
+	bootId: string;
+	state: NativeLifecycleState;
+	/** Epoch ms the state began, or null when the owner never said. Never synthesized here. */
+	stateSince: number | null;
+	source: NativeLifecycleSource;
+}
+
+/** Monotonic transition counter; a reader's cursor is compared against it. */
+const NATIVE_LIFECYCLE_SEQUENCE_KEY = "native_lifecycle_sequence";
+/** Registration order of boot identities: the only total order two boots can be compared by. */
+const NATIVE_LIFECYCLE_BOOT_ORDER_KEY = "native_lifecycle_boot_order";
+
+function readIndexCounter(index: SessionIndexHandle, key: string): number {
+	const row = index.getMeta.get(key) as { value: string } | null;
+	const value = row ? Number(row.value) : 0;
+	return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function bumpIndexCounter(index: SessionIndexHandle, key: string): number {
+	const next = readIndexCounter(index, key) + 1;
+	index.setMeta.run(key, String(next));
+	return next;
+}
+
+/** Random on purpose: a cursor minted before the index was replaced must not match the replacement. */
+function mintNativeLifecycleEpoch(): number {
+	return 1 + Math.floor(Math.random() * 2 ** 48);
+}
+
+/**
+ * The store's lifecycle epoch, minted on first use and then persisted, so every
+ * reader of this index agrees while a rebuilt index starts at a value no older
+ * cursor holds.
+ */
+export function ensureNativeLifecycleEpoch(db: Database): number {
+	using select = db.prepare("SELECT value FROM session_index_meta WHERE key = ?");
+	const row = select.get(NATIVE_LIFECYCLE_EPOCH_KEY) as { value: unknown } | null;
+	const stored = typeof row?.value === "string" ? Number(row.value) : 0;
+	if (Number.isSafeInteger(stored) && stored > 0) return stored;
+	const minted = mintNativeLifecycleEpoch();
+	using write = db.prepare(`
+INSERT INTO session_index_meta (key, value) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value = excluded.value
+	`);
+	write.run(NATIVE_LIFECYCLE_EPOCH_KEY, String(minted));
+	return minted;
+}
+
+function ensureIndexBootOrder(index: SessionIndexHandle, bootId: string): number {
+	const row = index.selectBoot.get(bootId) as { ord: number } | null;
+	if (row && Number.isSafeInteger(row.ord) && row.ord > 0) return row.ord;
+	const ord = bumpIndexCounter(index, NATIVE_LIFECYCLE_BOOT_ORDER_KEY);
+	index.insertBoot.run(bootId, ord);
+	return ord;
+}
+
+/**
+ * Record the last lifecycle fact an owner reported for a session. Best-effort
+ * like the other index writers: an unavailable store never breaks the owner.
+ *
+ * A repeated fact from the same boot leaves the row untouched — a re-read or a
+ * duplicate delivery must not refresh the transition or its timestamp. A boot
+ * registered later owns the row and bumps the epoch; a boot registered earlier
+ * cannot take it back, which is how a late fact from a replaced process is
+ * dropped instead of resurrecting a stale owner.
+ */
+export function recordNativeLifecycle(fact: NativeLifecycleFact): void {
+	if (typeof fact.sessionFile !== "string" || !path.isAbsolute(fact.sessionFile)) {
+		logger.debug("Native lifecycle fact ignored", { sessionId: fact.sessionId, reason: "non-absolute journal" });
+		return;
+	}
+	const index = openSessionIndex();
+	if (!index) return;
+	try {
+		const committed = index.db
+			.transaction(() => {
+				const epoch = ensureNativeLifecycleEpoch(index.db);
+				const existing = index.selectLifecycle.get(fact.sessionId) as {
+					boot_id: string;
+					boot_ord: number;
+					session_file: string;
+					state: string;
+					sequence: number;
+				} | null;
+				const bootOrd = ensureIndexBootOrder(index, fact.bootId);
+				if (existing) {
+					if (existing.boot_id === fact.bootId) {
+						if (existing.session_file !== path.resolve(fact.sessionFile)) {
+							// The old root must discard its row; this is not an in-root delta.
+							index.setMeta.run(NATIVE_LIFECYCLE_EPOCH_KEY, String(epoch + 1));
+						} else if (existing.state === fact.state) return false;
+					} else {
+						if (bootOrd < existing.boot_ord) return false;
+						index.setMeta.run(NATIVE_LIFECYCLE_EPOCH_KEY, String(epoch + 1));
+					}
+				}
+				index.upsertLifecycle.run(
+					fact.sessionId,
+					path.resolve(fact.sessionFile),
+					fact.bootId,
+					bootOrd,
+					fact.state,
+					fact.stateSince,
+					fact.source,
+					bumpIndexCounter(index, NATIVE_LIFECYCLE_SEQUENCE_KEY),
+					existing?.sequence ?? 0,
+				);
+				return true;
+			})
+			.immediate();
+		if (committed) nativeLifecycleChanged(index.dbPath);
+	} catch (error) {
+		logger.debug("Native lifecycle index write failed", { sessionId: fact.sessionId, error: String(error) });
+	}
+}
+
+/**
+ * Shared history.db connection for sibling index tables, so a reader reports an
+ * unavailable store instead of an empty one. `undefined` when it cannot open.
+ */
+export function getSessionIndexDatabase(): Database | undefined {
+	return openSessionIndex()?.db;
+}
+
+
+export function closeSessionIndex(): void {
+	closeHandle();
+	failedPath = undefined;
+}
+
+interface SalvagedTitle {
+	session_id: unknown;
+	title: unknown;
+	updated_at: unknown;
+}
+
+interface SalvagedRecap {
+	session_id: unknown;
+	cwd: unknown;
+	recap: unknown;
+	created_at: unknown;
+}
+
+function readSalvageable<T extends object>(source: Database, table: string, columns: string): T[] {
+	try {
+		return readSalvageableRows<T>(source, table, columns);
+	} catch (error) {
+		logger.warn("Session index salvage could not read table", { table, error: String(error) });
+		return [];
+	}
+}
+
+/**
+ * Copies readable titles, recaps, and predictions from a quarantined history.db
+ * into the replacement `target`, preserving predictions' acceptance links.
+ * Recaps append as-is; a title already rewritten in the replacement keeps the newer value.
+ */
+export function salvageSessionIndex(
+	source: Database,
+	target: Database,
+): { titles: number; recaps: number; predictionOffers: number; predictionAccepts: number } {
+	target.run(SESSION_INDEX_DDL);
+	const titles = readSalvageable<SalvagedTitle>(source, "session_titles", "session_id, title, updated_at").filter(
+		row =>
+			typeof row.session_id === "string" && typeof row.title === "string" && Number.isSafeInteger(row.updated_at),
+	);
+	const recaps = readSalvageable<SalvagedRecap>(source, "session_recaps", "session_id, cwd, recap, created_at").filter(
+		row =>
+			typeof row.session_id === "string" &&
+			typeof row.cwd === "string" &&
+			typeof row.recap === "string" &&
+			Number.isSafeInteger(row.created_at),
+	);
+	using upsertTitle = target.prepare(`
+INSERT INTO session_titles (session_id, title, updated_at) VALUES (?, ?, ?)
+ON CONFLICT(session_id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at
+WHERE excluded.updated_at > session_titles.updated_at
+	`);
+	for (const row of titles) upsertTitle.run(row.session_id as string, row.title as string, row.updated_at as number);
+	using insertRecap = target.prepare(
+		"INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES (?, ?, ?, ?)",
+	);
+	for (const row of recaps) {
+		insertRecap.run(row.session_id as string, row.cwd as string, row.recap as string, row.created_at as number);
+	}
+	return { titles: titles.length, recaps: recaps.length, ...salvagePredictions(source, target) };
+}
+
+function salvagePredictions(
+	source: Database,
+	target: Database,
+): { predictionOffers: number; predictionAccepts: number } {
+	using exists = source.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
+	if (!exists.get("composer_prediction_offers")) return { predictionOffers: 0, predictionAccepts: 0 };
+
+	const offers = readSalvageable<{
+		id: unknown;
+		session_path: unknown;
+		session_id: unknown;
+		turn_id: unknown;
+		text: unknown;
+	}>(source, "composer_prediction_offers", "id, session_path, session_id, turn_id, text");
+	const accepts = new Set(
+		exists.get("composer_prediction_accepts")
+			? readSalvageable<{ offer_id: unknown }>(source, "composer_prediction_accepts", "offer_id").map(
+					row => row.offer_id,
+				)
+			: [],
+	);
+	using insert = target.prepare<{ id: number }, [number, string, string, string, string]>(`
+INSERT INTO composer_prediction_offers (id, session_path, session_id, turn_id, text)
+VALUES (CASE WHEN EXISTS (SELECT 1 FROM composer_prediction_offers WHERE id = ?1) THEN NULL ELSE ?1 END, ?2, ?3, ?4, ?5)
+${UPSERT_PREDICTION_OFFER}
+	`);
+	using accept = target.prepare(ACCEPT_PREDICTION);
+	let predictionOffers = 0;
+	let predictionAccepts = 0;
+	for (const { id, session_path, session_id, turn_id, text } of offers) {
+		if (
+			typeof id !== "number" ||
+			!Number.isSafeInteger(id) ||
+			typeof session_path !== "string" ||
+			typeof session_id !== "string" ||
+			typeof turn_id !== "string" ||
+			typeof text !== "string"
+		) {
+			continue;
+		}
+		const row = insert.get(id, session_path, session_id, turn_id, text)!;
+		predictionOffers++;
+		if (accepts.has(id)) {
+			accept.run(row.id);
+			predictionAccepts++;
+		}
+	}
+	return { predictionOffers, predictionAccepts };
+}
 /** Whether the one-time episode search build has already completed. */
 function episodeFtsReady(index: SessionIndexHandle): boolean {
 	try {
@@ -708,443 +1281,4 @@ LIMIT ?2
 		logger.debug("Session episode search failed", { query, error: String(error) });
 		return [];
 	}
-}
-
-/** One journaled idle recap. */
-export interface SessionRecap {
-	sessionId: string;
-	/** Working directory of the session that produced the recap. */
-	cwd: string;
-	recap: string;
-	/** Unix seconds. */
-	createdAt: number;
-}
-
-/** Narrows {@link listSessionRecaps}; omitted fields match everything. */
-export interface SessionRecapQuery {
-	/** Recaps of these sessions only; empty matches nothing. */
-	sessionIds?: readonly string[];
-	/** Recaps produced in this exact working directory. */
-	cwd?: string;
-	/** Maximum rows returned. */
-	limit?: number;
-}
-
-interface SessionRecapRow {
-	session_id: string;
-	cwd: string;
-	recap: string;
-	created_at: number;
-}
-
-/**
- * Journaled recaps matching `query`, newest first. Best-effort like the
- * writers: an unavailable index or failed read yields an empty list.
- */
-export function listSessionRecaps(query: SessionRecapQuery = {}): SessionRecap[] {
-	if (query.sessionIds?.length === 0) return [];
-	const index = openSessionIndex();
-	if (!index) return [];
-	// A damaged page can decode foreign bytes into these columns; never hand them to callers.
-	const where = ["typeof(recap) = 'text'", "typeof(cwd) = 'text'", "typeof(created_at) = 'integer'"];
-	const params: SQLQueryBindings[] = [];
-	if (query.sessionIds) {
-		where.push(`session_id IN (${query.sessionIds.map(() => "?").join(", ")})`);
-		params.push(...query.sessionIds);
-	}
-	if (query.cwd !== undefined) {
-		where.push("cwd = ?");
-		params.push(query.cwd);
-	}
-	let sql = "SELECT session_id, cwd, recap, created_at FROM session_recaps";
-	if (where.length > 0) sql += ` WHERE ${where.join(" AND ")}`;
-	sql += " ORDER BY created_at DESC, id DESC";
-	if (query.limit !== undefined) {
-		sql += " LIMIT ?";
-		params.push(query.limit);
-	}
-	try {
-		// Ad-hoc SQL (the IN list varies), so prepare and finalize per call
-		// instead of growing the connection's statement cache.
-		using statement = index.db.prepare(sql);
-		return (statement.all(...params) as SessionRecapRow[]).map(row => ({
-			sessionId: row.session_id,
-			cwd: row.cwd,
-			recap: row.recap,
-			createdAt: row.created_at,
-		}));
-	} catch (error) {
-		logger.debug("Session recap journal read failed", { error: String(error) });
-		return [];
-	}
-}
-
-/** One projected actor identity, rebuildable from a session journal. */
-export interface SessionIdentityProjection {
-	/** Catalog scope this row belongs to; reconciliation only rewrites its own scope. */
-	sessionsRoot: string;
-	sessionId: string;
-	sessionFile: string;
-	cwd: string;
-	rootAgent: string | null;
-	generation: string | null;
-	idleSleepSeconds?: number | null;
-	actorHandle: string | null;
-	assignments: readonly { kind: string; target: string }[];
-	/** Journal entry the row was derived from; a newer entry supersedes it. */
-	entryId: string;
-	/** Digest binding this row to its validated journal contents and exact file stat. */
-	fileFingerprint?: string | null;
-}
-
-interface SessionIdentityRow {
-	session_id: string;
-	sessions_root: string;
-	session_file: string;
-	cwd: string;
-	root_agent: string | null;
-	generation: string | null;
-	idle_sleep_seconds: number | null;
-	actor_handle: string | null;
-	assignments: string;
-	entry_id: string;
-	file_fingerprint: string | null;
-}
-
-function parseProjectedAssignments(value: unknown): { kind: string; target: string }[] {
-	if (typeof value !== "string") return [];
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(value);
-	} catch {
-		return [];
-	}
-	if (!Array.isArray(parsed)) return [];
-	const assignments: { kind: string; target: string }[] = [];
-	for (const item of parsed) {
-		if (typeof item !== "object" || item === null) continue;
-		const { kind, target } = item as Record<string, unknown>;
-		if (typeof kind !== "string" || typeof target !== "string") continue;
-		assignments.push({ kind, target });
-	}
-	return assignments;
-}
-
-/**
- * Identity projection rows of one catalog scope. Best-effort like the other
- * readers: an unavailable or damaged index yields nothing, and callers rebuild
- * their decisions from journals.
- */
-export function listSessionIdentityProjection(sessionsRoot: string): SessionIdentityProjection[] {
-	const index = openSessionIndex();
-	if (!index) return [];
-	try {
-		using statement = index.db.prepare<SessionIdentityRow, [string]>(
-			"SELECT session_id, sessions_root, session_file, cwd, root_agent, generation, idle_sleep_seconds, actor_handle, assignments, entry_id, file_fingerprint FROM session_identities WHERE sessions_root = ? AND typeof(session_id) = 'text' AND typeof(session_file) = 'text'",
-		);
-		const rows: SessionIdentityProjection[] = [];
-		for (const row of statement.iterate(sessionsRoot)) {
-			rows.push({
-				sessionsRoot: row.sessions_root,
-				sessionId: row.session_id,
-				sessionFile: row.session_file,
-				cwd: typeof row.cwd === "string" ? row.cwd : "",
-				rootAgent: typeof row.root_agent === "string" ? row.root_agent : null,
-				generation: typeof row.generation === "string" ? row.generation : null,
-				idleSleepSeconds: typeof row.idle_sleep_seconds === "number" ? row.idle_sleep_seconds : null,
-				actorHandle: typeof row.actor_handle === "string" ? row.actor_handle : null,
-				assignments: parseProjectedAssignments(row.assignments),
-				entryId: typeof row.entry_id === "string" ? row.entry_id : "",
-				fileFingerprint: typeof row.file_fingerprint === "string" ? row.file_fingerprint : null,
-			});
-		}
-		return rows;
-	} catch (error) {
-		logger.debug("Session identity projection read failed", { sessionsRoot, error: String(error) });
-		return [];
-	}
-}
-
-/** Reject rows that would advertise one actor handle for two sessions in a scope. */
-function assertUniqueProjectedHandles(sessionsRoot: string, rows: readonly SessionIdentityProjection[]): void {
-	const owners = new Map<string, string>();
-	for (const row of rows) {
-		const handle = row.actorHandle?.toLowerCase();
-		if (!handle) continue;
-		const existing = owners.get(handle);
-		if (existing !== undefined && existing !== row.sessionId) {
-			throw new Error(
-				`Actor handle "${handle}" cannot be projected for both "${existing}" and "${row.sessionId}" in ${sessionsRoot}.`,
-			);
-		}
-		owners.set(handle, row.sessionId);
-	}
-}
-
-/**
- * Rewrite one catalog scope's projection to exactly `rows`. Journal identity
- * metadata is the authority, so callers derive these rows from journals and
- * this function only advertises them; rows of other scopes are never touched.
- * Best-effort: projection failures never decide an identity.
- */
-export function replaceSessionIdentityProjection(
-	sessionsRoot: string,
-	rows: readonly SessionIdentityProjection[],
-): void {
-	const index = openSessionIndex();
-	if (!index) return;
-	try {
-		assertUniqueProjectedHandles(sessionsRoot, rows);
-		index.db.transaction(() => {
-			const keep = new Set(rows.map(row => row.sessionId));
-			const existing = index.db
-				.prepare<{ session_id: string }, [string]>(
-					"SELECT session_id FROM session_identities WHERE sessions_root = ?",
-				)
-				.all(sessionsRoot);
-			using dropRow = index.db.prepare("DELETE FROM session_identities WHERE sessions_root = ? AND session_id = ?");
-			for (const row of existing) if (!keep.has(row.session_id)) dropRow.run(sessionsRoot, row.session_id);
-			// Release this scope's handles before re-advertising them: a handle
-			// that moved between two rows of the same scope must not collide with
-			// its own previous owner mid-rebuild.
-			index.db.run("UPDATE session_identities SET actor_handle = NULL WHERE sessions_root = ?", [sessionsRoot]);
-			using upsert = index.db.prepare(`
-INSERT INTO session_identities (
-	session_id, sessions_root, session_file, cwd, root_agent, generation, idle_sleep_seconds, actor_handle, assignments, entry_id, file_fingerprint, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER))
-ON CONFLICT(sessions_root, session_id) DO UPDATE SET
-	session_file = excluded.session_file,
-	cwd = excluded.cwd,
-	root_agent = excluded.root_agent,
-	generation = excluded.generation,
-	idle_sleep_seconds = excluded.idle_sleep_seconds,
-	actor_handle = excluded.actor_handle,
-	assignments = excluded.assignments,
-	entry_id = excluded.entry_id,
-	file_fingerprint = excluded.file_fingerprint,
-	updated_at = excluded.updated_at
-			`);
-			for (const row of rows) {
-				upsert.run(
-					row.sessionId,
-					row.sessionsRoot,
-					row.sessionFile,
-					row.cwd,
-					row.rootAgent,
-					row.generation,
-					row.idleSleepSeconds ?? null,
-					row.actorHandle,
-					JSON.stringify(row.assignments),
-					row.entryId,
-					row.fileFingerprint ?? null,
-				);
-			}
-		})();
-	} catch (error) {
-		logger.debug("Session identity projection write failed", { sessionsRoot, error: String(error) });
-	}
-}
-
-/** How a session owner last described its run state. Historical: never a liveness claim. */
-export type NativeLifecycleState = "idle" | "working" | "sleeping" | "stopped" | "unknown";
-
-/** Which owner observation produced a lifecycle fact. */
-export type NativeLifecycleSource =
-	| "owner-start"
-	| "owner-settled"
-	| "owner-work"
-	| "owner-sleep"
-	| "owner-stop"
-	| "owner-unavailable";
-
-/**
- * One lifecycle observation of a native session, as the owning process saw it.
- * Carries no message bodies and no display names: the journal holds those.
- */
-export interface NativeLifecycleFact {
-	sessionId: string;
-	/** Canonical absolute journal path; a relative path is ignored rather than guessed. */
-	sessionFile: string;
-	/** Boot identity of the observing owner process. */
-	bootId: string;
-	state: NativeLifecycleState;
-	/** Epoch ms the state began, or null when the owner never said. Never synthesized here. */
-	stateSince: number | null;
-	source: NativeLifecycleSource;
-}
-
-/** Monotonic transition counter; a reader's cursor is compared against it. */
-const NATIVE_LIFECYCLE_SEQUENCE_KEY = "native_lifecycle_sequence";
-/** Registration order of boot identities: the only total order two boots can be compared by. */
-const NATIVE_LIFECYCLE_BOOT_ORDER_KEY = "native_lifecycle_boot_order";
-
-function readIndexCounter(index: SessionIndexHandle, key: string): number {
-	const row = index.getMeta.get(key) as { value: string } | null;
-	const value = row ? Number(row.value) : 0;
-	return Number.isSafeInteger(value) && value >= 0 ? value : 0;
-}
-
-function bumpIndexCounter(index: SessionIndexHandle, key: string): number {
-	const next = readIndexCounter(index, key) + 1;
-	index.setMeta.run(key, String(next));
-	return next;
-}
-
-/** Random on purpose: a cursor minted before the index was replaced must not match the replacement. */
-function mintNativeLifecycleEpoch(): number {
-	return 1 + Math.floor(Math.random() * 2 ** 48);
-}
-
-/**
- * The store's lifecycle epoch, minted on first use and then persisted, so every
- * reader of this index agrees while a rebuilt index starts at a value no older
- * cursor holds.
- */
-export function ensureNativeLifecycleEpoch(db: Database): number {
-	using select = db.prepare("SELECT value FROM session_index_meta WHERE key = ?");
-	const row = select.get(NATIVE_LIFECYCLE_EPOCH_KEY) as { value: unknown } | null;
-	const stored = typeof row?.value === "string" ? Number(row.value) : 0;
-	if (Number.isSafeInteger(stored) && stored > 0) return stored;
-	const minted = mintNativeLifecycleEpoch();
-	using write = db.prepare(`
-INSERT INTO session_index_meta (key, value) VALUES (?, ?)
-ON CONFLICT(key) DO UPDATE SET value = excluded.value
-	`);
-	write.run(NATIVE_LIFECYCLE_EPOCH_KEY, String(minted));
-	return minted;
-}
-
-function ensureIndexBootOrder(index: SessionIndexHandle, bootId: string): number {
-	const row = index.selectBoot.get(bootId) as { ord: number } | null;
-	if (row && Number.isSafeInteger(row.ord) && row.ord > 0) return row.ord;
-	const ord = bumpIndexCounter(index, NATIVE_LIFECYCLE_BOOT_ORDER_KEY);
-	index.insertBoot.run(bootId, ord);
-	return ord;
-}
-
-/**
- * Record the last lifecycle fact an owner reported for a session. Best-effort
- * like the other index writers: an unavailable store never breaks the owner.
- *
- * A repeated fact from the same boot leaves the row untouched — a re-read or a
- * duplicate delivery must not refresh the transition or its timestamp. A boot
- * registered later owns the row and bumps the epoch; a boot registered earlier
- * cannot take it back, which is how a late fact from a replaced process is
- * dropped instead of resurrecting a stale owner.
- */
-export function recordNativeLifecycle(fact: NativeLifecycleFact): void {
-	if (typeof fact.sessionFile !== "string" || !path.isAbsolute(fact.sessionFile)) {
-		logger.debug("Native lifecycle fact ignored", { sessionId: fact.sessionId, reason: "non-absolute journal" });
-		return;
-	}
-	const index = openSessionIndex();
-	if (!index) return;
-	try {
-		const committed = index.db.transaction(() => {
-			const epoch = ensureNativeLifecycleEpoch(index.db);
-			const existing = index.selectLifecycle.get(fact.sessionId) as {
-				boot_id: string;
-				boot_ord: number;
-				session_file: string;
-				state: string;
-				sequence: number;
-			} | null;
-			const bootOrd = ensureIndexBootOrder(index, fact.bootId);
-			if (existing) {
-				if (existing.boot_id === fact.bootId) {
-					if (existing.session_file !== path.resolve(fact.sessionFile)) {
-						// The old root must discard its row; this is not an in-root delta.
-						index.setMeta.run(NATIVE_LIFECYCLE_EPOCH_KEY, String(epoch + 1));
-					} else if (existing.state === fact.state) return false;
-				} else {
-					if (bootOrd < existing.boot_ord) return false;
-					index.setMeta.run(NATIVE_LIFECYCLE_EPOCH_KEY, String(epoch + 1));
-				}
-			}
-			index.upsertLifecycle.run(
-				fact.sessionId,
-				path.resolve(fact.sessionFile),
-				fact.bootId,
-				bootOrd,
-				fact.state,
-				fact.stateSince,
-				fact.source,
-				bumpIndexCounter(index, NATIVE_LIFECYCLE_SEQUENCE_KEY),
-				existing?.sequence ?? 0,
-			);
-			return true;
-		}).immediate();
-		if (committed) nativeLifecycleChanged(index.dbPath);
-	} catch (error) {
-		logger.debug("Native lifecycle index write failed", { sessionId: fact.sessionId, error: String(error) });
-	}
-}
-
-/**
- * Shared history.db connection for sibling index tables, so a reader reports an
- * unavailable store instead of an empty one. `undefined` when it cannot open.
- */
-export function getSessionIndexDatabase(): Database | undefined {
-	return openSessionIndex()?.db;
-}
-
-/** Closes the cached connection; the next call reopens it. History recovery closes it so Windows can replace history.db. */
-export function closeSessionIndex(): void {
-	closeHandle();
-	failedPath = undefined;
-}
-
-interface SalvagedTitle {
-	session_id: unknown;
-	title: unknown;
-	updated_at: unknown;
-}
-
-interface SalvagedRecap {
-	session_id: unknown;
-	cwd: unknown;
-	recap: unknown;
-	created_at: unknown;
-}
-
-function readSalvageable<T extends object>(source: Database, table: string, columns: string): T[] {
-	try {
-		return readSalvageableRows<T>(source, table, columns);
-	} catch (error) {
-		logger.warn("Session index salvage could not read table", { table, error: String(error) });
-		return [];
-	}
-}
-
-/**
- * Copies the readable titles and recaps of a quarantined history.db into the
- * replacement `target`. Runs once per quarantined store, so recaps append
- * as-is; a title already rewritten in the replacement keeps the newer value.
- */
-export function salvageSessionIndex(source: Database, target: Database): { titles: number; recaps: number } {
-	target.run(SESSION_INDEX_DDL);
-	const titles = readSalvageable<SalvagedTitle>(source, "session_titles", "session_id, title, updated_at").filter(
-		row =>
-			typeof row.session_id === "string" && typeof row.title === "string" && Number.isSafeInteger(row.updated_at),
-	);
-	const recaps = readSalvageable<SalvagedRecap>(source, "session_recaps", "session_id, cwd, recap, created_at").filter(
-		row =>
-			typeof row.session_id === "string" &&
-			typeof row.cwd === "string" &&
-			typeof row.recap === "string" &&
-			Number.isSafeInteger(row.created_at),
-	);
-	using upsertTitle = target.prepare(`
-INSERT INTO session_titles (session_id, title, updated_at) VALUES (?, ?, ?)
-ON CONFLICT(session_id) DO UPDATE SET title = excluded.title, updated_at = excluded.updated_at
-WHERE excluded.updated_at > session_titles.updated_at
-	`);
-	for (const row of titles) upsertTitle.run(row.session_id as string, row.title as string, row.updated_at as number);
-	using insertRecap = target.prepare(
-		"INSERT INTO session_recaps (session_id, cwd, recap, created_at) VALUES (?, ?, ?, ?)",
-	);
-	for (const row of recaps) {
-		insertRecap.run(row.session_id as string, row.cwd as string, row.recap as string, row.created_at as number);
-	}
-	return { titles: titles.length, recaps: recaps.length };
 }

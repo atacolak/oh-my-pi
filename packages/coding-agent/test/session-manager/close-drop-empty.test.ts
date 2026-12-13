@@ -2,10 +2,12 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { openAnnotationDraft } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/annotate/draft-store";
-import type { AnnotationOverlay } from "@oh-my-pi/pi-tui/overlays/annotation-overlay";
+import type { AnnotationReviewModel } from "@oh-my-pi/pi-coding-agent/ui/overlays/panels/annotation-review-model";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
+import { DAEMON_DIR_ENV } from "../../src/daemon/protocol";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 async function fileExists(p: string): Promise<boolean> {
 	try {
@@ -154,6 +156,8 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 	});
 
 	it("serializes a concurrent append before the close-time draft GC decision", async () => {
+		// The cross-process lock is a daemon publish lease; both processes share this isolated daemon.
+		await using daemon = await IsolatedDaemon.running();
 		using tempDir = TempDir.createSync("@pi-session-close-lock-cross-writer-");
 		const deleteAttemptPath = path.join(tempDir.path(), "delete-attempted");
 		const termAStorage = new SignalingDeleteStorage(deleteAttemptPath);
@@ -180,7 +184,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 			],
 			{
 				cwd: path.resolve(import.meta.dir, "../../../.."),
-				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" },
+				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "", [DAEMON_DIR_ENV]: daemon.dir },
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "ignore",
@@ -252,7 +256,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		const sessionFile = session.getSessionFile()!;
 		const source = { kind: "text", source: { id: "p", kind: "prompt", label: "Prompt", text: "x" } } as const;
 		const draft = await openAnnotationDraft(session, source);
-		draft.restore({ getDraft: () => ({ kind: "text", annotations: [] }) } as unknown as AnnotationOverlay);
+		draft.restore({ getDraft: () => ({ kind: "text", annotations: [] }) } as unknown as AnnotationReviewModel);
 
 		// Shutdown runs session cleanup and the pending draft save concurrently.
 		await session.close();

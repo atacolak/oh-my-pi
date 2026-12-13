@@ -144,7 +144,8 @@ describe("MCP dial policy follows the session's mcps: allowlist", () => {
 		const session = await createSession(declaredMcps(["alpha"]));
 		try {
 			expect(dialedServers()).toEqual(["alpha"]);
-			expect(await spawnedServers(markerPath, 1)).toEqual(["alpha"]);
+			// A fresh profile starts one protocol probe and one serving process per allowed server.
+			expect(await spawnedServers(markerPath, 2)).toEqual(["alpha", "alpha"]);
 			expect(session.getAllToolNames().filter(isMCPToolName)).toEqual(["mcp__alpha_ping"]);
 		} finally {
 			await session.dispose();
@@ -155,7 +156,7 @@ describe("MCP dial policy follows the session's mcps: allowlist", () => {
 		const session = await createSession(undefined);
 		try {
 			expect(dialedServers()).toEqual(["alpha", "beta"]);
-			expect((await spawnedServers(markerPath, 2)).sort()).toEqual(["alpha", "beta"]);
+			expect((await spawnedServers(markerPath, 4)).sort()).toEqual(["alpha", "alpha", "beta", "beta"]);
 			const mcpTools = session.getAllToolNames().filter(isMCPToolName).sort();
 			expect(mcpTools).toEqual(["mcp__alpha_ping", "mcp__beta_ping"]);
 		} finally {

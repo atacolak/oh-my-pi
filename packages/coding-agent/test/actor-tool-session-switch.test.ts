@@ -11,7 +11,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage
 import type { RootAgentToolProfile } from "@oh-my-pi/pi-coding-agent/session/role-tool-refresh";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import { cfgToolsXdev } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
@@ -35,7 +35,7 @@ describe("actor tools across journal adoption", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		cfgToolsXdev.set(Settings.instance, false);
+		cfgToolsCommands.set(Settings.instance, false);
 		sessions = [];
 		sessionCount = 0;
 	});

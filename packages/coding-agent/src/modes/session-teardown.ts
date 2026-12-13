@@ -1,10 +1,10 @@
 /**
- * Session teardown and its hangup counterpart. Teardown persists the
- * in-progress editor draft, then disposes the session (which emits
- * `session_shutdown`, cancels the session's background async jobs, and closes
- * the session manager); it is shared by the TUI Ctrl+C/Ctrl+D/`/exit` keypress
- * path in `InteractiveMode.shutdown()` and by the postmortem
- * `SIGINT`/`SIGTERM`/`SIGHUP`/`uncaughtException` handlers, so a real kernel
+ * Signal-safe session teardown: stops collab hosting, persists the in-progress
+ * editor draft, then disposes the session (which emits `session_shutdown`,
+ * cancels the session's background async jobs, and closes the session manager).
+ * Shared by the TUI Ctrl+C/Ctrl+D/`/exit` keypress path in
+ * `InteractiveMode.shutdown()` and by the postmortem
+ * `SIGINT`/`SIGTERM`/`SIGHUP`/`uncaughtException` handlers so a real kernel
  * signal executes the exact same teardown as a keypress exit.
  *
  * Detach is the different job SIGHUP does in a published session: the terminal
@@ -80,10 +80,12 @@ export type SessionTeardown = (reason?: postmortem.Reason, canDispose?: () => bo
 export function createSessionTeardown(deps: SessionTeardownDeps): SessionTeardown {
 	let pending: Promise<boolean> | undefined;
 	const finish = async (reason?: postmortem.Reason): Promise<boolean> => {
-		try {
-			await deps.stopCollab?.();
-		} catch (error) {
-			logger.warn("Failed to stop collab host during teardown", { error: String(error) });
+		if (deps.stopCollab) {
+			try {
+				await deps.stopCollab();
+			} catch (err) {
+				logger.warn("Failed to stop collab host during teardown", { error: String(err) });
+			}
 		}
 		await deps.disposeSession(reason);
 		return true;

@@ -62,6 +62,7 @@ async function refreshRenderer(): Promise<void> {
 			}),
 		);
 		await withTimeout(promise, 10_000, "terminal refresh timed out");
+		status("attached");
 	} finally {
 		conn.destroy();
 	}
@@ -75,7 +76,7 @@ const observed: DaemonBrokerClient = {
 	},
 	async request(operation, signal) {
 		const result = await client.request(operation, signal);
-		if (operation.op === "terminal_attach") status("attached");
+		if (operation.op === "terminal_attach" && !config.refresh) status("attached");
 		return result;
 	},
 	subscribeTerminal: (subscriptionId, sink) => client.subscribeTerminal(subscriptionId, sink),

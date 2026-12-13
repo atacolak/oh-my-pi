@@ -32,7 +32,7 @@ function emptyResult(): MCPLoadResult {
 describe("MCPManager server allowlist", () => {
 	it("dials nothing when the allowlist is empty", async () => {
 		let loadCalls = 0;
-		const manager = new MCPManager(process.cwd(), null, async () => {
+		const manager = new MCPManager(process.cwd(), async () => {
 			loadCalls += 1;
 			return discoveredServers();
 		});
@@ -47,7 +47,7 @@ describe("MCPManager server allowlist", () => {
 	});
 
 	it("dials only the allowlisted server", async () => {
-		const manager = new MCPManager(process.cwd(), null, async () => discoveredServers());
+		const manager = new MCPManager(process.cwd(), async () => discoveredServers());
 		const connect = spyOn(manager, "connectServers").mockResolvedValue(emptyResult());
 
 		await manager.discoverAndConnect({ serverAllowlist: new Set(["youtube"]) });
@@ -58,7 +58,7 @@ describe("MCPManager server allowlist", () => {
 	});
 
 	it("dials every discovered server for a session with no allowlist", async () => {
-		const manager = new MCPManager(process.cwd(), null, async () => discoveredServers());
+		const manager = new MCPManager(process.cwd(), async () => discoveredServers());
 		const connect = spyOn(manager, "connectServers").mockResolvedValue(emptyResult());
 
 		await manager.discoverAndConnect();
@@ -67,7 +67,7 @@ describe("MCPManager server allowlist", () => {
 	});
 
 	it("keeps the allowlist when a later reload passes no allowlist", async () => {
-		const manager = new MCPManager(process.cwd(), null, async () => discoveredServers());
+		const manager = new MCPManager(process.cwd(), async () => discoveredServers());
 		const connect = spyOn(manager, "connectServers").mockResolvedValue(emptyResult());
 
 		await manager.discoverAndConnect({ serverAllowlist: new Set(["youtube"]) });

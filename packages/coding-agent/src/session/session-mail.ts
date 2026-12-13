@@ -840,10 +840,7 @@ export class SessionMail {
 	}
 
 	async #readPeerIncarnation(client: RpcClient, timeoutMs?: number): Promise<AgentMailIncarnation> {
-		const response = await client.send(
-			{ type: "get_refresh_preflight" },
-			timeoutMs ?? DISCOVERY_RESPONSE_TIMEOUT_MS,
-		);
+		const response = await client.send({ type: "get_refresh_preflight" }, timeoutMs ?? DISCOVERY_RESPONSE_TIMEOUT_MS);
 		const data: unknown = response.success && "data" in response ? response.data : undefined;
 		if (!isRecord(data) || !isAgentMailIncarnation(data.restartReceipt))
 			throw new Error("Peer does not expose an owned native boot/journal receipt.");
@@ -1054,7 +1051,10 @@ export class SessionMail {
 			throw new Error("Agent mail cannot be addressed to the sending session itself.");
 		}
 		const current = contactPolicy(this.#host.sessionManager, identity.sessionId, claim.sender.sessionId);
-		assertCurrentPolicy(current, approval === undefined ? undefined : { approval, policyRevision: policyRevision ?? null });
+		assertCurrentPolicy(
+			current,
+			approval === undefined ? undefined : { approval, policyRevision: policyRevision ?? null },
+		);
 		const mail = this.#prepareRecord(
 			this.#host.sessionManager,
 			envelope,
@@ -1255,8 +1255,7 @@ function contactPolicy(manager: SessionManager, ownerId: string, peer: string): 
 
 /** Recheck the recipient's rule at the write: a block wins, and stale consent is not escalated. */
 function assertCurrentPolicy(current: AgentMailPolicy, consent?: AgentMailConsent): void {
-	if (current.rule === "block")
-		throw new MailContactBlockedError("Recipient does not accept mail from this sender.");
+	if (current.rule === "block") throw new MailContactBlockedError("Recipient does not accept mail from this sender.");
 	if (consent) {
 		if (current.revision !== consent.policyRevision)
 			throw new MailPolicyChangedError("Recipient mail policy changed before delivery; nothing was stored.");

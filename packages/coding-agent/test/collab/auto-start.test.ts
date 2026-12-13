@@ -60,6 +60,7 @@ function context(overrides: Record<string, unknown> = {}, sessionSettings?: Sett
 		statusLine: {
 			setCollabStatus: () => {},
 			invalidate: () => {},
+			facts: () => ({ context: { tokens: 0, window: 0, percent: 0 } }),
 			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
 		},
 		ui: { requestRender: () => {} },
@@ -757,22 +758,23 @@ describe("collab auto-start", () => {
 		}
 	});
 
-	it("drops a disabled provider's project opt-out when settings reload", async () => {
+	it("re-reads a project auto-start opt-out when settings reload", async () => {
 		installInMemoryRelay();
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-collab-auto-"));
 		const agentDir = path.join(dir, "agent");
 		const projectDir = path.join(dir, "project");
 		const globalConfig = path.join(agentDir, "config.yml");
+		const projectConfig = path.join(projectDir, ".omp", "config.yml");
 		const globalCollab = "collab:\n  autoStart: true\n  relayUrl: ws://localhost:8787\n";
 		await Bun.write(globalConfig, globalCollab);
-		await Bun.write(path.join(projectDir, ".codex", "config.toml"), "[collab]\nautoStart = false\n");
+		await Bun.write(projectConfig, "collab:\n  autoStart: false\n");
 		const settings = await Settings.loadIsolated({ cwd: projectDir, agentDir });
 		const ctx = context({}, settings);
 		try {
 			await expect(autoStart(ctx)).resolves.toBe(false);
 			expect(ctx.collabHost).toBeUndefined();
 
-			await Bun.write(globalConfig, `disabledProviders:\n  - codex\n${globalCollab}`);
+			await Bun.write(projectConfig, "collab:\n  autoStart: true\n");
 			await settings.reloadFromDisk();
 			await expect(autoStart(ctx)).resolves.toBe(true);
 			expect(ctx.collabHost).toBeInstanceOf(CollabHost);

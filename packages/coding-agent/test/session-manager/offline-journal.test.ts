@@ -37,17 +37,13 @@ describe("SessionManager.withOfflineJournal", () => {
 		expect(await loadEntriesFromFile(journal.sessionFile)).toHaveLength(1);
 
 		const record = { messageId: "message-1", threadId: "message-1", message: "hello" };
-		const outcome = await SessionManager.withOfflineJournal(
-			journal.sessionId,
-			journal.sessionFile,
-			async manager => {
-				expect(manager.getSessionId()).toBe(journal.sessionId);
-				expect(manager.getSessionFile()).toBe(path.resolve(journal.sessionFile));
-				expect(manager.hasSessionOwnership()).toBe(true);
-				manager.appendCustomEntry("agent_mail", record);
-				return "appended";
-			},
-		);
+		const outcome = await SessionManager.withOfflineJournal(journal.sessionId, journal.sessionFile, async manager => {
+			expect(manager.getSessionId()).toBe(journal.sessionId);
+			expect(manager.getSessionFile()).toBe(path.resolve(journal.sessionFile));
+			expect(manager.hasSessionOwnership()).toBe(true);
+			manager.appendCustomEntry("agent_mail", record);
+			return "appended";
+		});
 
 		expect(outcome).toBe("appended");
 		expect(isSessionLeaseHeld(journal.sessionId)).toBe(false);

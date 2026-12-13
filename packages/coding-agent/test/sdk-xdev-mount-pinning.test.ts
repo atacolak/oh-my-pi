@@ -159,6 +159,14 @@ describe("xd:// mount pinning for declared discoverable tools", () => {
 			expect(session.getMountedXdevToolNames()).toContain("probe_tool");
 			expect(session.getXdevToolEntries().map(entry => entry.name)).toContain("probe_tool");
 			expect(session.getActiveToolNames()).not.toContain("probe_tool");
+			const read = session.getToolByName("read");
+			const write = session.getToolByName("write");
+			if (!read || !write) throw new Error("Missing device transport");
+			const info = await read.execute("probe-read", { path: "xd://probe_tool" });
+			expect(JSON.stringify(info.content)).toContain("probe_tool");
+			const run = await write.execute("probe-write", { path: "xd://probe_tool", content: "{}" });
+			expect(run.content).toContainEqual({ type: "text", text: "probe" });
+			expect(session.getActiveToolNames()).not.toContain("probe_tool");
 		} finally {
 			await session.dispose();
 		}
@@ -336,7 +344,7 @@ describe("xd:// mount pinning for declared discoverable tools", () => {
 		const tempDir = makeTempDir();
 		const { session } = await createAgentSession({
 			...baseOptions(tempDir),
-			settings: Settings.isolated({ "tools.xdev": false }),
+			settings: Settings.isolated({ "tools.commands": false }),
 			extensions: [preconstructionExtension],
 			toolNames: ["read", "write"],
 			restrictToolNames: false,
@@ -360,7 +368,7 @@ describe("xd:// mount pinning for declared discoverable tools", () => {
 		const tempDir = makeTempDir();
 		const { session } = await createAgentSession({
 			...baseOptions(tempDir),
-			settings: Settings.isolated({ "tools.xdev": false }),
+			settings: Settings.isolated({ "tools.commands": false }),
 			extensions: [preconstructionExtension],
 			toolNames: ["read", "write"],
 			restrictToolNames: false,
@@ -376,7 +384,7 @@ describe("xd:// mount pinning for declared discoverable tools", () => {
 		const tempDir = makeTempDir();
 		const { session } = await createAgentSession({
 			...baseOptions(tempDir),
-			settings: Settings.isolated({ "tools.xdev": false }),
+			settings: Settings.isolated({ "tools.commands": false }),
 			extensions: [mcpOriginExtension],
 			toolNames: ["read", "write"],
 			restrictToolNames: false,
@@ -398,7 +406,7 @@ describe("xd:// mount pinning for declared discoverable tools", () => {
 		const tempDir = makeTempDir();
 		const { session } = await createAgentSession({
 			...baseOptions(tempDir),
-			settings: Settings.isolated({ "tools.xdev": false }),
+			settings: Settings.isolated({ "tools.commands": false }),
 			customTools: [callerInjectedTool],
 			toolNames: ["read", "write"],
 			restrictToolNames: false,

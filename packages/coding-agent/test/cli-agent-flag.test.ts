@@ -24,14 +24,6 @@ import { buildSessionOptions } from "@oh-my-pi/pi-coding-agent/main";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { DEFAULT_COMPACTION_METHOD_ORDER } from "@oh-my-pi/pi-coding-agent/session/compaction-methods";
-import {
-	cfgCompactionEpisodeIndex,
-	cfgCompactionMethodOrder,
-	cfgCompactionModelThresholdsEnabled,
-	cfgCompactionThresholdPercent,
-	cfgCompactionThresholdTokens,
-} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { parseAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -91,14 +83,14 @@ const SCOUT_MD = [
 
 async function writeProjectAgent(content: string): Promise<string> {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-agent-flag-"));
-	await writeProjectAgentInto(cwd, content);
-	return cwd;
-}
-
-async function writeProjectAgentInto(cwd: string, content: string): Promise<void> {
 	await fs.mkdir(path.join(cwd, ".omp", "agents"), { recursive: true });
-	const name = /^---\nname:\s+(\S+)/.exec(content)?.[1]?.replace(/["']/g, "") ?? "agent";
+	const { frontmatter } = (() => {
+		const match = /^---\nname:\s+(\S+)/.exec(content);
+		return { frontmatter: match?.[1] ?? "agent" };
+	})();
+	const name = frontmatter.replace(/["']/g, "");
 	await fs.writeFile(path.join(cwd, ".omp", "agents", `${name}.md`), content);
+	return cwd;
 }
 
 describe("parseArgs — --agent flag", () => {
@@ -117,6 +109,7 @@ describe("parseArgs — --agent flag", () => {
 		expect(result.agent).toBeUndefined();
 		expect(result.agentCwd).toBeUndefined();
 	});
+
 	it("parses --agent as a string flag", () => {
 		const result = parseArgs(["--agent", "navigator"]);
 		expect(result.agent).toBe("navigator");
@@ -158,11 +151,8 @@ describe("parseArgs — --agent flag", () => {
 describe("restartArgv — --agent flags", () => {
 	it("keeps --agent and --agent-cwd as configuration flags across /restart", () => {
 		expect(
-			restartArgv(
-				["--agent", "runtime-maintainer", "--agent-cwd", "/roles", "--cwd", "/work", "open ubereats"],
-				"sid",
-			),
-		).toEqual(["--agent", "runtime-maintainer", "--agent-cwd", "/roles", "--cwd", "/work", "--restore", "sid"]);
+			restartArgv(["--agent", "runtime-maintainer", "--agent-cwd", "/roles", "--cwd", "/work", "open ubereats"]),
+		).toEqual(["--agent", "runtime-maintainer", "--agent-cwd", "/roles", "--cwd", "/work"]);
 	});
 });
 
@@ -272,7 +262,7 @@ describe("buildSessionOptions — --agent", () => {
 		authStorage = await AuthStorage.create(":memory:");
 		const registry = new ModelRegistry(authStorage);
 		const settings = Settings.isolated({
-			"async.enabled": false,
+			"async.printWake": false,
 			"marketplace.autoUpdate": "off",
 		});
 		const parsed = parseArgs(argv);
@@ -298,16 +288,6 @@ describe("buildSessionOptions — --agent", () => {
 		}
 	});
 
-	it("disables ambient rules for a named profile that omits its rules list", async () => {
-		const cwd = await writeProjectAgent(FLAG_PROBE_MD);
-		try {
-			const { options } = await optionsFor(["--agent", "flag-probe"], cwd);
-			// Undefined permits legacy ambient rules; an empty list closes the SDK rule catalog and URI surface.
-			expect(options.declaredRules).toEqual([]);
-		} finally {
-			await fs.rm(cwd, { recursive: true, force: true });
-		}
-	});
 	it.each(["tools: []", "tools: [yield]"])(
 		"does not grant execution tools for an empty root allowlist (%s)",
 		async tools => {
@@ -374,9 +354,9 @@ describe("buildSessionOptions — --agent", () => {
 				authStorage,
 				modelRegistry: new ModelRegistry(authStorage, path.join(cwd, "models.yml")),
 				settings: Settings.isolated({
-					"skills.enableCodexUser": false,
-					"skills.enableClaudeUser": false,
 					"skills.enableClaudeProject": false,
+					"skills.enableAgentsUser": false,
+					"skills.enableAgentsProject": false,
 					"skills.enablePiUser": false,
 					"skills.enablePiProject": true,
 					"memory.backend": "local",
@@ -451,6 +431,7 @@ describe("buildSessionOptions — --agent", () => {
 			await fs.rm(cwd, { recursive: true, force: true });
 		}
 	});
+
 	it("resolves role metadata from --agent-cwd while keeping execution cwd", async () => {
 		const roleRoot = await writeProjectAgent(HIDDEN_PROBE_MD);
 		const executionCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-agent-work-"));
@@ -470,29 +451,6 @@ describe("buildSessionOptions — --agent", () => {
 			expect(options.agentName).toBe("hidden-probe");
 			expect(options.rootAgentName).toBe("hidden-probe");
 			expect(options.automationAuthor).toBeUndefined();
-			expect(options.declaredRules).toEqual([]);
-		} finally {
-			await fs.rm(roleRoot, { recursive: true, force: true });
-			await fs.rm(executionCwd, { recursive: true, force: true });
-		}
-	});
-
-	it("keeps the selected role rule policy when execution cwd has a namesake profile", async () => {
-		const roleRoot = await writeProjectAgent(
-			HIDDEN_PROBE_MD.replace("name: hidden-probe", "name: hidden-probe\nrules: [role-only]"),
-		);
-		const executionCwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-agent-namesake-"));
-		try {
-			await writeProjectAgentInto(
-				executionCwd,
-				HIDDEN_PROBE_MD.replace("name: hidden-probe", "name: hidden-probe\nrules: [execution-only]"),
-			);
-			const { options } = await optionsFor(
-				["--agent", "hidden-probe", "--agent-cwd", roleRoot, "--cwd", executionCwd],
-				executionCwd,
-				roleRoot,
-			);
-			expect(options.declaredRules).toEqual(["role-only"]);
 		} finally {
 			await fs.rm(roleRoot, { recursive: true, force: true });
 			await fs.rm(executionCwd, { recursive: true, force: true });
@@ -540,7 +498,7 @@ describe("buildSessionOptions — --agent", () => {
 			authStorage = await AuthStorage.create(":memory:");
 			const registry = new ModelRegistry(authStorage);
 			const settings = Settings.isolated({
-				"async.enabled": false,
+				"async.printWake": false,
 				"marketplace.autoUpdate": "off",
 			});
 			const parsed = parseArgs(["--continue"]);
@@ -623,7 +581,7 @@ describe("buildSessionOptions — --agent", () => {
 				authStorage = await AuthStorage.create(":memory:");
 				const registry = new ModelRegistry(authStorage);
 				const settings = Settings.isolated({
-					"async.enabled": false,
+					"async.printWake": false,
 					"marketplace.autoUpdate": "off",
 				});
 				const parsed = parseArgs([...argv]);
@@ -653,6 +611,7 @@ describe("buildSessionOptions — --agent", () => {
 		expect(() => assertActorProfileBinding(null, "other")).toThrow(CliUsageError);
 		assertActorProfileBinding("flag-probe", "flag-probe");
 	});
+
 	it("switches the profile when a restore names a different --agent", async () => {
 		// An explicit `--agent` on a resume is how an actor's `<agent>.md` is changed across
 		// a recycle: the new profile mounts and is recorded, so the next resume keeps it.
@@ -661,7 +620,7 @@ describe("buildSessionOptions — --agent", () => {
 			authStorage = await AuthStorage.create(":memory:");
 			const registry = new ModelRegistry(authStorage);
 			const settings = Settings.isolated({
-				"async.enabled": false,
+				"async.printWake": false,
 				"marketplace.autoUpdate": "off",
 			});
 			const parsed = parseArgs(["--agent", "hidden-probe", "--continue"]);
@@ -688,7 +647,7 @@ describe("buildSessionOptions — --agent", () => {
 			authStorage = await AuthStorage.create(":memory:");
 			const registry = new ModelRegistry(authStorage);
 			const settings = Settings.isolated({
-				"async.enabled": false,
+				"async.printWake": false,
 				"marketplace.autoUpdate": "off",
 			});
 			const parsed = parseArgs(["--continue"]);
@@ -825,7 +784,7 @@ describe("createAgentSession — agentMemory", () => {
 		authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		authStorage.keys.setRuntime("openai", "test-key");
 		const settings = Settings.isolated({
-			"async.enabled": false,
+			"async.printWake": false,
 			"marketplace.autoUpdate": "off",
 		});
 		const created = await createAgentSession({
@@ -884,153 +843,5 @@ describe("createAgentSession — agentMemory", () => {
 		setHindsightEnv({ HINDSIGHT_AUTO_RETAIN: "true" });
 		await createSession(tempDir, { autoRetain: false, autoRecall: false });
 		expect(session?.getAgentMemoryPolicy()).toMatchObject({ autoRetain: true, autoRecall: false });
-	});
-});
-
-const COMPACTION_PROBE_MD = [
-	"---",
-	"name: compaction-probe",
-	'description: "Root compaction fixture."',
-	'model: "@default"',
-	"compaction:",
-	"  thresholdPercent: 80",
-	"  thresholdTokens: 400000",
-	"  methodOrder: [soft]",
-	"  episodeIndex: true",
-	"---",
-	"you are compaction-probe — a fixture for the root compaction policy.",
-].join("\n");
-
-const SWITCH_PROBE_MD = [
-	"---",
-	"name: switch-probe",
-	'description: "Root compaction switch fixture."',
-	'model: "@default"',
-	"compaction:",
-	"  thresholdTokens: 200000",
-	"  methodOrder: [soft]",
-	"---",
-	"you are switch-probe — a fixture for a resume that switches profiles.",
-].join("\n");
-
-describe("buildSessionOptions — root compaction policy", () => {
-	let authStorage: AuthStorage | undefined;
-
-	afterEach(() => {
-		authStorage?.close();
-		authStorage = undefined;
-	});
-
-	async function boot(
-		argv: string[],
-		cwd: string,
-		overrides: Readonly<Record<string, unknown>> = {},
-		sessionManager?: unknown,
-	): Promise<Settings> {
-		authStorage = await AuthStorage.create(":memory:");
-		const registry = new ModelRegistry(authStorage);
-		const settings = Settings.isolated({
-			"async.enabled": false,
-			"marketplace.autoUpdate": "off",
-			...overrides,
-		});
-		const parsed = parseArgs(argv);
-		parsed.cwd = cwd;
-		await buildSessionOptions(parsed, [], sessionManager as never, registry, settings);
-		return settings;
-	}
-
-	function expectProfilePolicy(settings: Settings): void {
-		expect(cfgCompactionThresholdTokens.get(settings)).toBe(400_000);
-		expect(cfgCompactionThresholdPercent.get(settings)).toBe(-1);
-		expect(cfgCompactionEpisodeIndex.get(settings)).toBe(true);
-		expect(cfgCompactionMethodOrder.get(settings)).toEqual(["soft"]);
-		expect(cfgCompactionModelThresholdsEnabled.get(settings)).toBe(false);
-	}
-
-	it("adopts the profile's compaction policy on a fresh --agent session", async () => {
-		const cwd = await writeProjectAgent(COMPACTION_PROBE_MD);
-		try {
-			expectProfilePolicy(await boot(["--agent", "compaction-probe"], cwd));
-		} finally {
-			await fs.rm(cwd, { recursive: true, force: true });
-		}
-	});
-
-	it("restores the same policy from the persisted root agent when --agent is omitted", async () => {
-		const cwd = await writeProjectAgent(COMPACTION_PROBE_MD);
-		try {
-			const settings = await boot(
-				["--continue"],
-				cwd,
-				{},
-				{
-					getHeader: () => ({ rootAgent: "compaction-probe" }),
-					setRootAgent: async () => {},
-				},
-			);
-			expectProfilePolicy(settings);
-		} finally {
-			await fs.rm(cwd, { recursive: true, force: true });
-		}
-	});
-
-	it("leaves a bare session on the configured defaults", async () => {
-		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-agent-flag-bare-"));
-		try {
-			const settings = await boot([], cwd);
-			expect(cfgCompactionThresholdTokens.get(settings)).toBe(-1);
-			expect(cfgCompactionThresholdPercent.get(settings)).toBe(-1);
-			expect(cfgCompactionMethodOrder.get(settings)).toEqual(DEFAULT_COMPACTION_METHOD_ORDER);
-			expect(cfgCompactionModelThresholdsEnabled.get(settings)).toBe(true);
-		} finally {
-			await fs.rm(cwd, { recursive: true, force: true });
-		}
-	});
-
-	it("keeps an explicit compaction threshold over the profile", async () => {
-		const cwd = await writeProjectAgent(COMPACTION_PROBE_MD);
-		try {
-			const settings = await boot(["--agent", "compaction-probe"], cwd, {
-				"compaction.thresholdTokens": 90_000,
-			});
-			expect(cfgCompactionThresholdTokens.get(settings)).toBe(90_000);
-			expect(cfgCompactionEpisodeIndex.get(settings)).toBe(true);
-		} finally {
-			await fs.rm(cwd, { recursive: true, force: true });
-		}
-	});
-
-	it("keeps an explicit compaction method order over the profile", async () => {
-		const cwd = await writeProjectAgent(COMPACTION_PROBE_MD);
-		try {
-			const settings = await boot(["--agent", "compaction-probe"], cwd, {
-				"compaction.methodOrder": ["remote", "soft"],
-			});
-			expect(cfgCompactionMethodOrder.get(settings)).toEqual(["remote", "soft"]);
-			expect(cfgCompactionThresholdTokens.get(settings)).toBe(400_000);
-		} finally {
-			await fs.rm(cwd, { recursive: true, force: true });
-		}
-	});
-
-	it("uses the switched profile's policy when --agent differs from the persisted root agent", async () => {
-		const cwd = await writeProjectAgent(COMPACTION_PROBE_MD);
-		await writeProjectAgentInto(cwd, SWITCH_PROBE_MD);
-		try {
-			const settings = await boot(
-				["--agent", "switch-probe", "--continue"],
-				cwd,
-				{},
-				{
-					getHeader: () => ({ rootAgent: "compaction-probe" }),
-					setRootAgent: async () => {},
-				},
-			);
-			expect(cfgCompactionThresholdTokens.get(settings)).toBe(200_000);
-			expect(cfgCompactionMethodOrder.get(settings)).toEqual(["soft"]);
-		} finally {
-			await fs.rm(cwd, { recursive: true, force: true });
-		}
 	});
 });

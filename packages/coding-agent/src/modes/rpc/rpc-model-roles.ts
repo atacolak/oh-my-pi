@@ -1,7 +1,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import * as path from "node:path";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
+import { AUTO_THINKING } from "../../thinking/levels";
 import { formatModelRoleAlias, getKnownRoleIds, getRoleInfo } from "../../config/model-roles";
 import {
 	resolveConfiguredModelPatterns,

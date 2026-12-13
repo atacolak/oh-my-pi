@@ -440,14 +440,14 @@ describe("MCP control over a published session socket", () => {
 	test("mcp_reauth emits open_url on the calling socket and answers a manual-code input mid-command", async () => {
 		await seedProjectConfig({ [HTTP_SERVER]: { type: "http", url: "https://vault.example.com/mcp" } });
 		vi.spyOn(mcpClient, "connectToServer").mockRejectedValue(AUTH_ERROR);
-		vi.spyOn(oauthFlow.MCPOAuthFlow.prototype, "login").mockImplementation(
-			async function (this: oauthFlow.MCPOAuthFlow) {
-				this.ctrl.onAuth?.({ url: AUTH_URL, launchUrl: LAUNCH_URL, instructions: "Approve access" });
-				const answer = await this.ctrl.onManualCodeInput?.(new AbortController().signal);
-				expect(answer).toBe("the-code");
-				return { access: "fresh-access", refresh: "fresh-refresh", expires: Date.now() + 3_600_000 };
-			},
-		);
+		vi.spyOn(oauthFlow.MCPOAuthFlow.prototype, "login").mockImplementation(async function (
+			this: oauthFlow.MCPOAuthFlow,
+		) {
+			this.ctrl.onAuth?.({ url: AUTH_URL, launchUrl: LAUNCH_URL, instructions: "Approve access" });
+			const answer = await this.ctrl.onManualCodeInput?.(new AbortController().signal);
+			expect(answer).toBe("the-code");
+			return { access: "fresh-access", refresh: "fresh-refresh", expires: Date.now() + 3_600_000 };
+		});
 		const { peer: client } = await publish();
 
 		client.send({ id: "reauth", type: "mcp_reauth", name: HTTP_SERVER });

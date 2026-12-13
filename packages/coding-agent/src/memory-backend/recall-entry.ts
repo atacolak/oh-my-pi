@@ -13,6 +13,9 @@ import type { SessionManager } from "../session/session-manager";
 
 export const MEMORY_RECALL_ENTRY_TYPE = "memory_recall";
 
+/** Decision evidence is separate from the delivered block: an abstention must not replace the resume seed. */
+export const MEMORY_RECALL_EVIDENCE_ENTRY_TYPE = "memory_recall_evidence";
+
 /**
  * Hidden message reporting what changed in a reused recall's memories. Its details
  * ({@link MemoryRecallChangesDetails}) carry the memories still current, so the
@@ -41,6 +44,11 @@ export interface PersistedRecall {
 	text: string;
 	/** Memories the block holds that are still current as far as the model knows. */
 	memories: RecalledMemory[];
+	/**
+	 * The query the recall ran, which chose the part of a long memory its preview shows.
+	 * Absent from recalls recorded before it was kept: their previews show each memory's head.
+	 */
+	query?: string;
 }
 
 /** Details of a {@link MEMORY_RECALL_CHANGES_MESSAGE_TYPE} message. */
@@ -87,7 +95,8 @@ function isMemoryRecallEntryData(data: unknown): data is MemoryRecallEntryData {
 		"text" in data &&
 		typeof data.text === "string" &&
 		"memories" in data &&
-		isRecalledMemories(data.memories)
+		isRecalledMemories(data.memories) &&
+		(!("query" in data) || typeof data.query === "string")
 	);
 }
 
@@ -132,7 +141,7 @@ export function findPersistedRecall(
 			isMemoryRecallEntryData(entry.data) &&
 			entry.data.scope === scope
 		) {
-			return { text: entry.data.text, memories: reported ?? entry.data.memories };
+			return { text: entry.data.text, memories: reported ?? entry.data.memories, query: entry.data.query };
 		}
 	}
 	return undefined;
@@ -149,5 +158,6 @@ export function persistRecall(
 		scope,
 		text: recall.text,
 		memories: recall.memories,
+		...(recall.query === undefined ? {} : { query: recall.query }),
 	} satisfies MemoryRecallEntryData);
 }

@@ -471,30 +471,56 @@ describe("brokered rpc launch", () => {
 		await fs.rm(harness.root, { recursive: true, force: true });
 	});
 
-	test.skipIf(!hasPtyHarness)("local /tools changes one live owner's callable roster and paints both notices", async () => {
-		harness = await createHarness();
-		await Bun.write(path.join(harness.project, ".omp/agents/roster-probe.md"),
-			"---\nname: roster-probe\ndescription: Local tool selection test\ntools: [read, glob]\n---\nTest profile.");
-		interactive = new LaunchedInteractive(["--agent", "roster-probe", ...baseArgs()], harness.project, harness.env);
-		owner = await waitForPublication(harness);
-		const client = await connectSocket(path.join(harness.runDir, `${owner.sessionId}.sock`));
-		try {
-			await client.feed.wait(frame => frame.type === "ready", 10_000, "owner did not publish ready");
-			for (const [verb, expected] of [["remove", false], ["add", true]] as const) {
-				interactive.write(`/tools ${verb} glob\r`);
-				await client.feed.wait(frame => frame.type === "message_end" && isRecord(frame.message) &&
-					frame.message.customType === "actor-tool-change" && isRecord(frame.message.details) &&
-					JSON.stringify(frame.message.details[expected ? "added" : "removed"]) === '["glob"]',
-					20_000, `no visible receipt for /tools ${verb} glob`);
-				client.send({ id: verb, type: "get_actor_tools" });
-				const state = await client.feed.wait(frame => frame.type === "response" && frame.id === verb, 5_000, "no tool state");
-				expect(isRecord(state.data) && Array.isArray(state.data.active) && state.data.active.includes("glob")).toBe(expected);
+	test.skipIf(!hasPtyHarness)(
+		"local /tools changes one live owner's callable roster and paints both notices",
+		async () => {
+			harness = await createHarness();
+			await Bun.write(
+				path.join(harness.project, ".omp/agents/roster-probe.md"),
+				"---\nname: roster-probe\ndescription: Local tool selection test\ntools: [read, glob]\n---\nTest profile.",
+			);
+			interactive = new LaunchedInteractive(
+				["--agent", "roster-probe", ...baseArgs()],
+				harness.project,
+				harness.env,
+			);
+			owner = await waitForPublication(harness);
+			const client = await connectSocket(path.join(harness.runDir, `${owner.sessionId}.sock`));
+			try {
+				await client.feed.wait(frame => frame.type === "ready", 10_000, "owner did not publish ready");
+				await interactive.waitForOutput();
+				for (const [verb, expected] of [
+					["remove", false],
+					["add", true],
+				] as const) {
+					interactive.write(`/tools ${verb} glob\r`);
+					await client.feed.wait(
+						frame =>
+							frame.type === "message_end" &&
+							isRecord(frame.message) &&
+							frame.message.customType === "actor-tool-change" &&
+							isRecord(frame.message.details) &&
+							JSON.stringify(frame.message.details[expected ? "added" : "removed"]) === '["glob"]',
+						20_000,
+						`no visible receipt for /tools ${verb} glob`,
+					);
+					client.send({ id: verb, type: "get_actor_tools" });
+					const state = await client.feed.wait(
+						frame => frame.type === "response" && frame.id === verb,
+						5_000,
+						"no tool state",
+					);
+					expect(
+						isRecord(state.data) && Array.isArray(state.data.active) && state.data.active.includes("glob"),
+					).toBe(expected);
+				}
+				await interactive.waitForText("Tool access updated");
+			} finally {
+				client.close();
 			}
-			await interactive.waitForText("Tool access updated");
-		} finally {
-			client.close();
-		}
-	}, 90_000);
+		},
+		90_000,
+	);
 
 	test("a cold rpc launch boots one interactive owner that survives bridge EOF", async () => {
 		harness = await createHarness();
@@ -657,6 +683,8 @@ describe("brokered rpc launch", () => {
 					hostname: "127.0.0.1",
 					port: 0,
 					async fetch(request) {
+						if (request.method === "GET" && new URL(request.url).pathname === "/v1/models") return Response.json({ object: "list", data: [] });
+						if (request.method === "GET") return new Response(null, { status: 404 });
 						const body = await request.text();
 						const payload: unknown = JSON.parse(body);
 						const lastMessage =
@@ -753,7 +781,14 @@ describe("brokered rpc launch", () => {
 					const socketPath = path.join(harness.runDir, `${owner.sessionId}.sock`);
 					observer = await connectSocket(socketPath);
 					await observer.feed.wait(frame => frame.type === "ready", 10_000, "independent RPC observer not ready");
-					bridge.write({ type: "prompt", id: "web-warmup", message: "NATIVE_WEB_WARMUP" });
+					const webProbe = process.env.OMP_CONSUMER_PROBE;
+					const web = webProbe && !noUi
+						? Bun.spawn(["node", webProbe, socketPath, owner.sessionId], {
+								stdout: "inherit",
+								stderr: "inherit",
+							})
+						: undefined;
+					if (!web) bridge.write({ type: "prompt", id: "web-warmup", message: "NATIVE_WEB_WARMUP" });
 					await observer.feed.wait(
 						frame => frame.type === "agent_end" && JSON.stringify(frame).includes("NATIVE_CONTROL_REPLY_1"),
 						30_000,
@@ -828,6 +863,7 @@ describe("brokered rpc launch", () => {
 						);
 						expect(requests[2]).toContain("NATIVE_TERMINAL_ONE");
 						expect(requests[2]).toContain("NATIVE_TERMINAL_TWO");
+						if (web) expect(await web.exited).toBe(0);
 						await second.signalMirrorHangup();
 						expect(await second.waitForExit()).toBe(129);
 						observer.send({ type: "get_state", id: "after-native-detach" });

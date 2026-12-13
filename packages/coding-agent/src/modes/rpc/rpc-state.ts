@@ -1,6 +1,7 @@
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import { readRuntimeGeneration } from "../../launch/runtime-generation";
+import { cfgContinueShortcuts } from "../settings";
 import { redactMemorySecrets } from "../../memory-backend/redact";
 import type { AgentSession } from "../../session/agent-session";
 import { isSessionSettled } from "../../session/session-settle";
@@ -60,7 +61,11 @@ export function getRpcSessionDiagnostics(session: AgentSession): RpcSessionDiagn
  * Snapshot one RPC `get_state` payload. Shared by every transport so a second
  * client sees exactly the state the stdio transport reports.
  */
-export function getRpcSessionState(session: AgentSession, scheduledTurn?: () => boolean): RpcSessionState {
+export function getRpcSessionState(
+	session: AgentSession,
+	scheduledTurn?: () => boolean,
+	isSettled?: () => boolean,
+): RpcSessionState {
 	const queuedMessages = session.getQueuedMessages();
 	return {
 		model: session.model,
@@ -74,14 +79,16 @@ export function getRpcSessionState(session: AgentSession, scheduledTurn?: () => 
 		followUpMode: session.followUpMode,
 		interruptMode: session.interruptMode,
 		sessionFile: session.sessionFile,
-		sessionId: session.sessionId,
+		sessionId: session.sessionManager.getSessionId(),
+		continueShortcuts: [...cfgContinueShortcuts.get(session.settings)],
 		contextAssemblyReceipt: session.contextAssemblyReceipt,
 		sessionName: session.sessionName,
 		autoCompactionEnabled: session.autoCompactionEnabled,
 		queuedMessageCount: session.queuedMessageCount,
 		hasPendingAsyncWork: session.hasPendingAsyncWork(),
-		// A scheduled goal continuation will start a turn: not settled.
-		isSettled: isSessionSettled(session, scheduledTurn),
+		// A scheduled goal continuation will start a turn: not settled. The settle
+		// watcher also reports open holds and transitions the predicate cannot see.
+		isSettled: isSettled ? isSettled() : isSessionSettled(session, scheduledTurn),
 		queuedMessages: {
 			steering: [...queuedMessages.steering],
 			followUp: [...queuedMessages.followUp],

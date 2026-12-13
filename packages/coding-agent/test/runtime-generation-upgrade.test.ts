@@ -30,7 +30,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as workerClient from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { isEnoent, isRecord, postmortem, readJsonl, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { SessionOverrides } from "./helpers/interactive-mode-context";
 import { createRpcSurfaceHarness } from "./helpers/rpc-command-surface";
@@ -88,6 +88,12 @@ function stateSession(): StateSession {
 		isStreaming: false,
 		isCompacting: false,
 		hasAdmittedSubmission: false,
+		configWarnings: [],
+		getHindsightSessionState: () => undefined,
+		waitForAdmittedSubmissions: () => new Promise<void>(resolve => {
+			const check = () => { listeners.delete(check); resolve(); };
+			listeners.add(check);
+		}),
 		steeringMode: "all",
 		followUpMode: "all",
 		interruptMode: "immediate",
@@ -942,8 +948,6 @@ describe("InteractiveMode.restart across an in-place upgrade", () => {
 			modelRegistry,
 		});
 		const mode = new InteractiveMode(session, "test");
-		mode.ui.requestRender = () => {};
-		mode.ui.terminal.drainInput = async () => {};
 		process.argv = [originalArgv[0], originalArgv[1], ...argv];
 		const exec = vi.spyOn(natives, "execReplace").mockImplementation(() => undefined as never);
 		const nativeSpawn = Bun.spawn;
@@ -979,7 +983,7 @@ describe("InteractiveMode.restart across an in-place upgrade", () => {
 		const command =
 			process.platform === "win32"
 				? spawn.mock.calls.find(([command]) => Array.isArray(command))?.[0]
-				: exec.mock.calls[0]?.[0];
+				: exec.mock.calls[0]?.[1];
 		if (!Array.isArray(command) && options?.allowRefusal) return [];
 		if (!Array.isArray(command)) throw new Error("expected replacement command");
 		return command;
@@ -1034,7 +1038,7 @@ describe("InteractiveMode.restart across an in-place upgrade", () => {
 		expect(restoreIndex).toBeGreaterThan(entryIndex);
 		expect(command[restoreIndex + 1]).toBe(path.resolve(file));
 
-		const parsed = parseArgs(command.slice(command.indexOf("--model")));
+		const parsed = parseArgs(command.slice(command.indexOf(SESSION_OWNER_WORKER_ARG) + 1));
 		expect(parsed.model).toBe("anthropic/claude-sonnet-4-5");
 		expect(parsed.restore).toBe(true);
 		expect(parsed.resume).toBe(path.resolve(file));
@@ -1055,7 +1059,7 @@ describe("InteractiveMode.restart across an in-place upgrade", () => {
 				[SESSION_OWNER_CONTEXT_ENV]: context.slice(SESSION_OWNER_CONTEXT_ENV.length + 1),
 			});
 			const reopened = await createSessionManager(
-				parseArgs(command.slice(command.indexOf("--model"))),
+				parseArgs(command.slice(command.indexOf(SESSION_OWNER_WORKER_ARG) + 1)),
 				temp.path(),
 				Settings.isolated(),
 			);

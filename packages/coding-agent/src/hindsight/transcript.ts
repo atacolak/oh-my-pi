@@ -11,13 +11,14 @@
  */
 
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import type { SessionEntry } from "../session/session-entries";
+import { type SessionEntry, type SessionHeader, TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../session/session-entries";
 import { type HindsightMessage, hasSubstantiveContent } from "./content";
 
 export interface ReadonlySessionManagerLike {
 	getEntries(): SessionEntry[];
 	/** Active root→leaf path. Prefer this over getEntries(), which includes abandoned branches. */
 	getBranch?: (fromId?: string) => SessionEntry[];
+	getHeader?: () => SessionHeader | null;
 }
 
 /** Latest `/clear` marker on the active branch, if any. */
@@ -28,6 +29,17 @@ export function latestResetBoundaryId(sessionManager: ReadonlySessionManagerLike
 		if (entry?.type === "reset_boundary") id = entry.id;
 	}
 	return id;
+}
+
+/** Finds the first retainable entry, skipping the transcript copied into this `/tan` fork. */
+export function retentionStart(entries: readonly SessionEntry[], header?: SessionHeader | null): number {
+	if (!header?.parentSession) return 0;
+	return (
+		entries.findLastIndex(
+			entry =>
+				entry.type === "custom" && entry.customType === TAN_FORK_BOUNDARY_CUSTOM_TYPE && entry.data === header.id,
+		) + 1
+	);
 }
 
 /**
@@ -43,6 +55,28 @@ export function hindsightDocumentIdForSession(
 	if (!persistedSessionId) return undefined;
 	const resetId = latestResetBoundaryId(sessionManager);
 	return resetId ? `${persistedSessionId}:${resetId}` : undefined;
+}
+
+function isEntryArray(source: ReadonlySessionManagerLike | readonly SessionEntry[]): source is readonly SessionEntry[] {
+	return Array.isArray(source);
+}
+
+/**
+ * First entry of the live conversation. `/clear` keeps pre-clear history on
+ * disk but out of the transcript Hindsight retains; a `/tan` fork skips the
+ * transcript it copied from its parent. The later boundary wins.
+ */
+function liveStart(source: ReadonlySessionManagerLike | readonly SessionEntry[]): number {
+	if (isEntryArray(source)) return 0;
+	const branch = source.getBranch?.() ?? source.getEntries();
+	// The header is only read for a `/tan` fork boundary; ordinary sessions never
+	// need it, and a fixture may close over state that does not exist yet.
+	const forked = branch.some(entry => entry?.type === "custom" && entry.customType === TAN_FORK_BOUNDARY_CUSTOM_TYPE);
+	let start = forked ? retentionStart(branch, source.getHeader?.()) : 0;
+	for (let i = 0; i < branch.length; i++) {
+		if (branch[i]?.type === "reset_boundary") start = Math.max(start, i + 1);
+	}
+	return start;
 }
 
 /**
@@ -63,20 +97,16 @@ export function hindsightDocumentIdForSession(
  *   toolCall blocks are intentionally dropped: the user never saw them, so
  *   retaining them would prime recall on internal monologue.
  */
-export function countRetainableUserTurns(sessionManager: ReadonlySessionManagerLike): number {
-	return extractMessages(sessionManager).filter(message => message.role === "user").length;
-}
-
-export function extractMessages(sessionManager: ReadonlySessionManagerLike): HindsightMessage[] {
+export function extractMessages(
+	source: ReadonlySessionManagerLike | readonly SessionEntry[],
+	from = 0,
+): HindsightMessage[] {
+	const entries = isEntryArray(source) ? source : (source.getBranch?.() ?? source.getEntries());
+	const start = isEntryArray(source) ? from : Math.max(from, liveStart(source));
 	const messages: HindsightMessage[] = [];
-	const branch = sessionManager.getBranch?.() ?? sessionManager.getEntries();
-	let start = 0;
-	for (let i = 0; i < branch.length; i++) {
-		if (branch[i]?.type === "reset_boundary") start = i + 1;
-	}
 
-	for (let i = start; i < branch.length; i++) {
-		const entry = branch[i];
+	for (let i = start; i < entries.length; i++) {
+		const entry = entries[i];
 		if (entry === undefined || entry.type !== "message") continue;
 		const msg = entry.message;
 		const role = msg.role;
@@ -91,17 +121,24 @@ export function extractMessages(sessionManager: ReadonlySessionManagerLike): Hin
 }
 
 /**
- * Count user turns exactly as `extractMessages(sessionManager).filter(m => m.role === "user").length`,
+ * Count user turns exactly as `extractMessages(source).filter(m => m.role === "user").length`,
  * without extracting assistant text or allocating the message list. Not memoized: messages may be
  * rewritten in place (e.g. image stripping), so each call re-inspects current content.
  */
-export function countUserTurns(sessionManager: ReadonlySessionManagerLike): number {
+export function countUserTurns(source: ReadonlySessionManagerLike | readonly SessionEntry[], from = 0): number {
+	const entries = isEntryArray(source) ? source : (source.getBranch?.() ?? source.getEntries());
+	const start = isEntryArray(source) ? from : Math.max(from, liveStart(source));
 	let count = 0;
-	for (const entry of sessionManager.getEntries()) {
-		if (entry.type !== "message" || entry.message.role !== "user") continue;
+	for (let i = start; i < entries.length; i++) {
+		const entry = entries[i];
+		if (entry === undefined || entry.type !== "message" || entry.message.role !== "user") continue;
 		if (hasSubstantiveContent(extractUserText(entry.message))) count++;
 	}
 	return count;
+}
+
+export function countRetainableUserTurns(sessionManager: ReadonlySessionManagerLike): number {
+	return extractMessages(sessionManager).filter(message => message.role === "user").length;
 }
 
 function extractUserText(msg: { content: unknown }): string {

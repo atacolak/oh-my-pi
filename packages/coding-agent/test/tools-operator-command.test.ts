@@ -93,7 +93,7 @@ function createTuiRuntime(session: ReturnType<typeof createToolSession>["session
 		handleToolsCommand: () => {
 			listed += 1;
 		},
-		editor: { setText: (_text: string) => {} },
+		composer: { setText: (_text: string) => {}, clearDraft: () => {}, addToHistory: () => {} },
 	};
 	return { runtime: { ctx: ctx as unknown as InteractiveModeContext }, status, warnings, listed: () => listed };
 }
@@ -107,7 +107,10 @@ function toolsCommand() {
 function runTui(args: string, runtime: ReturnType<typeof createTuiRuntime>["runtime"]): Promise<void> | void {
 	const handleTui = toolsCommand().handleTui;
 	if (!handleTui) throw new Error("/tools has no TUI handler");
-	const call = handleTui as (command: ParsedSlashCommand, runtime: { ctx: InteractiveModeContext }) => Promise<void> | void;
+	const call = handleTui as (
+		command: ParsedSlashCommand,
+		runtime: { ctx: InteractiveModeContext },
+	) => Promise<void> | void;
 	return call({ name: "tools", args, text: `/tools ${args}`.trim() }, runtime);
 }
 

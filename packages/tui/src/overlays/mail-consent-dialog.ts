@@ -12,13 +12,8 @@
  * that would need more rows than the screen has — is refused instead of being
  * truncated, so no approval is ever given against a partial message.
  */
-import { divider, bottomBorder, row, topBorder } from "../chrome/overlay-box";
-import { getKeybindings } from "../keybindings";
-import { matchesSelectCancel, matchesSelectDown, matchesSelectUp } from "../keybinding-matchers";
-import { theme } from "../theme/theme";
-import type { Component, TUI } from "../tui";
-import { padding, visibleWidth } from "../utils";
-
+const visibleWidth = (line: string) => Bun.stringWidth(line);
+const padding = (width: number) => " ".repeat(width);
 export type MailConsentDecision = "once" | "always" | "cancel";
 
 export interface MailConsentReview {
@@ -32,7 +27,7 @@ export interface MailConsentReview {
 }
 
 export interface MailConsentDialogOptions {
-	readonly tui?: TUI;
+	readonly redraw?: () => void;
 	readonly columns: number;
 	readonly rows: number;
 	readonly signal?: AbortSignal;
@@ -183,12 +178,7 @@ export function mailConsentPreview(
 	return { displayable: true, lines };
 }
 
-function paint(content: string, width: number, selected: boolean): string {
-	const filled = `${content}${padding(Math.max(0, width - visibleWidth(content)))}`;
-	return selected ? theme.bg("selectedBg", theme.bold(filled)) : filled;
-}
-
-export class MailConsentDialogComponent implements Component {
+export class MailConsentDialogComponent {
 	readonly displayable: boolean;
 	readonly refusalReason: string | undefined;
 	readonly #review: MailConsentReview;
@@ -226,35 +216,29 @@ export class MailConsentDialogComponent implements Component {
 
 	handleInput(keyData: string): void {
 		if (this.#closed) return;
-		if (matchesSelectCancel(keyData)) {
+		if (keyData === "escape") {
 			this.#decide("cancel");
 			return;
 		}
-		if (matchesSelectUp(keyData)) {
+		if (keyData === "up") {
 			this.#select(this.#selected - 1);
 			return;
 		}
-		if (matchesSelectDown(keyData)) {
+		if (keyData === "down") {
 			this.#select(this.#selected + 1);
 			return;
 		}
-		if (getKeybindings().matches(keyData, "tui.select.confirm")) this.#decide(CHOICES[this.#selected]!.decision);
+		if (keyData === "enter" && this.displayable) this.#decide(CHOICES[this.#selected]!.decision);
 	}
 
 	render(width: number): readonly string[] {
 		const content = this.#lines(Math.max(1, width));
-		const rows: string[] = [topBorder(width, "Agent mail approval")];
-		for (const line of content) rows.push(row(line, width));
-		rows.push(divider(width));
-		for (let index = 0; index < CHOICES.length; index++) {
-			const choice = CHOICES[index]!;
-			const selected = index === this.#selected;
-			const marker = selected ? theme.fg("accent", "›") : " ";
-			rows.push(row(paint(`${marker} ${choice.label}`, Math.max(1, width - 4), selected), width));
-		}
-		rows.push(row(theme.fg("muted", "Enter select · Esc cancel · ↑/↓ choose"), width));
-		rows.push(bottomBorder(width));
-		return rows;
+		return [
+			"Agent mail approval",
+			...content,
+			...CHOICES.map((choice, i) => (i === this.#selected ? "› " : "  ") + choice.label),
+			"Enter select · Esc cancel · ↑/↓ choose",
+		];
 	}
 
 	dispose(): void {
@@ -284,7 +268,7 @@ export class MailConsentDialogComponent implements Component {
 		});
 		const lines = computed.displayable
 			? computed.lines
-			: [theme.fg("error", computed.reason ?? "Mail approval cannot be displayed completely.")];
+			: [computed.reason ?? "Mail approval cannot be displayed completely."];
 		this.#memo = { width, lines };
 		return lines;
 	}
@@ -293,7 +277,7 @@ export class MailConsentDialogComponent implements Component {
 		const next = Math.max(0, Math.min(CHOICES.length - 1, index));
 		if (next === this.#selected) return;
 		this.#selected = next;
-		this.#options.tui?.requestRender();
+		this.#options.redraw?.();
 	}
 
 	#decide(decision: MailConsentDecision): void {
@@ -301,7 +285,7 @@ export class MailConsentDialogComponent implements Component {
 		this.#closed = true;
 		this.#detachAbort();
 		this.#clearTimeout();
-		this.#options.tui?.requestRender();
+		this.#options.redraw?.();
 		this.#onDecision(decision);
 	}
 }

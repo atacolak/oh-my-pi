@@ -67,6 +67,8 @@ autolearn:
    enabled: true
 ```
 
+A `learn` call (or `manage_skill`) may also create or update a managed skill under `~/.omp/agent/managed-skills`, stamped with the sessions and projects it was learned from. Review them with `/skills learned`; delete one with `/skills forget <name>`.
+
 With the local backend active, `learn` saves explicit durable lessons to the project's `learned.md`. Lessons are newest-first, deduplicated, secret-redacted, capped at 100 entries, and injected starting with the next session; a `learn` call does not mutate the active session's prompt-cache prefix. Each lesson's content is capped at 2,000 characters and optional context at 400 characters. Structured memory search, `recall`, `retain`, `reflect`, and `memory_edit` are not available for the local backend.
 
 ## How it works
@@ -152,6 +154,17 @@ Both project-scoped modes name the project the same way: take the repository's p
 Scope tags (`scope:coding`, `project:<name>`) are the only tags recall matches on. Provenance tags — `hindsight.provenanceTags` (`HINDSIGHT_PROVENANCE_TAGS`) plus an automatic `role:<profile>` for the mounted `--agent` profile — are **write-only**: they are attached to retained memories and their observation scopes stay scope-only, but they are never merged into `recallTags`. Recall therefore returns the same results with or without provenance, while recalled items can show a compact `[role:… actor:…]` badge so the model sees where a memory came from without another call. A subagent aliases the parent's bank and scope but stamps its own role on explicit `retain` calls; it never inherits the parent's role tag, and it runs no automatic recall or retention. `recall` and `reflect` accept an optional `tags` argument that is merged additively with the session's recall filter; omitting it leaves the filter unchanged.
 
 Memories retained before provenance was enabled carry no `role:`/`actor:` tags. They remain fully visible to normal scoped recall — provenance never gates the default query — and simply render without a provenance badge. A `tags:` filter that names provenance will not match them, because provenance is not backfilled: only new retains (or a fresh retain of the same facts) carry it.
+
+Set `hindsight.conversationTags` in `config.yml` to add tags to conversation transcripts retained automatically or by `/memory enqueue`. The list defaults to empty. These tags are combined with any project tags, with duplicates removed.
+
+```yaml
+hindsight:
+   conversationTags:
+      - source:chat
+      - harness:omp
+```
+
+This setting does not affect explicit `retain` or `learn` writes or change recall filters. Changing it does not bulk-update previously retained transcripts.
 
 Tool-initiated `retain` and `learn` writes go through a durable outbox: each memory is written to a private file under `<agentDir>/hindsight-outbox/` (without the bearer token, with recognizable secrets redacted) before the tool reports it queued, and the file is deleted once the server accepts it. Failed deliveries stay on disk and retry with exponential backoff; the next primary session for the same API URL and bank delivers what earlier processes left. Each memory's id doubles as its server `document_id`, so a resend replaces instead of duplicating. Requests the server refuses (HTTP 400, 413, 422), malformed files, and events undelivered for 7 days move to `hindsight-outbox/quarantine/` with a warning and are deleted 30 days later. A 2xx response means server acceptance, not completed extraction. Automatic transcript retention does not use the outbox.
 

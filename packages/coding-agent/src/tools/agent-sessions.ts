@@ -9,7 +9,7 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { prompt } from "@oh-my-pi/pi-utils";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
+import { shortenPath } from "../utils/render-utils";
 import type { AgentMailDiscoveryResult, AgentMailPeerSession } from "../session/session-mail";
 import agentSessionsDescription from "../prompts/tools/agent-sessions.md" with { type: "text" };
 import type { ToolSession } from ".";
@@ -49,10 +49,7 @@ export class AgentSessionsTool implements AgentTool<typeof agentSessionsSchema, 
 
 	constructor(private readonly session: ToolSession) {}
 
-	async execute(
-		_toolCallId: string,
-		params: AgentSessionsParams,
-	): Promise<AgentToolResult<AgentSessionsDetails>> {
+	async execute(_toolCallId: string, params: AgentSessionsParams): Promise<AgentToolResult<AgentSessionsDetails>> {
 		const mail = this.session.agentMail;
 		if (!mail) {
 			return {

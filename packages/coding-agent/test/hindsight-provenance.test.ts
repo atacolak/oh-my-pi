@@ -41,6 +41,7 @@ function makeConfig(overrides: Partial<HindsightConfig> = {}): HindsightConfig {
 		retainContext: "omp",
 		retainUpdateMode: "replace",
 		retainStrategy: null,
+		conversationTags: [],
 		recallBudget: "default",
 		recallMaxTokens: 1024,
 		recallTypes: ["world", "experience"],
@@ -474,7 +475,12 @@ interface FakeSession {
 	installed: () => HindsightSessionState | undefined;
 }
 
-function fakeAgentSession(options: { sessionId: string; profile?: string; settings: Settings; actorHandle?: string | null }): FakeSession {
+function fakeAgentSession(options: {
+	sessionId: string;
+	profile?: string;
+	settings: Settings;
+	actorHandle?: string | null;
+}): FakeSession {
 	let state: HindsightSessionState | undefined;
 	const sessionManager = {
 		getCwd: () => "/work/omp",
@@ -520,7 +526,12 @@ describe("backend provenance wiring", () => {
 		process.env.HCOM_INSTANCE_NAME = " stale_actor ";
 		const bodies = captureFetchBodies();
 		const settings = provenanceSettings();
-		const identity = { sessionId: "parent-session", profile: "builder", settings, actorHandle: "helper_one" as string | null };
+		const identity = {
+			sessionId: "parent-session",
+			profile: "builder",
+			settings,
+			actorHandle: "helper_one" as string | null,
+		};
 		const fake = fakeAgentSession(identity);
 
 		await hindsightBackend.start({
@@ -547,7 +558,12 @@ describe("backend provenance wiring", () => {
 	it("a subagent aliases the parent scope but stamps its own role and runs no auto-retain", async () => {
 		const bodies = captureFetchBodies();
 		const settings = provenanceSettings();
-		const parent = fakeAgentSession({ sessionId: "parent-session", profile: "builder", settings, actorHandle: "parent_actor" });
+		const parent = fakeAgentSession({
+			sessionId: "parent-session",
+			profile: "builder",
+			settings,
+			actorHandle: "parent_actor",
+		});
 		await hindsightBackend.start({
 			session: parent.session,
 			settings,

@@ -18,8 +18,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 
 const [controlDir, endpointDir, generation] = process.argv.slice(2);
 if (!controlDir || !endpointDir || !generation) throw new Error("usage: <control-dir> <endpoint-dir> <generation>");
@@ -49,18 +48,21 @@ const session = new AgentSession({
 	toolRegistry: new Map(),
 });
 const socket = createAgentSessionSocket(session, { endpointDir });
-const mode = new InteractiveMode(session, "probe", undefined, undefined, undefined, undefined, new Composer());
+const mode = new InteractiveMode(session, "probe");
 const refresh = mode.refreshTerminalAttachment.bind(mode);
-mode.refreshTerminalAttachment = (): void => {
-	emit("refreshed", { draft: mode.editor.getText(), dialogs: mode.editorContainer.children.length });
-	refresh();
+mode.refreshTerminalAttachment = async (): Promise<void> => {
+	emit("refreshed", { draft: mode.composer.text(), dialogs: mode.shell.dock.slot("approval").occupied() });
+	await refresh();
 };
 
 process.stdin.on("data", chunk => emit("stdin", { data: String(chunk) }));
 
 await mode.attachSessionSocket(socket, { generation });
+// The renderer's output guard takes fd 1 for itself once the frame starts, so the
+// broker's readiness marker must be on the PTY before `init`.
+process.stdout.write("PROBE_READY\n");
 await mode.init({ suppressWelcomeIntro: true });
-mode.editor.setText(draft);
+mode.composer.setText(draft);
 const context = mode.getToolUIContext();
 if (!context) throw new Error("no tool UI context");
 const approve = context.approve;
@@ -69,13 +71,12 @@ const approval = approve({
 	full: "Allow tool: write\nPath: /tmp/probe.txt",
 	compact: "Allow tool: write\nPath: /tmp/probe.txt",
 });
-emit("gate-open", { draft: mode.editor.getText(), dialogs: mode.editorContainer.children.length });
+emit("gate-open", { draft: mode.composer.text(), dialogs: mode.shell.dock.slot("approval").occupied() });
 void approval.then(value => {
-	emit("gate-settled", { value, draft: mode.editor.getText() });
+	emit("gate-settled", { value, draft: mode.composer.text() });
 });
 emit("ready", {
 	sessionId: session.sessionId,
 	endpoint: path.join(endpointDir, `${session.sessionId}.sock`),
-	draft: mode.editor.getText(),
+	draft: mode.composer.text(),
 });
-process.stdout.write("PROBE_READY\n");

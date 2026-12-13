@@ -1,4 +1,4 @@
-import { type FileDiagnosticsResult } from "@oh-my-pi/pi-tui/tools/lsp";
+import { type FileDiagnosticsResult } from "../tools/details/lsp";
 import * as fs from "node:fs";
 import path from "node:path";
 import { isRecord, logger, untilAborted, toError } from "@oh-my-pi/pi-utils";
@@ -6,7 +6,6 @@ import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { throwIfAborted } from "../tools/tool-errors";
 import {
 	getOrCreateClient,
-	type LspClientOwner,
 	LspRequestTimeoutError,
 	LspResponseError,
 	sendRequest,
@@ -29,19 +28,17 @@ import type {
 	TextEdit,
 } from "./types";
 import {
-	fileToUri,
 	formatDiagnostic,
 	formatDiagnosticsSummary,
 	formatLocation,
 	mergeDiagnosticLists,
 	readLocationContext,
-	sortDiagnostics,
-	uriToFile,
+	uniqueSortedDiagnostics,
 } from "./utils";
+import { fileToUri, uriToFile } from "./uri";
 
 const DIAGNOSTIC_MESSAGE_LIMIT = 50;
 export const SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS = 3000;
-export const BATCH_DIAGNOSTICS_WAIT_TIMEOUT_MS = 400;
 const DIAGNOSTICS_POLL_MS = 100;
 /** Build-status notifications for a document that did not change arrive ~10–90 ms apart. */
 const BUILD_STATUS_POLL_MS = 20;
@@ -558,7 +555,6 @@ interface GetDiagnosticsForFileOptions {
 	 * {@link DIAGNOSTICS_PIPELINE_GRACE_MS}. Exposed as a test seam.
 	 */
 	pipelineBudgetMs?: number;
-	owner?: LspClientOwner;
 }
 
 /**
@@ -570,13 +566,12 @@ export async function captureDiagnosticVersions(
 	servers: Array<[string, ServerConfig]>,
 	initTimeoutMs?: number,
 	signal?: AbortSignal,
-	owner?: LspClientOwner,
 ): Promise<ServerVersionMap> {
 	const versions = new Map<string, number>();
 	await Promise.allSettled(
 		servers.map(async ([serverName, serverConfig]) => {
 			if (serverConfig.createClient) return;
-			const client = await getOrCreateClient(serverConfig, cwd, initTimeoutMs, signal, owner);
+			const client = await getOrCreateClient(serverConfig, cwd, initTimeoutMs, signal);
 			versions.set(serverName, client.diagnosticsVersion);
 		}),
 	);
@@ -588,13 +583,12 @@ export async function captureOpenFileVersions(
 	cwd: string,
 	servers: Array<[string, ServerConfig]>,
 	signal?: AbortSignal,
-	owner?: LspClientOwner,
 ): Promise<ServerVersionMap> {
+	const uri = fileToUri(absolutePath);
 	const versions = new Map<string, number>();
 	await Promise.allSettled(
 		servers.map(async ([serverName, serverConfig]) => {
-			const client = await getOrCreateClient(serverConfig, cwd, undefined, signal, owner);
-			const uri = fileToUri(absolutePath, serverConfig.resolvedRoot ?? client.cwd);
+			const client = await getOrCreateClient(serverConfig, cwd, undefined, signal);
 			const version = client.openFiles.get(uri)?.version;
 			if (version !== undefined) {
 				versions.set(serverName, version);
@@ -619,13 +613,14 @@ export async function getDiagnosticsForFile(
 	servers: Array<[string, ServerConfig]>,
 	options: GetDiagnosticsForFileOptions = {},
 ): Promise<FileDiagnosticsResult | undefined> {
-	const { signal, minVersions, expectedDocumentVersions, timeoutMs, owner } = options;
+	const { signal, minVersions, expectedDocumentVersions, timeoutMs } = options;
 	if (servers.length === 0) {
 		return undefined;
 	}
 	const waitBudgetMs = timeoutMs ?? SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS;
 	const pipelineBudgetMs = options.pipelineBudgetMs ?? waitBudgetMs + DIAGNOSTICS_PIPELINE_GRACE_MS;
 
+	const uri = fileToUri(absolutePath);
 	const relPath = formatPathRelativeToCwd(absolutePath, cwd);
 	const allDiagnostics: Diagnostic[] = [];
 	const serverNames: string[] = [];
@@ -646,15 +641,15 @@ export async function getDiagnosticsForFile(
 				throwIfAborted(boundSignal);
 				// Use custom linter client if configured
 				if (serverConfig.createClient) {
-					const linterClient = getLinterClient(serverName, serverConfig, serverConfig.resolvedRoot ?? cwd);
+					const linterClient = getLinterClient(serverName, serverConfig, cwd);
 					const diagnostics = await linterClient.lint(absolutePath, boundSignal);
 					return { serverName, serverConfig, diagnostics };
 				}
 
 				// Default: use LSP
-				const client = await getOrCreateClient(serverConfig, cwd, undefined, boundSignal, owner);
+				const client = await getOrCreateClient(serverConfig, cwd, undefined, boundSignal);
 				throwIfAborted(boundSignal);
-				const uri = fileToUri(absolutePath, serverConfig.resolvedRoot ?? client.cwd);
+				// Content already synced + didSave sent, wait for fresh diagnostics
 				const minVersion = minVersions?.get(serverName);
 				const expectedDocumentVersion = expectedDocumentVersions?.get(serverName);
 				const diagnostics = await waitForDiagnostics(client, uri, {
@@ -705,18 +700,7 @@ export async function getDiagnosticsForFile(
 		};
 	}
 
-	// Deduplicate diagnostics by range + message (different servers might report similar issues)
-	const seen = new Set<string>();
-	const uniqueDiagnostics: Diagnostic[] = [];
-	for (const d of allDiagnostics) {
-		const key = `${d.range.start.line}:${d.range.start.character}:${d.range.end.line}:${d.range.end.character}:${d.message}`;
-		if (!seen.has(key)) {
-			seen.add(key);
-			uniqueDiagnostics.push(d);
-		}
-	}
-
-	sortDiagnostics(uniqueDiagnostics);
+	const uniqueDiagnostics = uniqueSortedDiagnostics(allDiagnostics);
 	const formatted = uniqueDiagnostics.map(d => formatDiagnostic(d, relPath));
 	const limited = limitDiagnosticMessages(formatted);
 	const summary = formatDiagnosticsSummary(uniqueDiagnostics);
@@ -756,13 +740,13 @@ export async function formatContent(
 	cwd: string,
 	servers: Array<[string, ServerConfig]>,
 	signal?: AbortSignal,
-	owner?: LspClientOwner,
 ): Promise<FormatContentResult> {
 	if (servers.length === 0) {
 		// No formatters configured at all
 		return { content, failed: false, unsupported: true };
 	}
 
+	const uri = fileToUri(absolutePath);
 	let hadFailure = false;
 
 	// Prefer dedicated formatter/linter servers (`isLinter`) over type-checkers
@@ -779,21 +763,25 @@ export async function formatContent(
 	for (const [serverName, serverConfig] of ordered) {
 		try {
 			throwIfAborted(signal);
+			// Use custom linter client if configured
 			if (serverConfig.createClient) {
-				const linterClient = getLinterClient(serverName, serverConfig, serverConfig.resolvedRoot ?? cwd);
+				const linterClient = getLinterClient(serverName, serverConfig, cwd);
 				const formattedContent = await linterClient.format(absolutePath, content);
 				return { content: formattedContent, failed: false, unsupported: false };
 			}
 
-			const client = await getOrCreateClient(serverConfig, cwd, undefined, signal, owner);
+			// Default: use LSP. Initialization failures are formatter failures;
+			// a successfully initialized server without formatting support is unsupported.
+			const client = await getOrCreateClient(serverConfig, cwd, undefined, signal);
 			throwIfAborted(signal);
 
 			const caps = client.serverCapabilities;
 			if (!caps?.documentFormattingProvider) {
+				// Server exists but doesn't support formatting; not a failure
 				continue;
 			}
 
-			const uri = fileToUri(absolutePath, serverConfig.resolvedRoot ?? client.cwd);
+			// Request formatting (content already synced)
 			const edits = (await sendRequest(
 				client,
 				"textDocument/formatting",

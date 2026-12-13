@@ -60,7 +60,7 @@ async function makeSession(adapter: ModelRuntimeUpgrade, retentionMs?: number) {
 		sessionManager: manager,
 		customTools: [adapter.tool],
 		...(borrowedJobs ? { parentTaskPrefix: "Main", agentId: "Main", asyncJobManager: borrowedJobs } : {}),
-		settings: Settings.isolated({ "bash.autoBackground.enabled": true, "compaction.enabled": false }),
+		settings: Settings.isolated({ "compaction.enabled": false }),
 		disableExtensionDiscovery: true,
 		skills: [],
 		contextFiles: [],
@@ -369,17 +369,19 @@ describe("graceful runtime restart", () => {
 		async mode => {
 			const deliveryFinished = Promise.withResolvers<void>();
 			const registerSink = AsyncJobManager.prototype.registerDeliverySink;
-			vi.spyOn(AsyncJobManager.prototype, "registerDeliverySink").mockImplementation(
-				function (this: AsyncJobManager, ownerId, sink) {
-					return registerSink.call(this, ownerId, async (id, text, job) => {
-						try {
-							return await sink(id, text, job);
-						} finally {
-							deliveryFinished.resolve();
-						}
-					});
-				},
-			);
+			vi.spyOn(AsyncJobManager.prototype, "registerDeliverySink").mockImplementation(function (
+				this: AsyncJobManager,
+				ownerId,
+				sink,
+			) {
+				return registerSink.call(this, ownerId, async (id, text, job) => {
+					try {
+						return await sink(id, text, job);
+					} finally {
+						deliveryFinished.resolve();
+					}
+				});
+			});
 			const { session, manager } = await makeSession(new ModelRuntimeUpgrade(), mode === "reused-id" ? 0 : 60_000);
 			const jobs = borrowedJobs;
 			if (!jobs) throw new Error("expected retained async manager");

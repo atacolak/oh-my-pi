@@ -17,12 +17,11 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { APPROVE_ARM_MS } from "@oh-my-pi/pi-tui/overlays/approval-dialog";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { APPROVE_ARM_MS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/approval-dialog";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { getProjectDir, setProjectDir, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
 import * as utils from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
+import { createModeTerminal, type ModeTerminal } from "../helpers/mode-terminal";
 
 const GENERATION = "probe-generation";
 const FRAME_TIMEOUT_MS = 10_000;
@@ -87,7 +86,7 @@ interface RefreshFixture {
 	session: AgentSession;
 	mode: InteractiveMode;
 	socket: RpcSessionSocket;
-	terminal: VirtualTerminal;
+	terminal: ModeTerminal;
 	dir: string;
 	endpoint: string;
 	dispose(): Promise<void>;
@@ -96,7 +95,7 @@ interface RefreshFixture {
 async function createRefreshFixture(): Promise<RefreshFixture> {
 	const dir = path.join(os.tmpdir(), `omp-terminal-refresh-${Snowflake.next()}`);
 	fs.mkdirSync(dir, { recursive: true });
-	const terminal = new VirtualTerminal(120, 40);
+	const terminal = createModeTerminal();
 	const mock = createMockModel({ responses: [] });
 	const sessionManager = SessionManager.inMemory(dir);
 	const agent = new Agent({
@@ -115,17 +114,10 @@ async function createRefreshFixture(): Promise<RefreshFixture> {
 	});
 	session.subscribe(() => {});
 	const socket = createAgentSessionSocket(session, { endpointDir: dir });
-	const mode = new InteractiveMode(
-		session,
-		"test",
-		undefined,
-		undefined,
-		undefined,
-		undefined,
-		new Composer({ terminal }),
-	);
-	await mode.attachSessionSocket(socket, { generation: GENERATION });
+	const mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, terminal.frame);
 	await mode.init({ suppressWelcomeIntro: true });
+	await mode.initHooksAndCustomTools();
+	await mode.attachSessionSocket(socket, { generation: GENERATION });
 	return {
 		session,
 		mode,
@@ -178,6 +170,34 @@ describe("a terminal refresh on a live session", () => {
 		closeModelCache();
 	});
 
+	it("shows the exact mail and both parties, defaults to cancel and grants once only on selection", async () => {
+		fixture = await createRefreshFixture();
+		const { mode, terminal, session } = fixture;
+		const request = {
+			reference: "beta",
+			sender: { sessionId: session.sessionId, handle: "alpha", model: null },
+			recipient: { sessionId: "id2", handle: "beta", model: null },
+			message: "first line\nlast line",
+			messageId: "m1",
+		};
+		const answer = mode.requestMailSendApproval(request);
+		await terminal.settle();
+		const screen = terminal.screen().join("\n");
+		for (const shown of ["alpha", session.sessionId, "beta", "id2", "first line", "last line", "Send once"]) {
+			expect(screen).toContain(shown);
+		}
+		terminal.press("enter");
+		expect(await answer).toBe("cancel");
+		const again = mode.requestMailSendApproval(request);
+		await terminal.settle();
+		terminal.press("down");
+		await terminal.settle();
+		terminal.press("enter");
+		expect(await again).toBe("once");
+		expect(await mode.requestMailSendApproval({ ...request, sender: request.recipient })).toBe("cancel");
+		expect(await mode.requestMailSendApproval({ ...request, message: "line\n".repeat(200) })).toBe("cancel");
+	});
+
 	it("keeps the draft and a pending approval answerable after the renderer restarts", async () => {
 		fixture = await createRefreshFixture();
 		const mode = fixture.mode;
@@ -185,10 +205,7 @@ describe("a terminal refresh on a live session", () => {
 		const stopMode = spyOn(mode, "stop");
 		const closeSocket = spyOn(fixture.socket, "close");
 
-		mode.editor.setText("draft λ");
-		const realNow = performance.now.bind(performance);
-		let clockOffsetMs = 0;
-		spyOn(performance, "now").mockImplementation(() => realNow() + clockOffsetMs);
+		mode.composer.setText("draft λ");
 		const approve = mode.getToolUIContext()?.approve;
 		expect(approve).toBeDefined();
 		if (!approve) throw new Error("interactive mode exposes no approval prompt");
@@ -202,19 +219,22 @@ describe("a terminal refresh on a live session", () => {
 			settled = true;
 			settledWith = value;
 		});
-		await waitFor(() => mode.editorContainer.children.length === 2, "approval dialog never presented");
+		await waitFor(() => mode.shell.dock.slot("approval").occupied(), "approval dialog never presented");
 
-		mode.refreshTerminalAttachment();
+		await mode.refreshTerminalAttachment();
+		await fixture.terminal.settle();
 
-		expect(mode.editor.getText()).toBe("draft λ");
+		expect(mode.composer.text()).toBe("draft λ");
 		expect(settled).toBe(false);
 
-		clockOffsetMs = APPROVE_ARM_MS * 2;
-		fixture.terminal.sendInput("\x11");
+		// The approval ignores its key until APPROVE_ARM_MS after mount; the dialog reads the wall clock,
+		// so let the real window pass before answering it on the restarted renderer.
+		await Bun.sleep(APPROVE_ARM_MS * 2);
+		fixture.terminal.feed("\x11");
 
 		expect(await approval).toBe("once");
 		expect(settledWith).toBe("once");
-		expect(mode.editor.getText()).toBe("draft λ");
+		expect(mode.composer.text()).toBe("draft λ");
 		expect(dispose).not.toHaveBeenCalled();
 		expect(closeSocket).not.toHaveBeenCalled();
 		expect(stopMode).not.toHaveBeenCalled();
@@ -227,8 +247,8 @@ describe("a terminal refresh on a live session", () => {
 		const peer = await SocketPeer.connect(fixture.endpoint);
 		try {
 			await peer.next(frame => frame.type === "ready");
-			const stop = spyOn(mode.ui, "stop");
-			const start = spyOn(mode.ui, "start");
+			const stop = spyOn(mode.shell, "stop");
+			const start = spyOn(mode.shell, "start");
 			const sessionId = fixture.session.sessionId;
 
 			peer.send({

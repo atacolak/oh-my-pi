@@ -213,7 +213,7 @@ describe("a renderer refresh across a real broker PTY mirror swap", () => {
 			const ready = await waitForEvent(eventsFile, "ready");
 			expect(ready.draft).toBe(DRAFT);
 			const sessionId = ready.sessionId as string;
-			await waitForEvent(eventsFile, "gate-open", event => event.dialogs === 2);
+			await waitForEvent(eventsFile, "gate-open", event => event.dialogs === true);
 
 			const peer = await SocketPeer.connect(ready.endpoint as string);
 			try {
@@ -265,7 +265,9 @@ describe("a renderer refresh across a real broker PTY mirror swap", () => {
 				expect(stdin).toContain("λ");
 				expect(occurrences(stdin, "\x1b[200~paste λ\x1b[201~")).toBe(1);
 				expect(occurrences(stdin, APPROVE_KEY)).toBe(1);
-				expect(occurrences(second.text, CURSOR_QUERY)).toBe(0);
+				// A restarted renderer probes the cursor once on its new host; the pre-refresh mirror saw the
+				// first start's probe, and neither terminal's probe is answered back onto stdin.
+				expect(occurrences(second.text, CURSOR_QUERY)).toBe(1);
 				expect(stdin.match(CURSOR_REPLY) ?? []).toHaveLength(0);
 				expect(second.exits).toHaveLength(0);
 

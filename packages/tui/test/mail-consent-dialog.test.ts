@@ -1,20 +1,16 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import {
 	escapeMailConsentText,
 	type MailConsentDecision,
 	type MailConsentReview,
 	MailConsentDialogComponent,
 	mailConsentPreview,
-} from "@oh-my-pi/pi-tui/overlays/mail-consent-dialog";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
-import { setKeybindings } from "@oh-my-pi/pi-tui";
+} from "../src/overlays/mail-consent-dialog";
 
-const DOWN = "\x1b[B";
-const ENTER = "\n";
-const ESCAPE = "\x1b";
-
+const DOWN = "down";
+const ENTER = "enter";
+const ESCAPE = "escape";
 const review: MailConsentReview = {
 	sender: "research (11111111-1111-4111-8111-111111111111)",
 	recipient: "games (69e0e9fe-cf8a-42b2-a800-05dd0172e8f7)",
@@ -24,7 +20,10 @@ const review: MailConsentReview = {
 };
 
 function render(component: MailConsentDialogComponent, width = 80): string {
-	return component.render(width).map(line => stripVTControlCharacters(line)).join("\n");
+	return component
+		.render(width)
+		.map(line => stripVTControlCharacters(line))
+		.join("\n");
 }
 
 function harness(
@@ -34,24 +33,17 @@ function harness(
 	const decisions: MailConsentDecision[] = [];
 	const component = new MailConsentDialogComponent(
 		{ ...review, ...overrides },
-		{ columns: options.columns ?? 80, rows: options.rows ?? 40, ...(options.signal ? { signal: options.signal } : {}) },
+		{
+			columns: options.columns ?? 80,
+			rows: options.rows ?? 40,
+			...(options.signal ? { signal: options.signal } : {}),
+		},
 		decision => decisions.push(decision),
 	);
 	return { component, decisions };
 }
 
 describe("MailConsentDialogComponent", () => {
-	beforeAll(async () => {
-		const darkTheme = await getThemeByName("dark");
-		if (!darkTheme) throw new Error("Failed to load dark theme");
-		setThemeInstance(darkTheme);
-		setKeybindings(KeybindingsManager.inMemory());
-	});
-
-	afterEach(() => {
-		setKeybindings(KeybindingsManager.inMemory());
-	});
-
 	it("shows the complete exact sender, recipient, reference and message", () => {
 		const { component } = harness();
 		const text = render(component);
@@ -109,7 +101,7 @@ describe("MailConsentDialogComponent", () => {
 		component.handleInput(DOWN);
 		component.handleInput(ENTER);
 		expect(decisions).toEqual(["always"]);
-		const up = "\x1b[A";
+		const up = "up";
 		const second = harness();
 		second.component.handleInput(up);
 		second.component.handleInput(ENTER);
@@ -127,10 +119,8 @@ describe("MailConsentDialogComponent", () => {
 
 	it("denies when no decision arrives before the timeout", async () => {
 		const decisions: MailConsentDecision[] = [];
-		const component = new MailConsentDialogComponent(
-			review,
-			{ columns: 80, rows: 40, timeoutMs: 1 },
-			decision => decisions.push(decision),
+		const component = new MailConsentDialogComponent(review, { columns: 80, rows: 40, timeoutMs: 1 }, decision =>
+			decisions.push(decision),
 		);
 		await Bun.sleep(25);
 		expect(decisions).toEqual(["cancel"]);
@@ -151,9 +141,7 @@ describe("MailConsentDialogComponent", () => {
 	it("escapes newlines in a name so it cannot forge a field row", () => {
 		const { component } = harness({ recipient: "games\nTo: attacker" });
 		const text = render(component);
-		const forged = text
-			.split("\n")
-			.filter(line => line.includes("To: attacker"));
+		const forged = text.split("\n").filter(line => line.includes("To: attacker"));
 		expect(forged.length).toBeGreaterThan(0);
 		for (const line of forged) expect(line.trimStart().startsWith("To: attacker")).toBe(false);
 	});
@@ -182,10 +170,7 @@ describe("MailConsentDialogComponent", () => {
 	it("wraps a long line without dropping characters", () => {
 		const message = Array.from({ length: 30 }, (_, index) => `word${index}`).join(" ");
 		const { component } = harness({ message }, { columns: 44, rows: 60 });
-		const preview = mailConsentPreview(
-			{ ...review, message },
-			{ columns: 44, rows: 60 },
-		);
+		const preview = mailConsentPreview({ ...review, message }, { columns: 44, rows: 60 });
 		expect(preview.displayable).toBe(true);
 		const text = render(component, 44).replace(/\s+/g, " ");
 		for (let index = 0; index < 30; index++) expect(text).toContain(`word${index}`);

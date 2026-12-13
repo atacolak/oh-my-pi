@@ -8,7 +8,7 @@ import type { AgentSession } from "./agent-session";
 /** Session surface the settle predicate reads. */
 export type SessionSettleState = Pick<
 	AgentSession,
-	"isStreaming" | "hasAdmittedSubmission" | "queuedMessageCount" | "hasPendingAsyncWork"
+	"isRunActive" | "isStreaming" | "hasAdmittedSubmission" | "queuedMessageCount" | "hasPendingAsyncWork"
 >;
 
 /** {@link SessionSettleState} plus the owner-scoped background drain. */
@@ -21,6 +21,7 @@ export type SessionSettleHost = SessionSettleState & Pick<AgentSession, "settleA
  */
 export function isSessionSettled(session: SessionSettleState, scheduledTurn?: () => boolean): boolean {
 	return (
+		!session.isRunActive &&
 		!session.isStreaming &&
 		!session.hasAdmittedSubmission &&
 		session.queuedMessageCount === 0 &&

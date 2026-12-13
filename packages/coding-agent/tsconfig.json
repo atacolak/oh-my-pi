@@ -1,11 +1,5 @@
 {
 	"extends": "../tsconfig.workspace.json",
-	"compilerOptions": {
-		"allowImportingTsExtensions": true
-	},
-	"include": [
-		"src",
-		"test",
-		"scripts"
-	]
+	"include": ["src", "test", "scripts", "examples"],
+	"exclude": ["examples/extensions/with-deps"]
 }

@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import * as lsp from "@oh-my-pi/pi-coding-agent/lsp";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
@@ -11,7 +10,7 @@ describe("/remove-dir dispatch (ACP)", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("refreshes the prompt and confirms removal when language-server teardown fails", async () => {
+	it("refreshes the prompt and confirms removal without a session-owned language server", async () => {
 		const tempDir = TempDir.createSync("@omp-remove-dir-lsp-teardown-");
 		try {
 			const extra = path.join(tempDir.path(), "extra");
@@ -23,17 +22,12 @@ describe("/remove-dir dispatch (ACP)", () => {
 			const runtime = {
 				session: {
 					isStreaming: false,
-					getLspClientOwner: () => lsp.createLspClientOwner(),
 					refreshBaseSystemPrompt,
 				},
 				sessionManager,
 				cwd: tempDir.path(),
 				output,
 			} as unknown as SlashCommandRuntime;
-			vi.spyOn(lsp, "releaseRemovedWorkspaceRoots").mockRejectedValue(
-				new Error("Failed to stop LSP server(s) with superseded configuration: extra-lsp"),
-			);
-
 			const result = await executeAcpBuiltinSlashCommand(`/remove-dir ${extra}`, runtime);
 
 			expect(result).toEqual({ consumed: true });

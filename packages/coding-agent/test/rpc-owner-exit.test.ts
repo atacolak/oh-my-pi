@@ -14,7 +14,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { isRecord, postmortem, readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 let temp: TempDir;
@@ -84,8 +84,6 @@ async function fixture(options: { route?: boolean; alias?: boolean } = {}) {
 	const activeSession = session;
 	const mode = new InteractiveMode(activeSession, "fixture");
 	modeToStop = mode;
-	mode.ui.requestRender = () => {};
-	mode.ui.terminal.drainInput = async () => {};
 	vi.spyOn(postmortem, "quit").mockResolvedValue();
 	const exited = Promise.withResolvers<boolean>();
 	const endpointDir = path.join(temp.path(), "run");
@@ -158,7 +156,7 @@ describe("native cooperative owner exit", () => {
 
 	it("refuses sleep on a draft-save failure, keeps serving the owner and can retry without losing the draft", async () => {
 		const f = await fixture();
-		f.mode.editor.setText("keep this unsent draft");
+		f.mode.composer.setText("keep this unsent draft");
 		const before = await Bun.file(f.originalFile).text();
 		const save = vi.spyOn(f.manager, "saveDraft").mockRejectedValueOnce(new Error("draft storage unavailable"));
 		const dispose = vi.spyOn(f.session, "beginDispose");
@@ -192,7 +190,7 @@ describe("native cooperative owner exit", () => {
 				await withTimeout(entered.promise, 3000, "draft save did not start");
 				if (state === "terminal work")
 					f.mode.startPendingSubmission({ text: "new work while saving", customType: "fixture" });
-				else f.mode.editor.setText("new unsent draft while saving");
+				else f.mode.composer.setText("new unsent draft while saving");
 				release.resolve();
 				expect(await withTimeout(f.exited.promise, 3000, "new work did not cancel sleep")).toBe(false);
 				expect(dispose).not.toHaveBeenCalled();

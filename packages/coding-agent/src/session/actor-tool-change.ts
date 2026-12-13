@@ -1,12 +1,39 @@
-import {
-	ACTOR_TOOL_CHANGE_MESSAGE_TYPE,
-	type ActorToolChangeNoticeDetails,
-	type CustomMessage,
-} from "@oh-my-pi/pi-tui/chat/messages";
+import type { CustomMessage } from "./transcript/messages";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import actorToolChangeNoticePrompt from "../prompts/system/actor-tool-change-notice.md" with { type: "text" };
 
-export { ACTOR_TOOL_CHANGE_MESSAGE_TYPE, type ActorToolChangeNoticeDetails };
+/** Message type carrying a committed operator tool-selection change. */
+export const ACTOR_TOOL_CHANGE_MESSAGE_TYPE = "actor-tool-change";
+
+/** Details persisted with {@link ACTOR_TOOL_CHANGE_MESSAGE_TYPE}. */
+export interface ActorToolChangeNoticeDetails {
+	readonly sessionId: string;
+	readonly added: readonly string[];
+	readonly removed: readonly string[];
+	readonly override: { readonly added: readonly string[]; readonly removed: readonly string[] };
+	readonly origin: "system";
+	readonly scope: "session";
+}
+
+/** One conversation's saved tool selection relative to its role. */
+export interface ActorToolOverride {
+	added: string[];
+	removed: string[];
+}
+
+/** Effective actor tool state: the saved override plus the selectable and active sets. */
+export interface ActorToolState extends ActorToolOverride {
+	active: string[];
+	available: string[];
+	revision: string;
+}
+
+/** A committed actor tool delta guarded by the revision it was computed from. */
+export interface ActorToolChange {
+	add: string[];
+	remove: string[];
+	expectedRevision: string;
+}
 
 /** Persistent tool selection applied to this session. */
 export interface ActorToolOverrideSnapshot {

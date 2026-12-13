@@ -12,9 +12,9 @@ import * as sessionAttachOwner from "@oh-my-pi/pi-coding-agent/launch/session-at
 import * as attachRunOwner from "@oh-my-pi/pi-coding-agent/launch/session-attach-run";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
@@ -227,9 +227,12 @@ describe("native session identity catalog", () => {
 			session,
 			sessionManager: created.manager,
 			settings: session.settings,
-			editor: {
+			composer: {
 				setText: text => {
 					draft = text;
+				},
+				clearDraft: () => {
+					draft = "";
 				},
 				addToHistory: () => {},
 			},
@@ -246,14 +249,14 @@ describe("native session identity catalog", () => {
 			await executeBuiltinSlashCommand(draft, { ctx });
 			expect(draft).toBe("");
 			expect(notices.at(-1)).toContain("FirstName");
-			expect(ctx.chatContainer.render(120).join("\n")).toContain(theme.fg("dim", "Name: FirstName"));
+			expect(renderTranscript(ctx, 120).join("\n")).toContain("Name: FirstName");
 			expect((await resolveSessionIdentity("firstname")).sessionId).toBe(created.id);
 			await executeBuiltinSlashCommand("/name TaKeN", { ctx });
 			expect(errors.at(-1)).toContain("already claimed");
 			expect((await resolveSessionIdentity("FIRSTNAME")).sessionId).toBe(created.id);
 			await executeBuiltinSlashCommand("/name clear", { ctx });
 			expect(notices.at(-1)).toContain("Name cleared: FirstName");
-			expect(ctx.chatContainer.render(120).join("\n")).toContain(theme.fg("dim", notices.at(-1)!));
+			expect(renderTranscript(ctx, 120).join("\n")).toContain(notices.at(-1)!);
 			expect((await resolveSessionIdentity(created.id)).actorHandle).toBeNull();
 		} finally {
 			await session.dispose();

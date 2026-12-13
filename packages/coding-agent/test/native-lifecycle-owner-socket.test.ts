@@ -23,7 +23,7 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { postmortem, setAgentDir, withTimeout } from "@oh-my-pi/pi-utils";
 
 type Frame = Record<string, unknown> & { type?: string };
@@ -119,6 +119,7 @@ async function createFixture(responses: MockHandler[]): Promise<Fixture> {
 			getApiKey: () => "test-key",
 			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
 			isProviderDiscoveryPending: () => false,
+			isUsingSubscription: () => false,
 			hasProvider: () => true,
 			getAll: () => [model],
 			getProviderModels: () => [model],
@@ -129,10 +130,10 @@ async function createFixture(responses: MockHandler[]): Promise<Fixture> {
 	session.subscribe(() => {});
 	const socket = createAgentSessionSocket(session, { endpointDir: root });
 	const mode = new InteractiveMode(session, "test");
-	mode.ui.requestRender = () => {};
-	mode.ui.terminal.drainInput = async () => {};
 	const quit = Promise.withResolvers<void>();
-	vi.spyOn(postmortem, "quit").mockImplementation(async () => { quit.resolve(); });
+	vi.spyOn(postmortem, "quit").mockImplementation(async () => {
+		quit.resolve();
+	});
 	await mode.attachSessionSocket(socket);
 	const sessionId = session.sessionId;
 	return {

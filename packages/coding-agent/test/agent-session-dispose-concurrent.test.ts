@@ -159,6 +159,7 @@ describe("AgentSession concurrent disposal", () => {
 		const current = createSession(owned);
 		const hindsight: HindsightSessionState = Object.create(HindsightSessionState.prototype);
 		vi.spyOn(hindsight, "waitForSessionRetainIdle").mockResolvedValue(undefined);
+		vi.spyOn(hindsight, "retainRemainingTurns").mockResolvedValue(undefined);
 		vi.spyOn(hindsight, "drainOnClose").mockImplementation(async () => {
 			order.push("hindsight:start");
 			await hindsightGate.promise;
@@ -205,7 +206,9 @@ describe("AgentSession concurrent disposal", () => {
 		expect(closeAt).toBeGreaterThan(order.indexOf("async:end"));
 		expect(closeAt).toBeGreaterThan(order.indexOf("hindsight:end"));
 		expect(closeAt).toBeGreaterThan(order.indexOf("mnemopi:end"));
-		expect(order.indexOf("hindsight:dispose")).toBeGreaterThan(order.indexOf("hindsight:end"));
+		// The state detaches and disposes before its final drain so a late agent_end cannot
+		// start another retain; the drained retain still runs on the disposed state.
+		expect(order.indexOf("hindsight:dispose")).toBeLessThan(order.indexOf("hindsight:end"));
 	});
 
 	it("waits for a close retain through the configured retain timeout", async () => {
@@ -226,6 +229,7 @@ describe("AgentSession concurrent disposal", () => {
 			drained = true;
 		});
 		vi.spyOn(hindsight, "flushRetainQueue").mockResolvedValue(undefined);
+		vi.spyOn(hindsight, "retainRemainingTurns").mockResolvedValue(undefined);
 		vi.spyOn(hindsight, "waitForSessionRetainIdle").mockResolvedValue(undefined);
 		vi.spyOn(hindsight, "dispose").mockImplementation(() => {});
 		current.setHindsightSessionState(hindsight);
@@ -270,6 +274,7 @@ describe("AgentSession concurrent disposal", () => {
 			drained = true;
 		});
 		vi.spyOn(hindsight, "flushRetainQueue").mockResolvedValue(undefined);
+		vi.spyOn(hindsight, "retainRemainingTurns").mockResolvedValue(undefined);
 		vi.spyOn(hindsight, "dispose").mockImplementation(() => {});
 		current.setHindsightSessionState(hindsight);
 
@@ -317,6 +322,7 @@ describe("AgentSession concurrent disposal", () => {
 			drained = true;
 		});
 		vi.spyOn(hindsight, "flushRetainQueue").mockResolvedValue(undefined);
+		vi.spyOn(hindsight, "retainRemainingTurns").mockResolvedValue(undefined);
 		vi.spyOn(hindsight, "dispose").mockImplementation(() => {});
 		current.setHindsightSessionState(hindsight);
 
@@ -360,6 +366,7 @@ describe("AgentSession concurrent disposal", () => {
 			drained = true;
 		});
 		vi.spyOn(hindsight, "flushRetainQueue").mockResolvedValue(undefined);
+		vi.spyOn(hindsight, "retainRemainingTurns").mockResolvedValue(undefined);
 		vi.spyOn(hindsight, "dispose").mockImplementation(() => {});
 		current.setHindsightSessionState(hindsight);
 

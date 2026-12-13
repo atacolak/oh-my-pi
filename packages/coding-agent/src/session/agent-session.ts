@@ -642,6 +642,7 @@ import {
 	type SessionClaimHandle,
 	SessionManager,
 } from "./session-manager";
+import { loadQueuedMessages, persistQueuedMessages } from "./queued-message-persist";
 import { customSessionStorage } from "./session-storage";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { lookupSessionTitle } from "./session-index";
@@ -3867,6 +3868,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// (session persistence, hooks, auto-compaction, retry logic)
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
+		this.#restoreQueuedMessages();
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
 		// Re-evaluate append-only context mode when the setting changes at runtime.
 		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.model));
@@ -7982,6 +7984,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
 		this.#wakeQueueDrainWaiters();
+		this.#restoreQueuedMessages();
 		this.#scheduleRunCheck();
 	}
 
@@ -9934,6 +9937,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	get activeRepoRoot(): string | undefined {
 		return this.#evalToolSession?.getActiveRepoRoot?.();
+	}
+
+	#persistQueuedMessages(): void {
+		const artifactsDir = this.sessionManager.getArtifactsDir();
+		if (!artifactsDir) return;
+		persistQueuedMessages(artifactsDir, this.sessionManager.getSessionId(), {
+			steering: this.agent.peekSteeringQueue(),
+			followUp: this.agent.peekFollowUpQueue(),
+		});
+	}
+
+	#restoreQueuedMessages(): void {
+		const artifactsDir = this.sessionManager.getArtifactsDir();
+		if (!artifactsDir) return;
+		if (this.agent.peekSteeringQueue().length > 0 || this.agent.peekFollowUpQueue().length > 0) return;
+		const snapshot = loadQueuedMessages(artifactsDir, this.sessionManager.getSessionId());
+		if (!snapshot) return;
+		if (snapshot.steering.length === 0 && snapshot.followUp.length === 0) return;
+		this.agent.replaceQueues(snapshot.steering, snapshot.followUp);
 	}
 
 	/** Current session ID */
@@ -13664,6 +13686,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#handleAgentQueueChange(): void {
 		this.#wakeQueueDrainWaiters();
 		this.#emitQueueUpdateIfChanged();
+		this.#persistQueuedMessages();
 	}
 
 	#emitQueueUpdateIfChanged(): void {

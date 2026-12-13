@@ -13,6 +13,7 @@ export * from "./attachment-protocol";
 export * from "./cfg-protocol";
 export * from "./conflict-protocol";
 export * from "./context";
+export * from "./episode-protocol";
 export * from "./git-protocol";
 export * from "./help-protocol";
 export * from "./history-protocol";

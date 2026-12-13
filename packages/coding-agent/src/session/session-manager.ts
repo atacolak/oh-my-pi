@@ -167,14 +167,16 @@ import {
 	normalizeWorkspaceDirectory,
 } from "./session-workspace";
 import {
+	type EpisodeTriggerKind,
 	finishSessionEpisode,
+	getSessionEpisode,
+	listChapterRecapLines,
 	recordPredictionAcceptance,
 	recordPredictionOffers,
 	recordSessionEpisodeRecap,
 	recordSessionRecap,
 	recordSessionTitle,
 	startSessionEpisode,
-	type EpisodeTriggerKind,
 } from "./session-index";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
@@ -1275,7 +1277,7 @@ export class SessionManager {
 	#recapJournalPath: string | undefined;
 
 	#sessionId = "";
-	/** Episode row of the run in flight, or of the run awaiting its settle recap. */
+	/** Row of the run in flight, kept until its settle recap has landed. */
 	#episodeId: string | null = null;
 	/**
 	 * Parent-derived sibling family candidate stashed by the Task executor once
@@ -4776,6 +4778,21 @@ export class SessionManager {
 	}
 
 	/**
+	 * Keep this session's idle recaps in the history.db at `dbPath` instead of
+	 * the process agent dir's; `undefined` goes back to the process agent dir's.
+	 * `createAgentSession` sets it for a session rooted in an agent dir of its
+	 * own, so that session's recaps stay out of the default journal and archive.
+	 */
+	setRecapJournalPath(dbPath: string | undefined): void {
+		this.#recapJournalPath = dbPath;
+	}
+
+	/** history.db holding this session's recap journal; undefined: the process agent dir's. */
+	getRecapJournalPath(): string | undefined {
+		return this.#recapJournalPath;
+	}
+
+	/**
 	 * Journal a recap for the episode it settled: the session journal row plus the
 	 * episode row itself. The episode id is explicit because the reply lands after
 	 * the run — often after the next one started — so whichever episode is current
@@ -4790,16 +4807,36 @@ export class SessionManager {
 		return true;
 	}
 
+	/**
+	 * Recaps already logged in this session under one chapter title, as `- `
+	 * bullet lines oldest first. The title is the chapter's identity, so a
+	 * retitled session reads nothing from the chapter it left.
+	 */
+	listChapterRecapLines(focusTitle: string, limit: number): string {
+		if (!(this.#persist && this.#storage instanceof FileSessionStorage)) return "";
+		return listChapterRecapLines(this.#sessionId, focusTitle, limit);
+	}
+
 	/** Episode row of the run in flight, or of the run whose settle recap is still pending. */
 	get episodeId(): string | null {
 		return this.#episodeId;
 	}
 
 	/**
+	 * Chapter title the episode row was opened under, or null when the row is not
+	 * indexed (in-memory sessions). Reading the chapter back from the row keeps
+	 * the recap request keyed on the same identity the EPISODES section groups by,
+	 * so the two can never disagree about what a chapter is.
+	 */
+	episodeChapterTitle(episodeId: string): string | null {
+		return getSessionEpisode(episodeId)?.focusTitle ?? null;
+	}
+
+	/**
 	 * Open an indexed row for the run that just started.
 	 *
-	 * The id stays readable after {@link finishAgentEpisode}: the settle event that
-	 * closes the row is where its recap is addressed from.
+	 * Kept until the settle recap has landed: the recap fires about a second after
+	 * `agent_end`, so the id has to outlive the close.
 	 */
 	startAgentEpisode(trigger: {
 		kind?: EpisodeTriggerKind | null;
@@ -4835,22 +4872,8 @@ export class SessionManager {
 			stepCount: input.stepCount,
 			endEntryId: input.endEntryId ?? null,
 			outcome: input.outcome,
+			entries: this.#entries,
 		});
-	}
-
-	/**
-	 * Keep this session's idle recaps in the history.db at `dbPath` instead of
-	 * the process agent dir's; `undefined` goes back to the process agent dir's.
-	 * `createAgentSession` sets it for a session rooted in an agent dir of its
-	 * own, so that session's recaps stay out of the default journal and archive.
-	 */
-	setRecapJournalPath(dbPath: string | undefined): void {
-		this.#recapJournalPath = dbPath;
-	}
-
-	/** history.db holding this session's recap journal; undefined: the process agent dir's. */
-	getRecapJournalPath(): string | undefined {
-		return this.#recapJournalPath;
 	}
 
 	/**

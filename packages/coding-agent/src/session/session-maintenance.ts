@@ -83,6 +83,8 @@ import type { SpotlightClient } from "../spotlight/client";
 import { cfgSpotlightThinking } from "../spotlight/settings";
 import { StencilCredential } from "../stencil/credential";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { formatEpisodeIndex } from "./episode-index-text";
+import { listSessionEpisodes } from "./session-index";
 import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -171,6 +173,7 @@ import {
 	type CompactionSettings,
 	cfgCompactionAutoContinue,
 	cfgCompactionEnabled,
+	cfgCompactionEpisodeIndex,
 	cfgCompactionMethodOrder,
 	cfgCompactionV2RetainedMessageBudget,
 	cfgContextPromotionEnabled,
@@ -2054,6 +2057,7 @@ export class SessionMaintenance {
 							shape,
 							maxFrames,
 							includeThinking: snapcompactIncludeThinking,
+							episodes: this.#episodeIndexText(),
 						},
 						effectiveSettings,
 						0,
@@ -6088,8 +6092,20 @@ export class SessionMaintenance {
 				...(shapeSetting === "auto" ? {} : { shape: snapcompact.resolveShape(model, shapeSetting) }),
 				maxFrames,
 				includeThinking,
+				episodes: this.#episodeIndexText(),
 			},
 		);
+	}
+
+	/**
+	 * The session's indexed runs as the snapcompact summary's EPISODES section,
+	 * or `undefined` when the operator turned the section off or no run is
+	 * indexed. Assembled here so the snapcompact package never learns about
+	 * sessions or episode rows.
+	 */
+	#episodeIndexText(): string | undefined {
+		if (!cfgCompactionEpisodeIndex.get(this.#host.settings)) return undefined;
+		return formatEpisodeIndex(listSessionEpisodes(this.#host.sessionManager.getSessionId()));
 	}
 
 	/**
@@ -7215,6 +7231,7 @@ export class SessionMaintenance {
 								shape,
 								maxFrames,
 								includeThinking: snapcompactIncludeThinking,
+								episodes: this.#episodeIndexText(),
 							},
 							effectiveSettings,
 							pendingTokens,

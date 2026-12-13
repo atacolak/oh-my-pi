@@ -37,6 +37,7 @@ import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { normalizeToolNames } from "../tools/builtin-names";
 import type { ToolLoadMap } from "../task/types";
+import { type AgentCompactionPolicy, parseAgentCompaction } from "../task/agent-compaction";
 
 import { realpathIfExists, resolveContainedPath } from "./contained-path";
 import { buildPluginDirRoot } from "./plugin-dir-roots";
@@ -337,6 +338,8 @@ export interface ParsedAgentFields {
 	advisor?: boolean | string;
 	/** Root-only durable authoring grant. Independent from `spawns`. */
 	automationAuthor?: AutomationAuthorPolicy;
+	/** Per-agent compaction policy from the `compaction:` frontmatter block. */
+	compaction?: AgentCompactionPolicy;
 }
 
 /**
@@ -484,6 +487,7 @@ export function parseAgentFields(rawFrontmatter: Record<string, unknown>): Parse
 		prewalk,
 		advisor,
 		automationAuthor,
+		compaction: parseAgentCompaction(frontmatter.compaction),
 	};
 }
 

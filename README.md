@@ -38,6 +38,20 @@
 > - **Status:** fork-local (no upstream PR)
 > - **Upstream base:** [OMP 18.20.0 (`c3089702`)](https://github.com/can1357/oh-my-pi/tree/c308970263ae13744ea15ab67302e3dac840e266)
 > - **Pinned mg:** `c37b7b65777e5598f8ea06a398f4767975808a68` (`/home/sf/.local/bin/mg`, contains `5ac1138`)
+
+> ## `cap/episode-compaction` — episode index, idle recap journal, episode context
+>
+> Durable local capability: each agent run is an **episode** with a row in `history.db` and its idle recap journaled beside it, so "what happened in this run" is an indexed lookup instead of a JSONL reconstruction.
+>
+> - **Episode index:** `session_episodes` opens on agent start and closes with the idle recap that settled it; `session_recaps` is the append-only recap journal. Consecutive same-title runs group into **chapters**.
+> - **Context:** a completed episode is recapped as soon as its run ends (not only when the session goes quiet), and recent episodes render as an `EPISODES` section above the snapcompact `HISTORY` archive.
+> - **`episode://`:** overview, per-call detail, and search internal-URL routes.
+> - **Per-agent compaction policy:** a named agent profile's `compaction` frontmatter overrides config files for its task spawns.
+> - **Readback:** `viewWithoutFrames`/`viewSummary` keep `EPISODES`/`FILES`/`HISTORY` headings in step; `viewSummary` merges an extension's own summary text with the template's view.
+>
+> - **Daily composition:** [`runtime`](https://github.com/atacolak/oh-my-pi/tree/runtime)
+> - **Upstream PR(s):** Status: fork-local (the idle-recap gate landed upstream as [#16978](https://github.com/can1357/oh-my-pi/pull/16978))
+> - **Upstream base:** [OMP 19.6.0 (`f8e5b80a`)](https://github.com/can1357/oh-my-pi/tree/f8e5b80af1229795be26731e0904864a0090f3de)
 >
 > Not stacked on other capabilities; merged into `runtime` independently.
 

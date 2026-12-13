@@ -746,8 +746,8 @@ describe("runGcCommand cold-session archive", () => {
 			],
 			counts: { historyRowsDeleted: 1, ftsRebuilt: true },
 		},
-		// Recaps and titles are cleaned even when history.db has no prompt history.
-		...["session_recaps", "session_titles"].map(table => ({
+		// Recaps, titles and episode rows are cleaned even when history.db has no prompt history.
+		...["session_recaps", "session_titles", "session_episodes"].map(table => ({
 			table,
 			statements: [
 				`CREATE TABLE ${table} (session_id TEXT)`,

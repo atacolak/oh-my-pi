@@ -2,15 +2,14 @@
  * Idle maintenance owned by one session: the idle recap and idle compaction that run once the
  * session has been quiet for a while and its owner does not hold them back.
  *
- * A stretch of activity ends at the run's `agent_end`, published once per run after every wake source
- * is gone. A completed run that opened an episode is recapped from its own `agent_end` snapshot at
- * once, because waiting for quiet loses the recap whenever another run is already admitted: the
- * episode id captured with the messages addresses the write, so the next run neither cancels it nor
- * receives it. The delayed recap remains for sessions that open no episode (in-memory) and for
- * compaction; idle compaction is armed once that run has unwound and nothing is admitted, queued or
- * scheduled, and waits until no background job or delivery can wake the session. New activity,
- * compaction, a session transition or disposal invalidates everything captured before it: timers, the
- * settling check and an in-flight delayed recap, so a late reply can never be announced.
+ * A completed run is recapped from its own `agent_end` snapshot, at once, because waiting for quiet
+ * loses the recap whenever another run is already admitted: the episode id captured with the messages
+ * addresses the write, so the next run neither cancels it nor receives it. The delayed recap remains for
+ * sessions that open no episode (in-memory), armed once a stretch's run has unwound and nothing is
+ * admitted, queued or scheduled. Idle compaction waits until no background job or delivery can wake the
+ * session. New activity, compaction, a session transition or disposal invalidates everything captured
+ * before it: timers, the settling check and an in-flight delayed recap, so a late reply can never be
+ * announced.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
@@ -64,6 +63,8 @@ export type IdleMaintenanceSession = SessionSettleState &
 
 const RECAP_MIN_SECONDS = 1;
 const RECAP_MAX_SECONDS = 3600;
+/** Earlier chapter recaps the request carries: the trailing ones, oldest first. */
+const PRIOR_RECAP_LIMIT = 5;
 
 /** Only the idle-compaction inputs: unrelated `compaction.*` changes must not restart a deadline. */
 const cfgIdleCompaction = combine({
@@ -73,14 +74,11 @@ const cfgIdleCompaction = combine({
 	timeoutSeconds: cfgCompactionIdleTimeoutSeconds,
 });
 
-/**
- * Work the current stretch of activity still owes; each flag drops once its work has been done.
- * `messages` and `episodeId` are the `agent_end` snapshot: the run's own messages and the row it
- * closed, captured before any later run can extend or replace them.
- */
+/** Work the current stretch of activity still owes; each flag drops once its work has been done. */
 interface PendingStretch {
 	recap: boolean;
 	compaction: boolean;
+	/** The `agent_end` snapshot: the run's own messages and the row it closed. */
 	messages: readonly AgentMessage[];
 	episodeId: string | null;
 }
@@ -144,6 +142,7 @@ export class IdleMaintenance {
 	#observe(event: AgentSessionEvent): void {
 		switch (event.type) {
 			case "agent_start":
+			case "agent_pause":
 			case "auto_compaction_start":
 			case "auto_compaction_end":
 				this.invalidate();
@@ -301,12 +300,10 @@ export class IdleMaintenance {
 	}
 
 	/**
-	 * Generate the delayed idle recap with an ephemeral side-channel turn over the current conversation,
-	 * journal it, then hand it to the owner's `onRecap`. Live goal/title and the active todo task anchor the
-	 * request because the snapshot only carries conversation history. The generation test and the addressed
-	 * write both read the `agent_end` snapshot, never the whole session tail, which by then belongs to a
-	 * later run. Quiet and unblocked state is re-read when the reply lands, so a reply for a stretch that
-	 * has since ended is never announced.
+	 * Generate the recap with an ephemeral side-channel turn over the current conversation, journal it to
+	 * history.db (`session_recaps`), then hand it to the owner's `onRecap`. Live goal/title and the active todo
+	 * task anchor the request because the snapshot only carries conversation history. Quiet and unblocked state is
+	 * re-read when the reply lands, so a reply for a stretch that has since ended is never announced.
 	 */
 	async #runRecap(): Promise<void> {
 		const pending = this.#pending;
@@ -319,10 +316,7 @@ export class IdleMaintenance {
 				this.#complete(pending, "recap");
 				return;
 			}
-			const promptText = prompt.render(idleRecapPrompt, {
-				goal: this.#goalText() ?? "",
-				task: nextActionableTask(session.getTodoPhases())?.content ?? "",
-			});
+			const promptText = this.#recapPromptText(pending.episodeId);
 			const { replyText } = await session.runEphemeralTurn({ promptText, purpose: "recap", signal: run.signal });
 			if (this.#recapRun !== run || run.signal.aborted) return;
 			if (this.#isBlocked()) return;
@@ -346,6 +340,40 @@ export class IdleMaintenance {
 		}
 	}
 
+	/** One kind of work is done. A stretch that owes nothing more is dropped, so later refreshes cost nothing. */
+	#complete(pending: PendingStretch, work: "recap" | "compaction"): void {
+		pending[work] = false;
+		if (pending.recap || pending.compaction || this.#pending !== pending) return;
+		this.#pending = undefined;
+		this.#check++;
+	}
+
+	/**
+	 * The recap request: the chapter and active task anchor it, and the chapter's own earlier
+	 * recaps keep it from restating what is already logged. A new chapter shares no title with
+	 * the one before it, so it starts with no earlier lines.
+	 */
+	#recapPromptText(episodeId: string | null): string {
+		const chapter = this.#chapterTitle(episodeId);
+		return prompt.render(idleRecapPrompt, {
+			goal: chapter,
+			priorRecaps: chapter ? this.#session.sessionManager.listChapterRecapLines(chapter, PRIOR_RECAP_LIMIT) : "",
+			task: nextActionableTask(this.#session.getTodoPhases())?.content ?? "",
+		});
+	}
+
+	/**
+	 * The chapter this run belongs to, read back from the episode row it closed so the request can
+	 * never key on a label the row was not opened under. A goal-mode objective is not a chapter:
+	 * it differs from the title the row carries, and a key that disagrees with the row silently
+	 * reads no earlier recaps at all. A session with no indexed row (in-memory) falls back to the
+	 * live title, which is what a row would have carried.
+	 */
+	#chapterTitle(episodeId: string | null): string {
+		const indexed = episodeId ? this.#session.sessionManager.episodeChapterTitle(episodeId) : null;
+		return (indexed ?? this.#session.sessionManager.getSessionName() ?? "").trim();
+	}
+
 	/**
 	 * Record one completed episode's recap without waiting for the session to go quiet. The episode id
 	 * captured at `agent_end` addresses the write, so a run started afterwards neither cancels it nor
@@ -361,12 +389,10 @@ export class IdleMaintenance {
 	async #runEpisodeRecap(episodeId: string): Promise<void> {
 		const session = this.#session;
 		if (!session.model) return;
-		const promptText = prompt.render(idleRecapPrompt, {
-			goal: this.#goalText() ?? "",
-			task: nextActionableTask(session.getTodoPhases())?.content ?? "",
-		});
+		const promptText = this.#recapPromptText(episodeId);
 		const { replyText } = await session.runEphemeralTurn({
 			promptText,
+			purpose: "recap",
 			signal: this.#recapLifetime.signal,
 		});
 		if (this.#disposed || !replyText.trim()) return;
@@ -375,20 +401,6 @@ export class IdleMaintenance {
 		// recorded recap is available either way.
 		if (this.#isBlocked()) return;
 		this.#options.onRecap?.(replyText);
-	}
-
-	/** One kind of work is done. A stretch that owes nothing more is dropped, so later refreshes cost nothing. */
-	#complete(pending: PendingStretch, work: "recap" | "compaction"): void {
-		pending[work] = false;
-		if (pending.recap || pending.compaction || this.#pending !== pending) return;
-		this.#pending = undefined;
-		this.#check++;
-	}
-
-	#goalText(): string | undefined {
-		const goal = this.#session.getGoalModeState()?.goal.objective.trim();
-		if (goal) return goal;
-		return this.#session.sessionManager.getSessionName()?.trim() || undefined;
 	}
 }
 

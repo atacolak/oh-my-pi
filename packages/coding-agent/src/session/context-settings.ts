@@ -432,6 +432,18 @@ export const cfgCompactionDropUseless = register({
 	},
 });
 
+export const cfgCompactionEpisodeIndex = register({
+	id: "compaction.episodeIndex",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Episode Index",
+		description: "Include the session's indexed runs (EPISODES) in snapcompact summaries",
+	},
+});
+
 export const cfgCompactionSpotlightTargetTokens = register({
 	id: "compaction.spotlightTargetTokens",
 	type: "number",
@@ -475,6 +487,7 @@ export const cfgCompaction = combine({
 	idleTimeoutSeconds: cfgCompactionIdleTimeoutSeconds,
 	supersedeReads: cfgCompactionSupersedeReads,
 	dropUseless: cfgCompactionDropUseless,
+	episodeIndex: cfgCompactionEpisodeIndex,
 	spotlightTargetTokens: cfgCompactionSpotlightTargetTokens,
 });
 

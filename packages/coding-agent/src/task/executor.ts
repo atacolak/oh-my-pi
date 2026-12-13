@@ -58,6 +58,7 @@ import {
 	type ServiceTierInheritSettingValue,
 } from "../config/service-tier";
 import type { CompactionThresholdPair } from "../config/compaction-threshold";
+import { agentCompactionSettings } from "./agent-compaction";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { type OverlayLayers, Settings } from "../config/settings";
@@ -5533,6 +5534,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const subagentSettings = createSubagentSettings(
 		settings,
 		{
+			...agentCompactionSettings(agent.compaction),
 			...compactionThresholdSettings(options.compactionThresholdOverride),
 			...cacheRetentionSettings(options.cacheRetentionOverride),
 			...subagentLspWritethroughSettings(settings),

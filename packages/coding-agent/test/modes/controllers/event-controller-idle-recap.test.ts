@@ -15,7 +15,27 @@ describe("EventController idle recap presentation", () => {
 		const controller = new EventController(ctx);
 		controller.presentIdleRecap(recap);
 		expect(ctx.shell.transcript.blocks()).toHaveLength(count);
-		if (count) expect(transcriptText(ctx.shell, 200)).toContain("Where things stand; next step");
+		if (count) {
+			const rendered = transcriptText(ctx.shell, 200);
+			// The recap keeps its own line structure; only blank edges and control
+			// characters are dropped.
+			expect(rendered).toContain("Where");
+			expect(rendered).toContain("stand;  next step");
+			expect(rendered).not.toContain("\x1b");
+		}
+		controller.dispose();
+	});
+
+	it("keeps a long recap intact instead of truncating it", () => {
+		// The recap is a retrieval anchor: a cut mid-word loses the path/SHA the
+		// reader needs. The recap row wraps to terminal width, so no chop is needed.
+		const reply = `${"a word ".repeat(70)}next: ratify chapter-grouped episodes FINAL-ANCHOR`;
+		const ctx = createInteractiveModeContext();
+		const controller = new EventController(ctx);
+		controller.presentIdleRecap(reply);
+		const rendered = transcriptText(ctx.shell, 200);
+		expect(rendered).toContain("FINAL-ANCHOR");
+		expect(rendered).not.toContain("…");
 		controller.dispose();
 	});
 });

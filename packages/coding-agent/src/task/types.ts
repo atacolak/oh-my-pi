@@ -8,6 +8,7 @@ import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { SkillLoadPolicy } from "../extensibility/skill-load-policy";
 import type { AgentSessionEvent } from "../session/agent-session";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { AgentCompactionPolicy } from "./agent-compaction";
 
 /** Durable automation-authoring grant carried by a root AgentDefinition. Independent from `spawns`. */
 export interface AutomationAuthorPolicy {
@@ -357,6 +358,8 @@ export interface AgentDefinition {
 	prewalk?: boolean | string;
 	/** Advisor for spawned sessions of this agent: `true` = advise with the default advisor-role model, string = advise with that model pattern (optional `:level` suffix). Absent/`false` = no advisor. */
 	advisor?: boolean | string;
+	/** Per-agent compaction policy from the `compaction:` frontmatter block. */
+	compaction?: AgentCompactionPolicy;
 	source: AgentSource;
 	filePath?: string;
 }

@@ -5,6 +5,7 @@
 ### Fixed
 
 - Stopped a second Herdr toast of the session title when a pane already reports Idle or Blocked.
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed

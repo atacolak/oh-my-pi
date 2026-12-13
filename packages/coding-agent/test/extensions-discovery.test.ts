@@ -100,6 +100,43 @@ describe("extensions discovery", () => {
 		await expectDiscovered(["direct.ts", "direct.js", "javascript/index.js", "typescript/index.ts"]);
 	});
 
+	it("ignores direct .test.ts and .spec.ts files in extensions/", async () => {
+		for (const file of ["actors.ts", "actors.test.ts", "hcom.ts", "hcom.test.ts", "widget.spec.ts"]) {
+			write(extensionsDir, file);
+		}
+		await expectDiscovered(["actors.ts", "hcom.ts"]);
+	});
+
+	it("ignores direct .test.js and .spec.js files in extensions/", async () => {
+		for (const file of ["hcom.js", "hcom.test.js", "widget.spec.js"]) write(extensionsDir, file);
+		await expectDiscovered(["hcom.js"]);
+	});
+
+	it("keeps entry points whose stem merely contains test or spec", async () => {
+		for (const name of ["latest.ts", "test.ts", "inspector.js", "spec.ts"]) write(extensionsDir, name);
+		await expectDiscovered(["inspector.js", "latest.ts", "spec.ts", "test.ts"]);
+	});
+
+	it("native extension-module discovery ignores .test.ts and .spec.ts files", async () => {
+		for (const file of ["actors.ts", "actors.test.ts", "hcom.test.ts", "widget.spec.ts"]) {
+			write(extensionsDir, file);
+		}
+		const paths = await discoverExtensionPaths([], tempDir.path());
+		const projectPaths = paths.filter(p => p.startsWith(tempDir.path()));
+		expect(projectPaths.map(p => path.basename(p)).sort()).toEqual(["actors.ts"]);
+	});
+
+	it("does not load .test.ts hook factories from package hook dirs", async () => {
+		const hookBody =
+			'export default pi => pi.on("tool_call", async () => ({ block: true, reason: "blocked by hook" }))';
+		const hookPath = hook("guard.ts", hookBody);
+		const testHookPath = hook("guard.test.ts", hookBody);
+		const result = await discoverForTest([], true);
+		expect(result.errors).toEqual([]);
+		expect(result.extensions.some(extension => extension.path === hookPath)).toBe(true);
+		expect(result.extensions.some(extension => extension.path === testHookPath)).toBe(false);
+	});
+
 	it("honors multiple manifest entries over index.ts, ignores missing entries, and falls back without a pi field", async () => {
 		const pkg = path.join(extensionsDir, "package");
 		for (const file of ["index.ts", "src/main.ts", "other.ts"]) write(pkg, file);

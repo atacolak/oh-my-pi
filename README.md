@@ -82,6 +82,14 @@
 >
 > Not stacked on other capabilities; merged into `runtime` independently.
 
+> ## `cap/herdr-idle-toast` — herdr idle toast without session-title card
+>
+> Durable local capability: when a process is inside a Herdr pane (`HERDR_PANE_ID`), claim notification delivery without spawning `herdr notification show`. Herdr already toasts Idle/Blocked from `pane.report_agent`; the extra CLI card was the session title. OSC 9/99 stay suppressed because Herdr swallows them. No debounce. Idle reports stay with Herdr.
+>
+> - **Daily composition:** [`runtime`](https://github.com/atacolak/oh-my-pi/tree/runtime)
+> - **Upstream PR(s):** Status: fork-local
+> - **Upstream base:** [OMP 19.6.0 (`f8e5b80af1`)](https://github.com/can1357/oh-my-pi/tree/f8e5b80af1229795be26731e0904864a0090f3de)
+
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
 </p>

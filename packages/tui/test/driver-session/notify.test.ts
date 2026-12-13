@@ -146,12 +146,6 @@ describe("multiplexer notification routing", () => {
 			{ CMUX_SURFACE_ID: CMUX_SURFACE },
 			["cmux", "notify", "--surface", CMUX_SURFACE, "--title", "--title=spoof", "--body", "--surface other"],
 		],
-		[
-			"Herdr",
-			{ title: "session", body: "Waiting", type: "ask" },
-			{ HERDR_PANE_ID: "w6:p1" },
-			["herdr", "notification", "show", "session", "--body", "Waiting", "--sound", "request"],
-		],
 	] as const)("routes once through %s with separated arguments and an unref'd child", (_mux, message, env, cmd) => {
 		const { spawn, unref } = mockSpawn();
 		expect(send(message, env)).toEqual([]);
@@ -160,34 +154,82 @@ describe("multiplexer notification routing", () => {
 		expect(unref).toHaveBeenCalledTimes(1);
 	});
 
-	it("rings done for a settled turn, request for an error, and stays silent otherwise", () => {
+	it("claims Herdr delivery without spawning a session-title card", () => {
+		const { argv } = mockSpawn();
+
+		const writes = send(
+			{ title: "session", body: "Waiting for input", type: "ask" },
+			{ HERDR_ENV: "1", HERDR_PANE_ID: "w6:p1" },
+		);
+
+		// Herdr toasts Idle/Blocked from the pane's own agent-state report, so the CLI card
+		// would be a duplicate; claiming still keeps the swallowed OSC from being written.
+		expect(argv).toEqual([]);
+		expect(writes).toEqual([]);
+	});
+
+	it("claims delivery when a launcher dropped HERDR_ENV but kept the pane id", () => {
+		const { argv } = mockSpawn();
+		expect(send({ title: "session", body: "Waiting", type: "ask" }, { HERDR_PANE_ID: "w6:p1" })).toEqual([]);
+		expect(argv).toEqual([]);
+	});
+
+	it("skips the session-title spawn for done, request, and none", () => {
 		const { argv } = mockSpawn();
 		const env = { HERDR_ENV: "1", HERDR_PANE_ID: "w6:p1" };
 
-		send({ title: "session", body: "Complete", type: "completion" }, env);
-		send({ title: "session", body: "Stopped with error", type: "error" }, env);
-		send({ title: "session", body: "Reminder", type: "info" }, env);
+		expect(send({ title: "session", body: "Complete", type: "completion" }, env)).toEqual([]);
+		expect(send({ title: "session", body: "Stopped with error", type: "error" }, env)).toEqual([]);
+		expect(send({ title: "session", body: "Reminder", type: "info" }, env)).toEqual([]);
 
-		const sounds = argv.map(cmd => cmd[cmd.indexOf("--sound") + 1]);
-		expect(sounds).toEqual(["done", "request", "none"]);
+		expect(argv).toEqual([]);
 	});
 
-	it("never hands Herdr a title it would read as a help request", () => {
+	it("never hands a Herdr pane a title it would read as a help request", () => {
 		const { argv } = mockSpawn();
 		const env = { HERDR_ENV: "1", HERDR_PANE_ID: "w6:p1" };
 
 		send({ title: "--help", body: "Complete", type: "completion" }, env);
 		send({ title: "-x session", body: "Complete", type: "completion" }, env);
 
-		expect(argv.map(cmd => cmd[3])).toEqual(["omp", "-x session"]);
+		expect(argv).toEqual([]);
+	});
+
+	it("keeps the OSC fallback when the Herdr pane id is absent", () => {
+		const { argv } = mockSpawn();
+		expect(send("no pane", { HERDR_ENV: "1" })).toEqual(["\x1b]99;;no pane\x1b\\"]);
+		expect(argv).toEqual([]);
+	});
+
+	it("routes to the Herdr pane, not the cmux surface it was launched inside", () => {
+		const { argv } = mockSpawn();
+		const env = {
+			HERDR_ENV: "1",
+			HERDR_PANE_ID: "w6:p1",
+			CMUX_SURFACE_ID: CMUX_SURFACE,
+			CMUX_SOCKET_PATH: "/tmp/cmux.sock",
+		};
+		expect(send({ title: "session", body: "Waiting", type: "ask" }, env)).toEqual([]);
+		expect(argv).toEqual([]);
+	});
+
+	it("claims a Bell-protocol notification without ringing BEL or a D-Bus toast", () => {
+		const { argv } = mockSpawn();
+		vi.spyOn(desktopNotify, "shouldDeliverDesktopNotification").mockReturnValue(true);
+		const dbus = vi.spyOn(desktopNotify, "sendDesktopNotification").mockImplementation(() => {});
+
+		expect(send("Complete", { HERDR_ENV: "1", HERDR_PANE_ID: "w6:p1" }, "bell")).toEqual([]);
+
+		expect(argv).toEqual([]);
+		expect(dbus).not.toHaveBeenCalled();
 	});
 
 	// Delivery tries the innermost pane notifier, then the containing surface,
 	// then in-band rewrites (tmux before Zellij), then the terminal fallback.
 	it.each([
 		["an incomplete Herdr session over cmux", { HERDR_ENV: "1", CMUX_SURFACE_ID: CMUX_SURFACE }, "cmux", []],
-		["a Herdr pane over cmux", { HERDR_PANE_ID: "w6:p1", CMUX_SURFACE_ID: CMUX_SURFACE }, "herdr", []],
-		["a Herdr pane over tmux", { HERDR_PANE_ID: "w6:p1", TMUX }, "herdr", []],
+		["a Herdr pane over cmux", { HERDR_PANE_ID: "w6:p1", CMUX_SURFACE_ID: CMUX_SURFACE }, undefined, []],
+		["a Herdr pane over tmux", { HERDR_PANE_ID: "w6:p1", TMUX }, undefined, []],
 		["a cmux surface over tmux", { CMUX_SURFACE_ID: CMUX_SURFACE, TMUX }, "cmux", []],
 		["a cmux surface over Zellij", { CMUX_SURFACE_ID: CMUX_SURFACE, ZELLIJ: "0" }, "cmux", []],
 		[
@@ -219,16 +261,21 @@ describe("multiplexer notification routing", () => {
 		expect(argv).toEqual([]);
 	});
 
-	it.each([{ HERDR_PANE_ID: "w6:p1" }, { CMUX_SURFACE_ID: CMUX_SURFACE }])(
-		"falls back to OSC if the selected CLI cannot spawn (%j)",
-		env => {
-			const spawn = vi.spyOn(Bun, "spawn").mockImplementation(() => {
-				throw new Error("ENOENT");
-			});
-			expect(send("ping", env)).toEqual(["\x1b]99;;ping\x1b\\"]);
-			expect(spawn).toHaveBeenCalledTimes(1);
-		},
-	);
+	it("falls back to OSC if the cmux CLI cannot spawn", () => {
+		const spawn = vi.spyOn(Bun, "spawn").mockImplementation(() => {
+			throw new Error("ENOENT");
+		});
+		expect(send("ping", { CMUX_SURFACE_ID: CMUX_SURFACE })).toEqual(["\x1b]99;;ping\x1b\\"]);
+		expect(spawn).toHaveBeenCalledTimes(1);
+	});
+
+	it("claims Herdr delivery without needing the herdr binary", () => {
+		const spawn = vi.spyOn(Bun, "spawn").mockImplementation(() => {
+			throw new Error("spawn herdr ENOENT");
+		});
+		expect(send("no binary", { HERDR_ENV: "1", HERDR_PANE_ID: "w6:p1" })).toEqual([]);
+		expect(spawn).not.toHaveBeenCalled();
+	});
 
 	it("under tmux, Bell-protocol notifications stay a plain BEL (no DCS wrap)", () => {
 		expect(send("ping", { TMUX }, "bell")).toEqual(["\x07"]);

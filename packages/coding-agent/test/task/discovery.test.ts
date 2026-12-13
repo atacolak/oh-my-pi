@@ -10,6 +10,7 @@ import {
 	clearOmpExtensionCliRoots,
 	injectOmpExtensionCliRoots,
 } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
+import type { SkillLoadPolicy } from "@oh-my-pi/pi-coding-agent/extensibility/skill-load-policy";
 import * as agentParser from "@oh-my-pi/pi-coding-agent/task/agents";
 import { discoverAgents } from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { createAgentFileCache } from "@oh-my-pi/pi-coding-agent/task/discovery-cache";
@@ -225,7 +226,7 @@ describe("discoverAgents", () => {
 	// An extension package keeps the OMP dialect, but Claude Code's `skills` preloads skills rather than limiting them,
 	// so a package whose manifest declares the Claude format drops it as a Claude plugin root does.
 	test.each([
-		{ manifest: "none", expectedSkills: ["alpha", "review-*"] },
+		{ manifest: "none", expectedSkills: { eager: [], discoverable: ["alpha", "review-*"] } as SkillLoadPolicy },
 		{ manifest: "claude", expectedSkills: undefined },
 	] as const)("an extension package's agent keeps `skills` unless its manifest is Claude's ($manifest)", async row => {
 		const ext = path.join(tempHome, "skills-ext");
@@ -242,7 +243,7 @@ describe("discoverAgents", () => {
 		const { agents } = await discoverAgents(projectDir, tempHome);
 		const found = agents.find(agent => agent.name === "ext-probe");
 		if (!found) throw new Error("Expected extension package agent");
-		expect(found.skills).toEqual(row.expectedSkills && [...row.expectedSkills]);
+		expect(found.skills).toEqual(row.expectedSkills);
 	});
 
 	test("explicit-only CLI roots expose only explicitly named package agents", async () => {
@@ -288,7 +289,8 @@ describe("discoverAgents", () => {
 	// omp-installed marketplace plugins use their manifest dialect, not the install origin (#12028, #12031).
 	// Claude Code's `skills` preloads skills rather than limiting them, so only the Claude dialect drops it.
 	const requestedTools = "Read, WebFetch, TodoWrite, AskUserQuestion, MultiEdit, Agent";
-	const skillsAllowlist = ["alpha", "review-*"];
+	const skillsPatterns = ["alpha", "review-*"];
+	const skillsAllowlist: SkillLoadPolicy = { eager: [], discoverable: skillsPatterns };
 	test.each([
 		{ manifest: "none", expectedModel: ["@advisor", "@smol"], expectedSkills: skillsAllowlist },
 		{ manifest: "both", expectedModel: ["@advisor", "@smol"], expectedSkills: skillsAllowlist },
@@ -312,7 +314,7 @@ describe("discoverAgents", () => {
 			manifest: row.manifest,
 			model: row.manifest === "claude" ? "sonnet" : '["@advisor", "@smol"]',
 			tools: "expectedTools" in row ? requestedTools : undefined,
-			skills: skillsAllowlist.join(", "),
+			skills: skillsPatterns.join(", "),
 		});
 		const { agents } = await discoverAgents(projectDir, tempHome);
 		const found = agents.find(agent => agent.name === "probe");

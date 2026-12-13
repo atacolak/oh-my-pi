@@ -18,6 +18,7 @@ import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { CompactionMethod } from "./compaction";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { SkillLoadPolicy } from "../extensibility/skill-load-policy";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
 
@@ -113,6 +114,8 @@ export interface SessionHeader {
 	previousSessionFiles?: string[];
 	/** Local-only provider prompt-cache identity inherited by exact-route full forks; omitted from shares and HTML. */
 	providerPromptCacheKey?: string;
+	/** Resolved root `--agent` name for this session, if launched from a definition. */
+	rootAgent?: string;
 	/** Local-only Task candidate, gated by the actual request model's cache policy; omitted from shares and HTML. */
 	taskPromptCacheKey?: string;
 	/**
@@ -187,6 +190,8 @@ export interface NewSessionOptions {
 	drop?: boolean;
 	/** Additional workspace directories to seed on the new session. */
 	additionalDirectories?: string[];
+	/** Resolved root `--agent` name to seed on the new session header. */
+	rootAgent?: string;
 	/** Directory for the new session file (and later `/new` sessions); defaults to the current session directory. */
 	sessionDir?: string;
 	/**
@@ -491,6 +496,10 @@ export interface PersistedSessionInit {
 	spawns?: string;
 	/** The agent's `readSummarize` setting (`false` = read summarization disabled); absent uses the session default. */
 	readSummarize?: boolean;
+	/** The agent's `modelFallback` setting (`false` = the spawn never fell back to another model); absent inherits `retry.modelFallback`. */
+	modelFallback?: boolean;
+	/** Skill visibility at spawn; cold revival must not rediscover a wider catalog. */
+	skillLoadPolicy?: SkillLoadPolicy;
 	/** The agent's `memory` setting (`false` = memory backend and autolearn off); absent uses the session default. */
 	memory?: boolean;
 	/**

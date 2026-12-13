@@ -24,6 +24,17 @@ it("filters agent descriptions to the allowed spawn list", async () => {
 	expect(tool.description).not.toContain("- `oracle`:");
 });
 
+
+it("omits hidden agents from the model-facing task roster", async () => {
+	mockDiscovery([
+		{ ...testAgent("fact-finder"), description: "Find facts." },
+		{ ...testAgent("runtime-integrator"), description: "Integrate runtime.", hide: true },
+	]);
+	const tool = await TaskTool.create(taskSession(settings));
+	expect(tool.description).toContain("- `fact-finder`: Find facts.");
+	expect(tool.description).not.toContain("runtime-integrator");
+});
+
 it.each([
 	{ disabled: undefined, spawns: "*", expected: true },
 	{ disabled: ["scout"], spawns: "*", expected: false },

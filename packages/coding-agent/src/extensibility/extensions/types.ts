@@ -109,12 +109,14 @@ import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { AsyncJobManagerApi } from "../../async/job-manager";
+import type { SkillLoadPolicy } from "../skill-load-policy";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { ExtensionAgentAccess } from "./agent-run";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
 import type { CompactMode } from "../../session/compaction";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type { AutomationAuthorPolicy } from "../../task/types";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
 import type { ApprovalMode } from "../../tools/approval";
@@ -1088,6 +1090,8 @@ export interface ExtensionContext {
 	isProjectTrusted(): boolean;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string[];
+	/** Resolved startup skill policy, independent of later profile edits; absent on older hosts. */
+	getSkillLoadPolicy?(): SkillLoadPolicy | undefined;
 	/**
 	 * The session's skills, read-only and live: reflects reloads and re-pointing. Skills hidden from
 	 * the listing (frontmatter `hide`, `skills.manualSkills`, {@link hideSkill}) are included.
@@ -1210,6 +1214,10 @@ export interface ExtensionContext {
 	 * by default -- it does not narrow or widen OMP's own security model.
 	 */
 	isProjectTrusted(): boolean;
+	/** Resolved root `--agent` name, if this session launched from a definition. */
+	rootAgentName?: string;
+	/** Effective durable authoring grant from the resolved root AgentDefinition. */
+	automationAuthor?: AutomationAuthorPolicy;
 }
 
 /**

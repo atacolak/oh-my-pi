@@ -32,6 +32,7 @@ import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
 import type { ThinkingLevelCeiling } from "../thinking/levels";
 import type { SkillsSettings } from "../extensibility/settings";
+import type { SkillLoadPolicy } from "../extensibility/skill-load-policy";
 import type { CursorMcpResourceAdapter } from "../cursor";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { EvalPreludeDefinition } from "../eval/preludes";
@@ -298,6 +299,7 @@ export interface AgentSessionConfig {
 	evalToolSession?: ToolSession;
 	/** Loaded skills already discovered by the SDK. */
 	skills?: Skill[];
+	skillLoadPolicy?: SkillLoadPolicy;
 	/**
 	 * On warm revival, restore live hides and hold the committed prompt's hides until the first primary call.
 	 * Undefined means both sets start empty with no held visibility; a warm revival passes an empty snapshot instead.

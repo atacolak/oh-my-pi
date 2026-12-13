@@ -2657,8 +2657,10 @@ export class SessionManager {
 			forkTrigger: options?.parentSession === undefined ? undefined : (options.forkTrigger ?? "linked"),
 			...origin,
 			providerPromptCacheKey: options?.providerPromptCacheKey,
+			rootAgent: options?.rootAgent,
 			taskPromptCacheKey: options?.taskPromptCacheKey,
 		};
+
 		const workspace = normalizeSessionWorkspace({
 			cwd: this.#cwd,
 			directories: options?.additionalDirectories ?? [],
@@ -3359,9 +3361,11 @@ export class SessionManager {
 			forkTrigger: "fork",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			taskPromptCacheKey: this.#header.taskPromptCacheKey,
+			rootAgent: this.#header.rootAgent,
 			inheritedThroughEntryId: inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries),
 			forkBaseline: subagentTree && this.#forkBaseline(subagentTree),
 		};
+
 		this.#sessionName = this.#header.title;
 		this.#titleSource = this.#header.titleSource;
 		this.#titleUpdatedAt = timestamp;
@@ -5085,6 +5089,15 @@ export class SessionManager {
 		return this.#header;
 	}
 
+	async setRootAgent(name: string): Promise<void> {
+		if (!this.#header) return;
+		const trimmed = name.trim();
+		if (!trimmed || this.#header.rootAgent === trimmed) return;
+		this.#header.rootAgent = trimmed;
+		this.#rewriteRequired = true;
+		await this.#rewriteAtomically();
+	}
+
 	static getInheritedProviderPromptCacheKey(header: SessionHeader | undefined): string | undefined {
 		return header?.taskPromptCacheKey !== undefined ? undefined : (header?.providerPromptCacheKey ?? header?.id);
 	}
@@ -5298,6 +5311,7 @@ export class SessionManager {
 			// discarded on partial sessions (see the catalog rules README).
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
+			rootAgent: this.#header?.rootAgent,
 			inheritedThroughEntryId: inheritedMarkerWithin(
 				entriesToKeep,
 				this.#entries,
@@ -5929,6 +5943,7 @@ export function hasConversationalHistory(entries: readonly FileEntry[]): boolean
 }
 
 /**
+/**
  * Latest persisted `session_init` contract among already-loaded entries, or
  * null when the transcript carries none.
  */
@@ -5955,6 +5970,8 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			restrictToolNames: entry.restrictToolNames,
 			mcpServers: entry.mcpServers,
 			readSummarize: entry.readSummarize,
+			modelFallback: entry.modelFallback,
+			skillLoadPolicy: entry.skillLoadPolicy,
 			memory: entry.memory,
 			skills: entry.skills,
 			hiddenSkills: entry.hiddenSkills,

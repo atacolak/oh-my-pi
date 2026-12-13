@@ -838,6 +838,7 @@ function buildExecutorOptions(
 		contextFiles: session.contextFiles,
 		noContextFiles: session.noContextFiles,
 		skills,
+		skillLoadPolicy: policy.agent.skills,
 		autoloadSkills,
 		workspaceTree: session.workspaceTree,
 		promptTemplates: session.promptTemplates,

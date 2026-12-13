@@ -120,6 +120,7 @@ describe("AgentSession advisor context maintenance", () => {
 		advisorMock: MockModel,
 		overrides: Record<string, unknown>,
 		primaryMock = createMockModel({ provider: "anthropic", responses: [{ content: ["primary complete"] }] }),
+		sessionOptions?: { disableModelFallback?: boolean },
 	) {
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		const settings = Settings.isolated({
@@ -140,6 +141,7 @@ describe("AgentSession advisor context maintenance", () => {
 			settings,
 			modelRegistry,
 			advisorStreamFn: advisorMock.stream,
+			...(sessionOptions?.disableModelFallback ? { disableModelFallback: true } : {}),
 		});
 		expect(session.setAdvisorEnabled(true)).toBe(true);
 		const advisor = session.getAdvisorAgent();
@@ -920,5 +922,44 @@ describe("AgentSession advisor context maintenance", () => {
 		expect(session.getAdvisorStats().contextTokens).toBeLessThan(ANCHOR_TOKENS);
 		advisor.state.messages.push(usageAnchor(advisorMock, prunedAt + 500));
 		expect(session.getAdvisorStats().contextTokens).toBeGreaterThanOrEqual(ANCHOR_TOKENS);
+	});
+
+	it("keeps the advisor on its own model when the session disables model fallback", async () => {
+		const promotion = {
+			...createMockModel({
+				id: "disabled-promotion-target",
+				provider: "anthropic",
+				contextWindow: CONTEXT_WINDOW + 1,
+			}),
+			toolSchemasInContext: false,
+		};
+		const advisorMock = createMockModel({
+			provider: "anthropic",
+			contextWindow: CONTEXT_WINDOW,
+			responses: [{ content: ["advisor reviewed current update"] }],
+		});
+		Object.assign(advisorMock, { contextPromotionTarget: key(promotion) });
+		const opened = openSession(
+			advisorMock,
+			{ "contextPromotion.enabled": true, modelRoles: { advisor: "anthropic/claude-sonnet-4-5" } },
+			undefined,
+			{ disableModelFallback: true },
+		);
+		opened.advisor.setModel(advisorMock);
+		const { advisor, modelRegistry, settings } = opened;
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([advisor.state.model, promotion]);
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
+		const seed: AgentMessage = { role: "user", content: "stored advisor message", timestamp: 1 };
+		advisor.state.messages.push(seed);
+		const storedTokens = advisor.tokenizer.countMessage(seed, { excludeEncryptedReasoning: true });
+		const schemaTokens = estimateToolSchemaTokens(advisor.state.tools, advisor.tokenizer);
+		const threshold =
+			storedTokens + advisor.tokenizer.countTokens(advisor.state.systemPrompt) + Math.floor(schemaTokens / 2);
+		cfgCompactionThresholdTokens.set(settings, threshold);
+
+		await session.prompt("update without promotion");
+
+		expect(advisor.state.model.id).toBe(advisorMock.id);
+		expect(advisorMock.calls).toHaveLength(1);
 	});
 });

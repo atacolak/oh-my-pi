@@ -1,3 +1,15 @@
+> [!NOTE]
+> ## `cap/agent-flag` — root agent launch capability
+>
+> Root sessions can launch directly from discovered agent definitions through `--agent`.
+>
+> - **Daily composition:** [`runtime`](https://github.com/atacolak/oh-my-pi/tree/runtime)
+> - **Upstream PR(s):** Status: fork-local
+> - **Role discovery:** `--agent-cwd` selects the agent-definition project without changing `--cwd`
+> - **Hidden roles:** `hide: true` keeps explicit automation identities out of ambient task rosters
+> - **Resume:** session header `rootAgent` restores `--agent` on continue/fork; an explicit `--agent` switches the profile and records it, missing privileged roles fail closed
+> - **upstream base:** [omp 19.6.0 (`f8e5b80a`)](https://github.com/can1357/oh-my-pi/tree/f8e5b80af1229795be26731e0904864a0090f3de)
+>
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
 </p>

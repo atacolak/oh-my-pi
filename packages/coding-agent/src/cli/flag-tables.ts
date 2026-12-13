@@ -56,6 +56,10 @@ const STRING_FIELDS = {
 	"--append-system-prompt": "appendSystemPrompt",
 	/** Agent definition name that rule `agents` scoping matches against (default `main`). */
 	"--agent-name": "agentName",
+	/** Discovered agent definition this root session launches as. */
+	"--agent": "agent",
+	/** Project root used only for resolving the named root agent. */
+	"--agent-cwd": "agentCwd",
 	"--provider-session-id": "providerSessionId",
 	"--prompt-cache-key": "providerPromptCacheKey",
 	"--session-dir": "sessionDir",

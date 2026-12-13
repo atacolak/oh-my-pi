@@ -202,6 +202,19 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect(appendSessionInit).toHaveBeenCalledWith(expect.objectContaining({ tools: persisted }));
 	});
 
+
+	it("disables client and server fallback for a spawned agent that declares model-fallback: false", async () => {
+		const fields = parseAgentFields({ name: "pinned", description: "desc", modelFallback: false });
+		if (!fields) throw new Error("agent fields did not parse");
+
+		const { result, forwarded } = await spawnWith({ agent: { ...taskAgent, ...fields } });
+
+		expect(result.exitCode).toBe(0);
+		expect(forwarded?.disableModelFallback).toBe(true);
+		expect(forwarded?.disableServerSideFallback).toBe(true);
+		expect(forwarded?.assertDispatchModel).toBeUndefined();
+	});
+
 	it("persists @advisor expanded against the spawning owner's roles so cold revival keeps its model", async () => {
 		const fake = yieldingSession();
 		const appendSessionInit = vi.spyOn(fake.session.sessionManager, "appendSessionInit");

@@ -169,6 +169,7 @@ import {
 } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
+	buildSkillPromptMessage,
 	type LoadSkillsOptions,
 	loadSkillPath,
 	loadSkills as loadSkillsInternal,
@@ -177,7 +178,9 @@ import {
 	setActiveSkills,
 	withExplicitSkills,
 } from "./extensibility/skills";
+import { type SkillLoadPolicy, selectSkills } from "./extensibility/skill-load-policy";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
+import { applyAgentMemoryPolicy } from "./hindsight/agent-memory-policy";
 import type { HindsightSessionStateApi } from "./hindsight/state";
 import { LocalProtocolHandler, type LocalProtocolOptions, outRepliesActive } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
@@ -263,6 +266,7 @@ import {
 	convertToLlm,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	replaceLlmImagesWithText,
+	SKILL_PROMPT_MESSAGE_TYPE,
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
@@ -337,6 +341,7 @@ import { wrapStreamFnWithProviderConcurrency } from "./task/provider-concurrency
 import { sessionDelegationBias } from "./task/prompt-policy";
 import { spawnRootSessionId } from "./task/root-session";
 import { isScoutSpawnable } from "./task/spawn-policy";
+import type { AgentMemoryPolicy, AutomationAuthorPolicy } from "./task/types";
 import { isMainThread } from "./thread/identity";
 import type { StructuredSubagentSchemaMode } from "./task/task-details";
 import {
@@ -682,6 +687,10 @@ export interface CreateAgentSessionOptions {
 	agentDir?: string;
 	/** Spawns to allow. Default: "*" */
 	spawns?: string;
+	/** Skill names to inject as hidden autoload prompts before the first turn. */
+	autoloadSkills?: string[];
+	/** Profile visibility retained across catalog refresh and skill URI rediscovery. */
+	skillLoadPolicy?: SkillLoadPolicy;
 	/** User-authorized model agents inherited from the parent session for nested delegation. */
 	inheritedSessionAgents?: readonly AgentDefinition[];
 	/** User-authorized secrets inherited by a child, never loaded from unrelated sessions. */
@@ -746,6 +755,8 @@ export interface CreateAgentSessionOptions {
 	/** Raw model pattern(s) (e.g. from --model CLI flag) to resolve after extensions load.
 	 * Used when model lookup is deferred because extension-provided models aren't registered yet. */
 	modelPattern?: string | string[];
+	/** Refuse unresolved modelPattern after extension registration and discovery instead of returning a model-less session. */
+	requireModelPattern?: boolean;
 	/**
 	 * Parent model selector a subagent falls back to when its deferred patterns
 	 * resolve to no model, or to one without credentials.
@@ -1051,6 +1062,15 @@ export interface CreateAgentSessionOptions {
 	agentId?: string;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
 	agentDisplayName?: string;
+	/** Resolved root `--agent` name. Distinct from IRC display name. */
+	rootAgentName?: string;
+	/** Effective durable authoring grant from the resolved root AgentDefinition. */
+	automationAuthor?: AutomationAuthorPolicy;
+	/**
+	 * Root agent `memory` policy. Applied to session settings when this is a root
+	 * session (`taskDepth === 0`, no parent task); `HINDSIGHT_AUTO_*` wins over it.
+	 */
+	agentMemory?: AgentMemoryPolicy;
 	/**
 	 * Agent definition name used to evaluate rule `agents` scoping. Defaults to
 	 * "main" for a top-level session / "sub" for a subagent.
@@ -1475,6 +1495,8 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 	return {
 		sessionManager: ctx.sessionManager,
 		modelRegistry: ctx.modelRegistry,
+		rootAgentName: ctx.rootAgentName,
+		automationAuthor: ctx.automationAuthor,
 		model: ctx.model,
 		isIdle: ctx.isIdle,
 		hasQueuedMessages: ctx.hasPendingMessages,
@@ -2084,6 +2106,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const settings = await (options.settings ??
 		options.settingsManager ??
 		logger.time("settings", Settings.init, { cwd, agentDir }));
+	if (!options.parentTaskPrefix && !options.taskDepth) {
+		applyAgentMemoryPolicy(settings, options.agentMemory);
+	}
 	// Discovery provider toggles and process-wide setting effects (theme, request limits, …)
 	// follow the newest holder: each top-level session holds both on its settings until disposed,
 	// then hands them back to the previous holder. Subagents and helper sessions never take them,
@@ -2723,8 +2748,20 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const explicitSkills = explicitLoads.flatMap(load => load.skills);
 	if (explicitLoads.length > 0) {
 		skillWarnings = [...skillWarnings, ...explicitLoads.flatMap(load => load.warnings)];
-		skills = withExplicitSkills(skills, explicitSkills);
 	}
+	const eagerSkills = [...new Set([...(options.autoloadSkills ?? []), ...(options.skillLoadPolicy?.eager ?? [])])];
+	const skillLoadPolicy: SkillLoadPolicy | undefined = options.skillLoadPolicy
+		? {
+				eager: eagerSkills,
+				...(options.skillLoadPolicy.discoverable !== undefined
+					? { discoverable: [...options.skillLoadPolicy.discoverable] }
+					: {}),
+			}
+		: undefined;
+	skills = withExplicitSkills(
+		options.skills === undefined ? selectSkills(skills, skillLoadPolicy) : skills,
+		explicitSkills,
+	);
 
 	// Bucket discovered rules in one pass now that session history (for restored TTSR state) is ready.
 	const discovered = await (async () => {
@@ -2869,6 +2906,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		agentRegistry.unregister(resolvedAgentId, ref);
 	};
 	const evalKernelOwnerId = `agent-session:${Snowflake.next()}`;
+
+	/** Manager created during startup; ownership transfers only once AgentSession exists. */
+	let ownedMcpManager: MCPManager | undefined;
 
 	try {
 		const getActiveModelString = (): string | undefined => {
@@ -3265,8 +3305,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// A subagent worker thread never connects MCP servers itself: it reuses the main thread's manager.
 		if (enableMCP && !mcpManager && !isMainThread()) mcpManager = MCPManager.instance();
 		if (mcpManager) mcpManager = scopeMCPManager(mcpManager, mcpServers);
-		/** Manager this session created by running discovery (it owns its callbacks); unset when reused. */
-		let ownedMcpManager: MCPManager | undefined;
 		toolSession.mcpManager = mcpManager;
 		toolSession.mcpToolScope = options.mcpToolScope;
 		toolSession.mcpServers = mcpServers;
@@ -3813,7 +3851,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				const usageReservePolicy = cfgRetryUsageReservePolicy.get(settings);
-				const modelFallbackEnabled = cfgRetryModelFallback.get(settings);
+				const modelFallbackEnabled = cfgRetryModelFallback.get(settings) && !options.disableModelFallback;
 				if (
 					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageFallbackTriggered)) ||
 						usageReservePolicy === "fail-closed") &&
@@ -3964,6 +4002,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const hint =
 					deferredModelPatterns.length === 1 ? providerModelHint(deferredModelPatterns[0], allEnabledModels) : "";
 				modelFallbackMessage = `Model ${requested} not found${hint ? `.${hint}` : ""}`;
+				if (options.requireModelPattern) {
+					throw new Error(
+						`Configured model${options.agentName ? ` for agent "${options.agentName}"` : ""} is unavailable after extension registration and model discovery: ${deferredModelPatterns.join(", ")}. Check the configured agent model or role; no turn was started.`,
+					);
+				}
 				// A subagent whose own patterns match nothing runs on its parent's model
 				// rather than starting with none; the message names the substitution.
 				const parentFallback = options.modelPatternParentFallback
@@ -4254,6 +4297,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				...(options.parentAgentId ? { parentId: options.parentAgentId } : {}),
 			}),
 			createAnnotationsAPI,
+			options.rootAgentName,
+			options.automationAuthor,
+			() => ({
+				eager: [...eagerSkills],
+				...(skillLoadPolicy?.discoverable !== undefined ? { discoverable: [...skillLoadPolicy.discoverable] } : {}),
+			}),
 		);
 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
 		const trackUserWait: UserWaitTracker = dialog => (hasSession ? session.waitForUser(dialog) : dialog());
@@ -4317,6 +4366,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			settings,
 			localProtocolOptions,
+			rootAgentName: options.rootAgentName,
+			automationAuthor: options.automationAuthor,
 			autoApprove: options.autoApprove ?? false,
 			toolSecrets: toolSecretBoundary(),
 			spotlightShape,
@@ -6007,6 +6058,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			evalToolSession: toolSession,
 			customCommands: customCommandsResult.commands,
 			skills,
+			skillLoadPolicy,
 			initialSkillVisibility: options.initialSkillVisibility,
 			explicitSkills,
 			mcpNamespaces,
@@ -6087,7 +6139,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setMcpServerInstructionsSource: source => {
 				hostMcpServerInstructions = source;
 			},
-			disconnectOwnedMcpManager: ownedMcpManager ? () => ownedMcpManager.disconnectAll() : undefined,
+			disconnectOwnedMcpManager: owningMcpManager ? () => owningMcpManager.disconnectAll() : undefined,
 			reloadOwnedMcpServers,
 			ttsrManager,
 			secrets,
@@ -7020,6 +7072,39 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 		}
 
+		if (eagerSkills.length && skills.length > 0) {
+			for (const name of eagerSkills) {
+				if (
+					hasExistingSession &&
+					session.messages.some(
+						entry =>
+							entry.role === "custom" &&
+							entry.customType === SKILL_PROMPT_MESSAGE_TYPE &&
+							entry.details !== null &&
+							typeof entry.details === "object" &&
+							"name" in entry.details &&
+							entry.details.name === name,
+					)
+				)
+					continue;
+				const skill = skills.find(entry => entry.name === name);
+				if (!skill) {
+					logger.warn("Autoload skill not found", { name });
+					continue;
+				}
+				const { message } = await buildSkillPromptMessage(skill, { args: "" }, "autoload");
+				await session.sendCustomMessage(
+					{
+						customType: SKILL_PROMPT_MESSAGE_TYPE,
+						content: message,
+						display: false,
+						details: { name: skill.name, path: skill.filePath },
+					},
+					{ triggerTurn: false },
+				);
+			}
+		}
+
 		if (ownedMcpManager && !deferMCPDiscoveryForUI) {
 			const currentMcpManagerTools = ownedMcpManager.getTools();
 			let sameMcpManagerTools = currentMcpManagerTools.length === initialMcpManagerTools.length;
@@ -7096,6 +7181,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				await session.dispose();
 				if (hasRegistered) unregisterUnlessParked();
 			} else {
+				await ownedMcpManager?.disconnectAll();
 				if (hasRegistered) unregisterUnlessParked();
 				if (asyncJobManager) {
 					if (AsyncJobManager.instance() === asyncJobManager) {

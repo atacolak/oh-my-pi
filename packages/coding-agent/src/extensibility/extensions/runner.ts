@@ -41,6 +41,7 @@ import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
+import type { AutomationAuthorPolicy } from "../../task/types";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
 import { ApprovalBroker } from "../../tools/approval";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
@@ -962,6 +963,9 @@ export class ExtensionRunner {
 		private readonly agent: ExtensionAgentIdentity = TOP_LEVEL_AGENT,
 		/** Builds `ctx.annotations`; supplied by the host that wires the bundled `/annotate` command. */
 		createAnnotations?: ExtensionAnnotationsFactory,
+		private readonly rootAgentName?: string,
+		private readonly automationAuthor?: AutomationAuthorPolicy,
+		private readonly getSkillLoadPolicy?: ExtensionContext["getSkillLoadPolicy"],
 	) {
 		this.#uiContext = noOpUIContext;
 		this.#getMemoryFn = getMemory;
@@ -2209,6 +2213,7 @@ export class ExtensionRunner {
 				return agent.kind === "sub" ? undefined : getSessionModes();
 			},
 			getSystemPrompt: () => this.#getSystemPromptFn(),
+			getSkillLoadPolicy: () => this.getSkillLoadPolicy?.(),
 			// Live: the session's list after a reload or re-point.
 			get skills() {
 				return getSkills();
@@ -2264,6 +2269,8 @@ export class ExtensionRunner {
 							)
 					: undefined,
 			localProtocolOptions: this.localProtocolOptions,
+			rootAgentName: this.rootAgentName,
+			automationAuthor: this.automationAuthor,
 			memory: this.#getMemoryFn?.(),
 			// A getter, not a value: `createHandlerContext` scopes a handler via `Object.create(ctx)`, and
 			// `this` here is that receiver, so the overlay mounts through the handler's timeout-aware `ui`.

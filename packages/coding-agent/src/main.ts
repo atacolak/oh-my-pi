@@ -37,6 +37,7 @@ import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-fla
 import { isSessionPathArg } from "./cli/flag-tables";
 import type * as FileProcessor from "./cli/file-processor";
 import { buildInitialMessage } from "./cli/initial-message";
+import { resolveLaunchAgent, rootAgentModelSelector, rootAgentToolNames } from "./cli/launch-agent";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
 import { formatKeyHint } from "./ui/keys/hints";
 import type { SessionPickerOptions } from "./modes/view-model/apps/session-picker";
@@ -57,6 +58,7 @@ import {
 	expandRoleAlias,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	resolveAgentAdvisorSelection,
 	modelSelectorProviderHint,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
@@ -146,6 +148,7 @@ import {
 	loadSystemPromptTemplateFile,
 	resolvePromptInput,
 } from "./system-prompt";
+import type { AgentDefinition } from "./task/types";
 import type { RestoreOutcome } from "./task/restore";
 import { createTelemetryExportConfig, initTelemetryExport, isTelemetryExportEnabled } from "./telemetry-export";
 import { cfgTelemetryOtlpExportEnabled } from "./telemetry-settings";
@@ -164,12 +167,13 @@ import { CliUsageError } from "./cli/usage-error";
 import type * as GcAutoCompress from "./cli/gc-auto-compress";
 import { cfgGcAutoCompress } from "./cli/gc-settings";
 import { cfgGoalEnabled } from "./goals/settings";
+import { applyAgentMemoryPolicy } from "./hindsight/agent-memory-policy";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
 
 import { cfgAdvisorEnabled } from "./advisor/settings";
 import { syncRelayInstallsOnStartup } from "./tools/browser/relay/installs";
 import { claimTerminal } from "./tools/browser/terminal-owner";
-import { cfgAsyncPrintWake, cfgLaunchPersist, cfgToolsApprovalMode } from "./tools/settings";
+import { cfgAsyncPrintWake, cfgLaunchPersist, cfgReadSummarizeEnabled, cfgToolsApprovalMode } from "./tools/settings";
 import {
 	cfgAutocompleteMaxVisible,
 	cfgAutoResume,
@@ -210,7 +214,8 @@ import {
 	cfgSessionWorktreeScope,
 } from "./session/settings";
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder, cfgModelRoles } from "./config/model-settings";
-import { cfgTaskAgentIdleTtlMs, cfgTaskMaxRecursionDepth } from "./task/settings";
+import { cfgTaskAgentAdvisor, cfgTaskAgentIdleTtlMs } from "./task/settings";
+import { cfgTaskMaxRecursionDepth } from "./task/settings";
 import { canSpawnAtDepth } from "./task/types";
 import { cfgSkillsIncludeSkills } from "./extensibility/settings";
 import { cfgWorkspaceAdditionalDirectories } from "./session/context-settings";
@@ -1598,6 +1603,7 @@ export async function buildSessionOptions(
 		const forkCacheShapeChanged =
 			(scopedModels.length > 0 && !restoringSession) ||
 			parsed.model !== undefined ||
+			parsed.agent !== undefined ||
 			parsed.thinking !== undefined ||
 			parsed.systemPrompt !== undefined ||
 			parsed.systemPromptTemplate !== undefined ||
@@ -1611,6 +1617,29 @@ export async function buildSessionOptions(
 		}
 	}
 
+	const persistedRootAgent = restoringSession ? sessionManager?.getHeader()?.rootAgent : undefined;
+	// An explicit `--agent` on a resume is a deliberate profile switch, not a mistake: it
+	// is how an actor's `<agent>.md` is changed across a recycle. The new profile is
+	// recorded on the session below, so the following resume mounts the same one. Omitting
+	// `--agent` still resumes the persisted profile.
+	const switchedAgent = Boolean(parsed.agent && parsed.agent !== persistedRootAgent);
+	const launchAgentName = parsed.agent ?? persistedRootAgent;
+	let launchAgent: AgentDefinition | undefined;
+	try {
+		launchAgent = await resolveLaunchAgent(launchAgentName, parsed.agentCwd ?? options.cwd);
+	} catch (error) {
+		if (persistedRootAgent && !parsed.agent) {
+			throw new CliUsageError(`Persisted root agent "${persistedRootAgent}" is missing and cannot be restored.`);
+		}
+		throw error;
+	}
+	if (persistedRootAgent && !launchAgent) {
+		throw new CliUsageError(`Persisted root agent "${persistedRootAgent}" is missing and cannot be restored.`);
+	}
+
+	if (launchAgent && (!restoringSession || switchedAgent)) {
+		await sessionManager?.setRootAgent(launchAgent.name);
+	}
 	const modelMatchPreferences = getModelMatchPreferences(activeSettings);
 	const disabledProviders = disabledProviderIds(activeSettings);
 	// `--model` rewrites the `default` role below; explicit prewalk role targets resolve against the original.
@@ -1676,6 +1705,31 @@ export async function buildSessionOptions(
 				),
 			});
 			if (!parsed.thinking && resolved.thinkingLevel) options.thinkingLevel = resolved.thinkingLevel;
+		}
+	} else if (launchAgent && !restoringSession) {
+		const agentModel = rootAgentModelSelector(launchAgent);
+		if (agentModel) {
+			const resolved = resolveCliModel({
+				cliModel: agentModel,
+				modelRegistry,
+				availableModels: modelRegistry.getAvailable(),
+				settings: activeSettings,
+				preferences: modelMatchPreferences,
+			});
+			if (resolved.warning) warn(resolved.warning);
+			if (resolved.model) {
+				options.model = resolved.model;
+				activeSettings.overrideModelRoles({
+					default: resolved.selector ?? `${resolved.model.provider}/${resolved.model.id}`,
+				});
+				if (!parsed.thinking && resolved.thinkingLevel) {
+					options.thinkingLevel = resolved.thinkingLevel;
+				}
+			} else if (resolved.error && !agentModel.includes(":")) {
+				options.modelPattern = agentModel;
+			} else if (resolved.error) {
+				warn(resolved.error);
+			}
 		}
 	}
 
@@ -1746,12 +1800,75 @@ export async function buildSessionOptions(
 		options.planYolo = { target: resolved.model, thinkingLevel: resolved.thinkingLevel };
 	}
 
-	applyStartupScopedModels(options, parsed, scopedModels, activeSettings, restoringSession);
+	if (parsed.thinking) {
+		options.thinkingLevel = parsed.thinking;
+	} else if (launchAgent?.thinkingLevel && !restoringSession) {
+		options.thinkingLevel = launchAgent.thinkingLevel;
+	}
 
-	applyResolvedSystemPromptInputs(options, resolvedSystemPrompt, resolvedAppendPrompt);
-	if (resolvedSystemPromptTemplate !== undefined) options.systemPromptTemplate = resolvedSystemPromptTemplate;
+	if (parsed.model !== undefined || !launchAgent || restoringSession) {
+		applyStartupScopedModels(options, parsed, scopedModels, activeSettings, restoringSession);
+	}
+
+	// A resumed session restores `model` and `thinkingLevel` from its transcript, which is
+	// why those two keep their `!restoringSession` gates. The persona body, tool list,
+	// skills and spawns are NOT persisted, so gating them here left every `omp --resume
+	// --agent <name>` running the default OMP prompt with the default tool set and no role
+	// at all (`roleMounted: false` in `actor context`). Nothing is restored to conflict
+	// with, so the launch agent mounts exactly as it does on a first run.
+	if (launchAgent && parsed.systemPrompt === undefined && parsed.systemPromptTemplate === undefined) {
+		options.customSystemPrompt = launchAgent.systemPrompt;
+	} else {
+		applyResolvedSystemPromptInputs(options, resolvedSystemPrompt, resolvedAppendPrompt);
+		if (resolvedSystemPromptTemplate !== undefined) {
+			options.systemPromptTemplate = resolvedSystemPromptTemplate;
+		}
+	}
+	if (resolvedAppendPrompt && parsed.systemPrompt === undefined && launchAgent) {
+		options.appendSystemPrompt = resolvedAppendPrompt;
+	}
 	// First-input titling and replan-driven title refresh both read this one field.
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
+
+	if (launchAgent) {
+		options.agentName = launchAgent.name;
+		options.rootAgentName = launchAgent.name;
+		options.agentDisplayName = launchAgent.name;
+		if (launchAgent.automationAuthor) {
+			options.automationAuthor = launchAgent.automationAuthor;
+		}
+		if (launchAgent.memory !== undefined && typeof launchAgent.memory === "object") {
+			options.agentMemory = launchAgent.memory;
+			applyAgentMemoryPolicy(activeSettings, launchAgent.memory);
+		}
+		if (launchAgent.modelFallback === false) {
+			options.disableModelFallback = true;
+			options.disableServerSideFallback = true;
+		}
+		options.autoloadSkills = launchAgent.autoloadSkills;
+		options.skillLoadPolicy = launchAgent.skills;
+		if (launchAgent.spawns !== undefined) {
+			options.spawns = launchAgent.spawns === "*" ? "*" : launchAgent.spawns.join(",");
+		}
+		if (launchAgent.readSummarize === false) {
+			cfgReadSummarizeEnabled.override(activeSettings, false);
+		}
+		if (parsed.advisor === undefined) {
+			const advisorSelection = resolveAgentAdvisorSelection({
+				settingsOverride: cfgTaskAgentAdvisor.get(activeSettings)[launchAgent.name],
+				agentAdvisor: launchAgent.advisor,
+			});
+			if (advisorSelection) {
+				cfgAdvisorEnabled.override(activeSettings, true);
+				if (advisorSelection.model) {
+					activeSettings.overrideModelRoles({
+						...activeSettings.getModelRoles(),
+						advisor: advisorSelection.model,
+					});
+				}
+			}
+		}
+	}
 
 	if (parsed.noTools) {
 		// `--tools` is the whole tool surface (no MCP, extensions, custom tools, memory, auto-learn or
@@ -1761,6 +1878,9 @@ export async function buildSessionOptions(
 		options.disableExtensionDiscovery = true;
 	} else if (parsed.tools) {
 		options.toolNames = parsed.tools;
+	} else if (launchAgent) {
+		const tools = rootAgentToolNames(launchAgent);
+		if (tools) options.toolNames = tools;
 	}
 	if (outputSchema !== undefined) {
 		options.outputSchema = outputSchema;

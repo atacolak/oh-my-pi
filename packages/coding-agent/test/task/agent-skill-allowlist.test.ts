@@ -36,9 +36,9 @@ function agent(name: string, fields: Partial<AgentDefinition> = {}): AgentDefini
 
 const AGENTS = [
 	agent("inherits"),
-	agent("no-skills", { skills: [] }),
-	agent("some-skills", { skills: ["alpha", "review-*"] }),
-	agent("autoloads", { skills: [], autoloadSkills: ["beta"] }),
+	agent("no-skills", { skills: { eager: [], discoverable: [] } }),
+	agent("some-skills", { skills: { eager: [], discoverable: ["alpha", "review-*"] } }),
+	agent("autoloads", { skills: { eager: [], discoverable: [] }, autoloadSkills: ["beta"] }),
 ];
 
 /** A child's first main-loop request: the skills its system prompt lists and the skills whose bodies it carries. */

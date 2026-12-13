@@ -45,6 +45,7 @@ import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/s
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
+import * as mcpModule from "@oh-my-pi/pi-coding-agent/mcp";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -1532,4 +1533,57 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
 		expect(modelKey(cli.model)).toBe("openai/gpt-4o-mini");
 	});
+
+	test("does not silently fallback when explicit modelPattern is unresolved", async () => {
+		const { session, modelFallbackMessage } = await start({ modelPattern: MISSING });
+
+		expect(session.model).toBeUndefined();
+		expect(modelFallbackMessage).toBe(`Model "${MISSING}" not found`);
+	});
+
+	test.each(["owned", "inherited"] as const)(
+		"required-model rejection disconnects only its %s MCP manager",
+		async ownership => {
+			const manager = new mcpModule.MCPManager(tempDir, undefined);
+			vi.spyOn(mcpModule, "discoverAndLoadMCPTools").mockResolvedValue({
+				manager,
+				tools: [],
+				errors: [],
+				connectedServers: ["probe"],
+				exaApiKeys: [],
+			});
+			try {
+				await manager.connectServers(
+					{
+						probe: {
+							type: "stdio",
+							command: process.execPath,
+							args: [path.join(import.meta.dir, "fixtures", "instructions-mcp.ts")],
+						},
+					},
+					{},
+					undefined,
+					5_000,
+				);
+				expect(manager.getConnectionStatus("probe")).toBe("connected");
+				await expect(
+					createAgentSession({
+						...bareSessionOptions(),
+						cwd: tempDir,
+						agentDir: tempDir,
+						sessionManager: SessionManager.inMemory(),
+						modelPattern: MISSING,
+						requireModelPattern: true,
+						enableMCP: true,
+						parentTaskPrefix: "required-model-cleanup",
+						mcpManager: ownership === "inherited" ? manager : undefined,
+					}),
+				).rejects.toThrow(/Configured model.*missing-provider\/missing-model/);
+				expect(manager.getConnectionStatus("probe")).toBe(ownership === "owned" ? "disconnected" : "connected");
+			} finally {
+				await manager.disconnectAll();
+			}
+		},
+		20_000,
+	);
 });

@@ -65,7 +65,8 @@ import { type OverlayLayers, Settings } from "../config/settings";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { PreparedExtension } from "../extensibility/extensions/types";
-import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "../extensibility/skills";
+import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
+import { matchesDiscoverable, type SkillLoadPolicy, selectSkills } from "../extensibility/skill-load-policy";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
@@ -720,6 +721,7 @@ export interface ExecutorOptions {
 	parentTelemetry?: AgentTelemetryConfig;
 	/** Skills to autoload via sendCustomMessage before the first prompt */
 	autoloadSkills?: Skill[];
+	skillLoadPolicy?: SkillLoadPolicy;
 	/**
 	 * Registry id of the spawning agent, recorded as this subagent's parent.
 	 * Forwarded verbatim to the SDK; the executor never derives it (the spawner
@@ -5421,14 +5423,17 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
 }
 
 /**
- * The parent skills the child session gets. Without an agent `skills` allowlist, `options.skills` unchanged; with
+ * The parent skills the child session gets. Without an agent `skills` policy, `options.skills` unchanged; with
  * one, the skills it admits plus each autoloaded skill it excludes, added hidden (`hide`) so the injected body's
  * `skill://` references still resolve.
  */
 function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
 	const { skills, agent, autoloadSkills } = options;
 	if (skills === undefined || agent.skills === undefined) return skills;
-	const allowed = filterSkillsByAllowlist(skills, agent.skills);
+	const selected = selectSkills(skills, agent.skills);
+	const allowed = selected.map(skill =>
+		matchesDiscoverable(agent.skills, skill.name) || skill.hide === true ? skill : { ...skill, hide: true },
+	);
 	const unlisted = (autoloadSkills ?? [])
 		.filter(skill => !allowed.some(kept => kept.name === skill.name))
 		.map(skill => (skill.hide === true ? skill : { ...skill, hide: true }));
@@ -5741,13 +5746,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
 						)
 					: undefined;
-			const {
-				model,
-				thinkingLevel: resolvedThinkingLevel,
-				explicitThinkingLevel,
-				authFallbackUsed,
-				warning: modelResolutionWarning,
-			} = await awaitAbortable(
+			const resolveConfiguredModel = () =>
 				resolveModelOverrideWithAuthFallback(
 					modelPatterns,
 					options.parentActiveModelPattern,
@@ -5755,8 +5754,20 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					settings,
 					id,
 					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
-				),
-			);
+				);
+			let resolution = await awaitAbortable(resolveConfiguredModel());
+			if (!resolution.model && !options.perCallModelGrants && configuredModelPatterns.length > 0) {
+				modelRegistry.refreshInBackground();
+				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
+				resolution = await awaitAbortable(resolveConfiguredModel());
+			}
+			const {
+				model,
+				thinkingLevel: resolvedThinkingLevel,
+				explicitThinkingLevel,
+				authFallbackUsed,
+				warning: modelResolutionWarning,
+			} = resolution;
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -5765,6 +5776,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					`Requested exact model ${JSON.stringify(modelPatterns)} is unavailable. Use an exact provider/model[:level] selector; do not substitute another model.`,
 				);
 			}
+			// Extension factories can register the configured model during SDK startup.
+			// Require resolution there, after registration, before any child turn starts.
+			// A configured agent selector must resolve after extension registration; a per-call
+			// override keeps upstream's deferred resolution and parent-model fallback instead.
+			const deferredModelPatterns =
+				!model && configuredModelPatterns.length > 0 && modelOverride === undefined ? modelPatterns : undefined;
 			if (modelResolutionWarning) {
 				logger.warn("Subagent model resolution warning", {
 					warning: modelResolutionWarning,
@@ -6039,13 +6056,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
 					model,
-					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
+					modelPattern:
+						deferredModelPatterns ?? (model || modelOverride === undefined ? undefined : modelPatterns),
+					requireModelPattern: deferredModelPatterns !== undefined,
 					modelPatternParentFallback:
-						model || modelOverride === undefined ? undefined : options.parentActiveModelPattern,
-					modelPatternFallbackRole:
-						model || modelOverride === undefined ? undefined : subagentRetryFallbackRole(id),
-					modelPatternDefaultFallbackChain:
-						model || modelOverride === undefined ? undefined : inheritedRetryFallbackChain,
+						deferredModelPatterns || (!model && modelOverride !== undefined)
+							? options.parentActiveModelPattern
+							: undefined,
+					modelPatternFallbackRole: deferredModelPatterns ? subagentRetryFallbackRole(id) : undefined,
+					modelPatternDefaultFallbackChain: deferredModelPatterns ? inheritedRetryFallbackChain : undefined,
 					thinkingLevel: effectiveThinkingLevel,
 					...(perCallModelGrants || allowedProvider !== undefined
 						? {
@@ -6055,7 +6074,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 									modelRegistry,
 									effortCeiling: spawnEffortCeiling,
 								}),
-								...(perCallModelGrants ? { disableModelFallback: true } : {}),
+							}
+						: {}),
+					...(perCallModelGrants || allowedProvider !== undefined || agent.modelFallback === false
+						? {
+								disableModelFallback: true,
 								disableServerSideFallback: true,
 							}
 						: {}),
@@ -6074,6 +6097,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					// Subagents never receive AGENTS.md, including from additional workspace roots they rediscover.
 					excludeAgentsMd: true,
 					skills: subagentSkills(options),
+					skillLoadPolicy: options.skillLoadPolicy,
 					promptTemplates: options.promptTemplates,
 					workspaceTree: options.workspaceTree,
 					rules: options.rules,
@@ -6324,7 +6348,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				readOnly: isReadOnlyAgent(agent),
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
-				memory: agent.memory,
+				modelFallback: agent.modelFallback,
+				skillLoadPolicy: options.skillLoadPolicy,
+				memory: typeof agent.memory === "boolean" ? agent.memory : undefined,
 				...narrowedSkillsInit(agent, sessionSpec.options.skills),
 				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
 				compactionThreshold: options.compactionThresholdOverride,
@@ -6376,9 +6402,12 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			unsubscribe = attachDrivingMonitor(monitor, session);
 
 			checkAbort();
-			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>)
-			if (options.autoloadSkills?.length) {
-				for (const skill of options.autoloadSkills) {
+			// Autoload skills via sendCustomMessage (same mechanic as /skill:<name>).
+			// The SDK injects the profile policy's eager names itself; only the rest go here.
+			const sdkEager = new Set(options.skillLoadPolicy?.eager ?? []);
+			const executorAutoloads = (options.autoloadSkills ?? []).filter(skill => !sdkEager.has(skill.name));
+			if (executorAutoloads.length > 0) {
+				for (const skill of executorAutoloads) {
 					const { message, details } = await buildSkillPromptMessage(skill, { args: "" }, "autoload", session);
 					await session.sendCustomMessage(
 						{

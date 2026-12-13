@@ -354,6 +354,66 @@ afterEach(async () => {
 });
 
 describe("persisted subagent revival", () => {
+
+	it("keeps a revived `model-fallback: false` agent off client and server fallbacks", async () => {
+		const pinned = stubCreate();
+		await revivePersisted({ agent: "pinned", modelFallback: false });
+		expect(pinned.options?.disableModelFallback).toBe(true);
+		expect(pinned.options?.disableServerSideFallback).toBe(true);
+
+		const inheriting = stubCreate();
+		await revivePersisted({ agent: "pinned" });
+		// Absent inherits the global `retry.modelFallback`, so revival sets neither flag.
+		expect(inheriting.options?.disableModelFallback).toBeUndefined();
+		expect(inheriting.options?.disableServerSideFallback).toBeUndefined();
+	});
+
+	it("cold revival keeps the persisted closed skill catalog through the real SDK and read tool", async () => {
+		const cwd = makeTempDir();
+		for (const name of ["eager-proof", "off-proof"]) {
+			await Bun.write(
+				path.join(cwd, ".omp", "skills", name, "SKILL.md"),
+				`---\nname: ${name}\ndescription: ${name} procedures\n---\n${name} full body\n`,
+			);
+		}
+		const file = await createPersistedSession(cwd, {
+			tools: ["read"],
+			skillLoadPolicy: { eager: ["eager-proof"], discoverable: [] },
+		});
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorage.keys.setRuntime("anthropic", "fixture-not-a-real-credential");
+		const registry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+		const ref = AgentRegistry.global().register(createRef(file));
+		let session: AgentSession | undefined;
+		try {
+			const revive = await createFactory(cwd, {
+				authStorage,
+				modelRegistry: registry,
+				settings: Settings.isolated({
+					"skills.enableClaudeProject": false,
+					"skills.enableAgentsUser": false,
+					"skills.enableAgentsProject": false,
+					"skills.enablePiUser": false,
+					"skills.enablePiProject": true,
+					"memory.backend": "local",
+				}),
+			})(ref);
+			if (typeof revive !== "function") throw new Error("no persisted reviver");
+			session = localSession(await revive(ref));
+			expect(session.skills.map(skill => skill.name)).toEqual(["eager-proof"]);
+			const read = session.getToolByName("read");
+			if (!read) throw new Error("read is unavailable after revival");
+			expect(JSON.stringify((await read.execute("eager", { path: "skill://eager-proof" })).content)).toContain(
+				"eager-proof full body",
+			);
+			await expect(read.execute("off", { path: "skill://off-proof" })).rejects.toThrow(/Unknown skill/);
+		} finally {
+			await session?.dispose();
+			AgentRegistry.global().unregister(ref.id);
+			authStorage.close();
+		}
+	});
+
 	beforeEach(() => {
 		MCPManager.setInstance(fakeMcpManager(() => []));
 	});

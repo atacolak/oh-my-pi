@@ -34,6 +34,7 @@ import {
 	setActiveSkills,
 	withExplicitSkills,
 } from "../extensibility/skills";
+import { type SkillLoadPolicy, selectSkills } from "../extensibility/skill-load-policy";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
@@ -264,6 +265,7 @@ interface SessionToolsOptions {
 	/** Tool catalog the initial base prompt renders ({@link BuildSystemPromptResult.toolCatalog}). */
 	systemPromptToolCatalog?: RenderedToolCatalog;
 	skills?: Skill[];
+	skillLoadPolicy?: SkillLoadPolicy;
 	initialSkillVisibility?: SkillVisibilitySnapshot;
 	explicitSkills?: Skill[];
 	skillWarnings?: SkillWarning[];
@@ -679,6 +681,7 @@ export class SessionTools {
 	#ensureGoalRegistered: SessionToolsOptions["ensureGoalRegistered"];
 	#reconcileSettingsGatedTools: SessionToolsOptions["reconcileSettingsGatedTools"];
 	#skills: Skill[];
+	readonly #skillLoadPolicy: SkillLoadPolicy | undefined;
 	#promptSkills: Skill[];
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
@@ -746,7 +749,17 @@ export class SessionTools {
 			restoredReply && restoredPromptDigest
 				? { reply: restoredReply, promptDigest: restoredPromptDigest }
 				: undefined;
-		this.#skills = options.skills ?? [];
+		this.#skillLoadPolicy = options.skillLoadPolicy
+			? {
+					eager: [...options.skillLoadPolicy.eager],
+					...(options.skillLoadPolicy.discoverable !== undefined
+						? { discoverable: [...options.skillLoadPolicy.discoverable] }
+						: {}),
+				}
+			: undefined;
+		// The construction slate is the caller's curated list (spawns narrow it before handing it
+		// over); only rediscovery applies the profile policy.
+		this.#skills = [...(options.skills ?? [])];
 		this.#promptSkills = this.#skills;
 		this.#hiddenSkillNames = options.initialSkillVisibility?.hiddenNames ?? NO_HIDDEN_SKILLS;
 		this.#restoredPromptHiddenSkillNames = options.initialSkillVisibility?.promptHiddenNames;
@@ -861,6 +874,10 @@ export class SessionTools {
 		return this.#promptSkills;
 	}
 
+	get restrictSkillCatalog(): boolean {
+		return this.#skillLoadPolicy?.discoverable !== undefined;
+	}
+
 	/** Skill names extensions hid from the `<skills>` listing and skill notices; still loadable. */
 	get hiddenSkillNames(): ReadonlySet<string> {
 		return this.#hiddenSkillNames;
@@ -906,7 +923,7 @@ export class SessionTools {
 
 	/** Stores a re-pointed fixed skill list (see `rediscoverSkills`) and refreshes prompt metadata. */
 	async replaceSkills(skills: readonly Skill[]): Promise<void> {
-		this.#skills = [...skills];
+		this.#skills = selectSkills([...skills], this.#skillLoadPolicy);
 		this.#promptSkills = this.#skills;
 		if (this.#host.agentKind() === "main") {
 			setActiveSkills(this.#skills);
@@ -976,8 +993,9 @@ export class SessionTools {
 			disabledExtensions: cfgDisabledExtensions.get(this.#host.settings),
 			extensionRoots: this.#host.effectiveExtensionRoots(),
 		});
+		const selected = { ...discovered, skills: selectSkills(discovered.skills, this.#skillLoadPolicy) };
 		return {
-			discovered: { ...discovered, skills: withExplicitSkills(discovered.skills, this.#explicitSkills) },
+			discovered: { ...selected, skills: withExplicitSkills(selected.skills, this.#explicitSkills) },
 			skillsSettings,
 		};
 	}

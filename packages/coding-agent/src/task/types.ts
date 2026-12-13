@@ -5,8 +5,15 @@ import { type BaseType, type FluentType, type } from "@oh-my-pi/omptype";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 
 import type { ServiceTierInheritSettingValue } from "../config/service-tier";
+import type { SkillLoadPolicy } from "../extensibility/skill-load-policy";
 import type { AgentSessionEvent } from "../session/agent-session";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+
+/** Durable automation-authoring grant carried by a root AgentDefinition. Independent from `spawns`. */
+export interface AutomationAuthorPolicy {
+	allowedAgents: string[] | "*";
+	jurisdiction: "descendants" | "scope";
+}
 
 const parseNumber = (value: string | undefined, defaultValue: number): number => {
 	if (value) {
@@ -284,6 +291,15 @@ export function canSpawnAtDepth(maxRecursionDepth: number, taskDepth: number): b
 	return maxRecursionDepth < 0 || taskDepth < maxRecursionDepth;
 }
 
+/** Root agent `memory` frontmatter policy for the Hindsight backend. */
+export interface AgentMemoryPolicy {
+	autoRetain?: boolean;
+	autoRecall?: boolean;
+	recallBudget?: "default" | "deep" | "max";
+	recallMaxTokens?: number;
+	retainEveryNTurns?: number;
+}
+
 /** Agent definition (bundled or discovered) */
 export interface AgentDefinition {
 	name: string;
@@ -296,24 +312,27 @@ export interface AgentDefinition {
 	 * narrowed by the spawner's own. Absent = every server the spawner sees; empty = none.
 	 */
 	mcp?: string[];
+	/** Root-only durable authoring grant. Absent means no `automation_author` authority. */
+	automationAuthor?: AutomationAuthorPolicy;
+	/** `memory: false` disables memory for this agent's sessions; an object configures the Hindsight policy (root only; `HINDSIGHT_AUTO_*` env wins, then these values, then settings). */
+	memory?: boolean | AgentMemoryPolicy;
 	model?: string[];
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** `false` = this agent's sessions never fall back to another model, client- or server-side. Absent inherits `retry.modelFallback`. */
+	modelFallback?: boolean;
 	/** Service tier the user tagged on a model mention (`^model:fast`); outranks `task.agentServiceTierOverrides`. */
 	serviceTier?: ServiceTierInheritSettingValue;
 	output?: unknown;
 	blocking?: boolean;
+	/** Omit this definition from ambient agent rosters while preserving exact-name resolution. */
+	hide?: boolean;
 	/** `true` = task spawns keep this agent's `output` schema, and with it the `yield` tool, even when `task.structured` is off. */
 	structured?: boolean;
 	autoloadSkills?: string[];
-	/**
-	 * Allowlist of parent skills this agent's subagents receive: exact names or `Bun.Glob` patterns, matched like
-	 * `skills.includeSkills`. Absent = every parent skill; empty = none. `autoloadSkills` load regardless, unlisted.
-	 */
-	skills?: string[];
+	/** Profile skill visibility: `eager` autoloads, `discoverable` narrows the catalog (exact names or glob patterns). */
+	skills?: SkillLoadPolicy;
 	/** When `false`, the agent's `read` tool returns verbatim file content instead of structural summaries. */
 	readSummarize?: boolean;
-	/** When `false`, spawned sessions get no memory recall, memory tools, or autolearn, so they neither read nor write the memory bank. */
-	memory?: boolean;
 	/** Prewalk hand-off for the spawned session: `true` = switch to the default prewalk target at the first edit/write, string = custom target model pattern. */
 	prewalk?: boolean | string;
 	/** Advisor for spawned sessions of this agent: `true` = advise with the default advisor-role model, string = advise with that model pattern (optional `:level` suffix). Absent/`false` = no advisor. */

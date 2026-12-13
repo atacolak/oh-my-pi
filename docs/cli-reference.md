@@ -78,6 +78,8 @@ Argument handling:
 | `--config <file>`     | Load an extra `config.yml`-style overlay for this run (repeatable). An overlay that sets a setting the early composer draws (`tui.screen`, theme, symbols, composer shape, …) skips that frame; see `--prepaint`. |
 | `--session-dir <dir>` | Directory for session storage and lookup.                                                    |
 | `--no-session`        | Don't save the session (ephemeral).                                                          |
+| `--agent <name>`      | Start this session as a discovered agent (user `~/.omp/agent/agents`, project `.omp/agents`, extension, or bundled). |
+| `--agent-cwd <dir>`   | Project root used only to discover `--agent`; the session still runs in `--cwd`.             |
 
 #### Session history
 

@@ -68,6 +68,20 @@
 >
 > this branch tracks required generation `f8e5b80a` plus the discovery skip.
 >
+
+> ## `cap/followup-draft` — followUpMode default all
+>
+> Fork-local: default followUpMode to `all` so after-yield follow-ups inject
+> in the same next turn. Inbound composer-draft protect landed upstream in
+> [#12104](https://github.com/can1357/oh-my-pi/pull/12104) and is no longer
+> part of this capability delta.
+>
+> - **Daily composition:** [`runtime`](https://github.com/atacolak/oh-my-pi/tree/runtime)
+> - **Status:** fork-local (no upstream PR)
+> - **Upstream base:** [omp 19.6.0 (`f8e5b80a`)](https://github.com/can1357/oh-my-pi/tree/f8e5b80af1229795be26731e0904864a0090f3de)
+>
+> Not stacked on other capabilities; merged into `runtime` independently.
+
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
 </p>

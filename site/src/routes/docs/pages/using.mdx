@@ -113,7 +113,7 @@ You can keep typing while omp is working. How you submit decides whether your me
 | Continue after an interrupt | Send `.` or `c` | You stopped at a good checkpoint and want omp to pick up where it left off. |
 | Retry a failed turn | `F5`, `Alt+R`, or `/retry` | A provider or tool turn failed and you want to run it again in place. |
 
-By default, queued steering and follow-up messages drain one at a time (`steeringMode: one-at-a-time`, `followUpMode: one-at-a-time`), and steering interrupts tool execution immediately (`interruptMode: immediate`). Change `interruptMode` to `wait` if you want running tool calls to finish before steering takes effect.
+By default, queued steering messages drain one at a time (`steeringMode: one-at-a-time`), queued follow-ups are all delivered in the next turn (`followUpMode: all`), and steering interrupts tool execution immediately (`interruptMode: immediate`). Change `interruptMode` to `wait` if you want running tool calls to finish before steering takes effect.
 
 `Escape` is focus-sensitive: if a picker, autocomplete menu, or dialog is open, the first press closes that surface rather than interrupting the turn. It never exits omp.
 

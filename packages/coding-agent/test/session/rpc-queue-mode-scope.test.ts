@@ -21,15 +21,34 @@ describe("AgentSession queue-mode controls", () => {
 
 	it("applies RPC queue-mode commands to the live agent only, without touching Settings", async () => {
 		applyRpcQueueModeCommand(session, { type: "set_steering_mode", mode: "all" });
-		applyRpcQueueModeCommand(session, { type: "set_follow_up_mode", mode: "all" });
+		applyRpcQueueModeCommand(session, { type: "set_follow_up_mode", mode: "one-at-a-time" });
 		applyRpcQueueModeCommand(session, { type: "set_interrupt_mode", mode: "wait" });
 		await settings.flush();
 
-		expect([session.steeringMode, session.followUpMode, session.interruptMode]).toEqual(["all", "all", "wait"]);
+		expect([session.steeringMode, session.followUpMode, session.interruptMode]).toEqual([
+			"all",
+			"one-at-a-time",
+			"wait",
+		]);
 		const settingsModes = [cfgSteeringMode, cfgFollowUpMode, cfgInterruptMode].map(cfg => cfg.get(settings));
-		expect(settingsModes).toEqual(["one-at-a-time", "one-at-a-time", "immediate"]);
+		expect(settingsModes).toEqual(["one-at-a-time", "all", "immediate"]);
 		expect(settings.getGlobalSettings()).toEqual({});
 		expect(await configFile().exists()).toBe(false);
+	});
+
+	it("does not leak session-scoped queue modes into later sessions sharing the same Settings", () => {
+		session.setSteeringMode("all", false);
+		session.setFollowUpMode("one-at-a-time", false);
+		session.setInterruptMode("wait", false);
+
+		const laterSession = harness.create({ settings }).session;
+
+		expect(laterSession.steeringMode).toBe("one-at-a-time");
+		expect(laterSession.followUpMode).toBe("all");
+		expect(laterSession.interruptMode).toBe("immediate");
+		expect(session.steeringMode).toBe("all");
+		expect(session.followUpMode).toBe("one-at-a-time");
+		expect(session.interruptMode).toBe("wait");
 	});
 
 	it("persists to global config.yml by default (settings panel and existing callers)", async () => {

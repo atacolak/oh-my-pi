@@ -132,7 +132,7 @@ describe("queued message preparation", () => {
 	});
 
 	it("prepares idle follow-up batches separately in one-at-a-time mode, then later idle steering", async () => {
-		const { mock, agent } = readySetup();
+		const { mock, agent } = readySetup({ followUpMode: "one-at-a-time" });
 		const prepared = contextPreparation(agent);
 		agent.followUp(user("first"));
 		agent.followUp(user("second"));
@@ -681,7 +681,7 @@ describe("queued message preparation", () => {
 
 describe("queued message gate", () => {
 	it("drops the candidates it vetoes and delivers the recomputed batch", async () => {
-		const { mock, agent } = readySetup();
+		const { mock, agent } = readySetup({ followUpMode: "one-at-a-time" });
 		const [first, second] = [user("first"), user("second")];
 		const candidates: AgentMessage[][] = [];
 		const released: AgentMessage[] = [];
@@ -705,7 +705,7 @@ describe("queued message gate", () => {
 	});
 
 	it("releases what it claimed when the final batch no longer holds it", async () => {
-		const { mock, agent } = readySetup();
+		const { mock, agent } = readySetup({ followUpMode: "one-at-a-time" });
 		const [lead, vetoed, tail] = [user("lead"), user("vetoed"), user("tail")];
 		// One delivery unit while `vetoed` sits between the others; `lead` and `tail` alone are separate units.
 		agent.setQueuedMessageGrouping((previous, next) => (previous === lead && next === vetoed) || previous === vetoed);

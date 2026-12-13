@@ -19,6 +19,7 @@ import {
 	type ShakeMode,
 } from "../session/compaction";
 import { isInterruptReason, USER_INTERRUPT_LABEL } from "../session/messages";
+import { assignSessionIdentity } from "../session/session-identity";
 import { compactionLabel } from "../session/compaction/labels";
 import { completedCompactionMethod } from "../session/compaction/presentation";
 import { localHandoff } from "../session/compaction/local-handoff";
@@ -171,6 +172,38 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 	} else {
 		await ctx.handleCompactCommand(parsed.instructions, parsed.mode);
 	}
+}
+
+async function handleNameCommand(
+	args: string,
+	runtime: Pick<SlashCommandRuntime, "sessionManager" | "output" | "signal">,
+): Promise<SlashCommandResult> {
+	const name = args.trim();
+	if (/\s/.test(name)) {
+		await runtime.output("Usage: /name [name|clear]");
+		return commandConsumed({ failed: true });
+	}
+	const previous = runtime.sessionManager.getSessionIdentityMetadata()?.actorHandle;
+	if (!name) {
+		await runtime.output(
+			previous ? `Name: ${previous}` : "This conversation has no name. Use /name <name> to set one.",
+		);
+		return commandConsumed();
+	}
+	runtime.signal?.throwIfAborted();
+	const identity = await assignSessionIdentity(runtime.sessionManager, {
+		actorHandle: name.toLowerCase() === "clear" ? null : name,
+	});
+	await runtime.output(
+		identity.actorHandle === null
+			? previous
+				? `Name cleared: ${previous}. The conversation is still available by UUID.`
+				: "This conversation already has no name."
+			: previous && previous !== identity.actorHandle
+				? `Name changed: ${previous} → ${identity.actorHandle}`
+				: `Name: ${identity.actorHandle}`,
+	);
+	return commandConsumed();
 }
 
 export const shutdownHandlerTui = (
@@ -752,7 +785,38 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		handleTui: clearThen((ctx, command) => ctx.handleMemoryCommand(command.text)),
 	},
 	{
+		name: "name",
+		icon: "pencil",
+		description: "Show, set or clear this conversation's attach name",
+		allowArgs: true,
+		subcommands: [{ name: "clear", description: "Remove the name, keeping the conversation and UUID" }],
+		subcommandOptional: true,
+		getTuiAutocompleteDescription: runtime => {
+			const name = runtime.ctx.sessionManager.getSessionIdentityMetadata()?.actorHandle;
+			return name ? `Name: ${name}` : "Name: not set";
+		},
+		handle: (command, runtime) => handleNameCommand(command.args, runtime),
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			const ctx = runtime.ctx;
+			const manager = ctx.sessionManager;
+			const sessionId = manager.getSessionId();
+			try {
+				await handleNameCommand(command.args, {
+					sessionManager: manager,
+					output: text => {
+						if (ctx.sessionManager === manager && manager.getSessionId() === sessionId) ctx.showStatus(text);
+					},
+				});
+			} catch (error) {
+				if (ctx.sessionManager === manager && manager.getSessionId() === sessionId)
+					ctx.showError(`Name not changed: ${errorMessage(error)}`);
+			}
+		},
+	},
+	{
 		name: "rename",
+		aliases: ["title"],
 		icon: "pencil",
 		description: "Rename the current session (omit title to generate)",
 		inlineHint: "[title]",

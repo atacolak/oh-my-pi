@@ -69,6 +69,8 @@ import { GrepTool } from "./grep";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
+import { AgentMailTool } from "./agent-mail";
+import { AgentSessionsTool } from "./agent-sessions";
 import { MemoryEditTool } from "./memory-edit";
 import { MemoryRecallTool } from "./memory-recall";
 import { MemoryReflectTool } from "./memory-reflect";
@@ -667,6 +669,8 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	reflect: MemoryReflectTool.createIf,
 	learn: LearnTool.createIf,
 	manage_skill: ManageSkillTool.createIf,
+	agent_mail: s => new AgentMailTool(s),
+	agent_sessions: s => new AgentSessionsTool(s),
 };
 
 export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
@@ -895,6 +899,7 @@ async function buildBuiltinToolPlan(
 				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings))
 			);
 		}
+		if (name === "agent_mail" || name === "agent_sessions") return requestedTools?.includes(name) === true;
 		if (name === "task") return canUseTaskTool(session);
 		return true;
 	};

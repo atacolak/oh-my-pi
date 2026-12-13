@@ -680,6 +680,26 @@ async function withCatalogRoot<T>(
 	return withFileLock(path.join(root, CATALOG_LOCK_BASENAME), () => run(root));
 }
 
+/**
+ * Read-only catalog view: a missing sessions root is an empty catalog, and the
+ * lookup leaves no directory, lock or projection behind. An existing root is
+ * still read under the catalog lock.
+ */
+async function withCatalogRead<T>(
+	options: SessionIdentityCatalogOptions | undefined,
+	run: (root: string) => Promise<T>,
+): Promise<T> {
+	const requestedRoot = resolveSessionsRoot(options);
+	let root: string;
+	try {
+		root = await fs.promises.realpath(requestedRoot);
+	} catch (error) {
+		if (isEnoent(error) || isEnotdir(error)) return run(requestedRoot);
+		throw error;
+	}
+	return withFileLock(path.join(root, CATALOG_LOCK_BASENAME), () => run(root));
+}
+
 /** Resolve a read-only view through the catalog's one name/prefix/ambiguity policy. */
 export function resolveSessionIdentityReference(
 	records: readonly Pick<SessionIdentityRecord, "sessionId" | "actorHandle">[],
@@ -832,7 +852,7 @@ export async function listSessionIdentityInventory(
 	options: SessionIdentityCatalogOptions = {},
 ): Promise<SessionIdentityInventory> {
 	const limit = candidateLimit(options);
-	return withCatalogRoot(options, async root => {
+	return withCatalogRead(options, async root => {
 		const catalog = await loadCatalog(root, limit);
 		return {
 			records: catalog.records.map(cloneRecord),
@@ -862,7 +882,7 @@ export async function resolveSessionIdentity(
 ): Promise<SessionIdentityRecord> {
 	const normalized = normalizeReference(reference);
 	const limit = candidateLimit(options);
-	return withCatalogRoot(options, async root => {
+	return withCatalogRead(options, async root => {
 		const catalog = await loadCatalog(root, limit);
 		return resolveInCatalog(catalog, normalized, limit);
 	});
@@ -888,6 +908,9 @@ export async function assignSessionIdentity(
 	const expected = options.expected && { ...options.expected };
 	const limit = candidateLimit(options);
 	const sessionId = manager.getSessionId();
+	if (manager.isSessionOnDisk() && !manager.hasSessionOwnership()) {
+		throw new SessionReservationUnavailableError(sessionId, "the manager has released its ownership claim");
+	}
 	using _identityMutation = manager.beginIdentityMutation();
 	const sessionsRoot =
 		options.sessionsRoot ??

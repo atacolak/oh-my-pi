@@ -229,7 +229,6 @@ export function artifactsDirectoryFor(sessionFile: string | undefined): string |
 	return sessionFile.slice(0, -JSONL_SUFFIX_LENGTH);
 }
 
-
 /** Custom-entry type carrying a session's native actor identity; plain `custom` entries never enter model context. */
 export const SESSION_IDENTITY_CUSTOM_TYPE = "omp.session_identity";
 
@@ -320,6 +319,40 @@ export function latestSessionIdentityMetadata(
 		latest = { metadata: parseSessionIdentityMetadata(entry.data, entry.id), entryId: entry.id };
 	}
 	return latest;
+}
+
+/**
+ * Drop exclusive identity entries from a journal copied into a new session.
+ * Children of a stripped entry are re-parented onto its parent and a leaf
+ * pointer aimed at one follows the same chain, so the tree stays connected.
+ */
+function stripExclusiveIdentityEntries(
+	entries: readonly SessionEntry[],
+	activeLeafId: string | null = null,
+): { entries: SessionEntry[]; activeLeafId: string | null } {
+	const replacements = new Map<string, string | null>();
+	const resolve = (id: string | null): string | null => {
+		let current = id;
+		const seen = new Set<string>();
+		while (current !== null && replacements.has(current)) {
+			if (seen.has(current)) return null;
+			seen.add(current);
+			current = replacements.get(current) ?? null;
+		}
+		return current;
+	};
+	const kept: SessionEntry[] = [];
+	for (const entry of entries) {
+		if (entry.type === "custom" && entry.customType === SESSION_IDENTITY_CUSTOM_TYPE) {
+			replacements.set(entry.id, resolve(entry.parentId));
+			continue;
+		}
+		const parentId = resolve(entry.parentId);
+		const leafId = resolve(entry.activeLeafId ?? null);
+		const unchanged = parentId === entry.parentId && leafId === (entry.activeLeafId ?? null);
+		kept.push(unchanged ? entry : ({ ...entry, parentId, activeLeafId: leafId } as SessionEntry));
+	}
+	return { entries: kept, activeLeafId: resolve(activeLeafId) };
 }
 
 function readRootAgentProfile(header: SessionHeader): string | undefined {
@@ -1910,6 +1943,10 @@ export class SessionManager {
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
+		const stripped = stripExclusiveIdentityEntries(this.#entries, this.#index.leafId());
+		this.#entries = stripped.entries;
+		this.#index.rebuild(stripped.entries);
+		this.#index.setLeaf(stripped.activeLeafId);
 		this.#taskSiblingCandidate = undefined;
 		const to = path.join(path.dirname(from), `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		// The marker goes before the carried-over fields: the session listing
@@ -3485,6 +3522,10 @@ export class SessionManager {
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
+		const stripped = stripExclusiveIdentityEntries(this.#entries, this.#index.leafId());
+		this.#entries = stripped.entries;
+		this.#index.rebuild(stripped.entries);
+		this.#index.setLeaf(stripped.activeLeafId);
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionFile = path.join(this.#sessionDir, `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
 		this.#expectedDiskSize = null;
@@ -3800,8 +3841,13 @@ export class SessionManager {
 		manager.#header.additionalDirectories =
 			manager.#additionalDirectories.length > 0 ? [...manager.#additionalDirectories] : undefined;
 		manager.#header.inheritedThroughEntryId = inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries);
-		manager.#entries = readColdTransiently(() => structuredClone(this.#entries));
-		manager.#index.rebuild(manager.#entries);
+		const stripped = stripExclusiveIdentityEntries(
+			readColdTransiently(() => structuredClone(this.#entries)),
+			this.#index.leafId(),
+		);
+		manager.#entries = stripped.entries;
+		manager.#index.rebuild(stripped.entries);
+		manager.#index.setLeaf(stripped.activeLeafId);
 		manager.#forceFileCreation = true;
 		await manager.#rewriteAtomically();
 		return manager;
@@ -5532,7 +5578,9 @@ export class SessionManager {
 			if (entry.type === "label") continue;
 			entriesToKeep.push(entry.activeLeafId === undefined ? entry : { ...entry, activeLeafId: undefined });
 		}
-		const keptIds = new Set(entriesToKeep.map(entry => entry.id));
+		const strippedBranch = stripExclusiveIdentityEntries(entriesToKeep);
+		const keptEntries = strippedBranch.entries;
+		const keptIds = new Set(keptEntries.map(entry => entry.id));
 		const labelsToCarry: Array<{ targetId: string; label: string }> = [];
 		for (const [targetId, label] of this.#index.labelsInEffect()) {
 			if (keptIds.has(targetId)) labelsToCarry.push({ targetId, label });
@@ -5565,14 +5613,14 @@ export class SessionManager {
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
 			additionalDirectories: this.#additionalDirectories.length > 0 ? [...this.#additionalDirectories] : undefined,
 			inheritedThroughEntryId: inheritedMarkerWithin(
-				entriesToKeep,
+				keptEntries,
 				this.#entries,
 				inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries),
 			),
 		};
 
 		const labels: LabelEntry[] = [];
-		let parentId = entriesToKeep[entriesToKeep.length - 1]?.id ?? null;
+		let parentId = keptEntries[keptEntries.length - 1]?.id ?? null;
 		for (const carried of labelsToCarry) {
 			const labelEntry: LabelEntry = {
 				type: "label",
@@ -5588,7 +5636,7 @@ export class SessionManager {
 		}
 
 		this.#header = header;
-		this.#entries = [...entriesToKeep, ...labels];
+		this.#entries = [...keptEntries, ...labels];
 		if (samplingChange && !keptIds.has(samplingChange.id)) {
 			this.#entries.push({ ...samplingChange, parentId, activeLeafId: parentId });
 		}
@@ -5751,8 +5799,12 @@ export class SessionManager {
 		manager.#titleSource = manager.#header.titleSource;
 		manager.#titleUpdatedAt = nowIso();
 		manager.#hasTitleSlot = true;
-		manager.#entries = history;
-		manager.#index.rebuild(history);
+		const sourceIndex = new SessionEntryIndex();
+		sourceIndex.rebuild(history);
+		const stripped = stripExclusiveIdentityEntries(history, sourceIndex.leafId());
+		manager.#entries = stripped.entries;
+		manager.#index.rebuild(stripped.entries);
+		manager.#index.setLeaf(stripped.activeLeafId);
 		manager.sanitizeLoadedOpenAIResponsesReplayMetadata();
 		if (options?.repairInterruptedTail) {
 			SessionManager.#repairForkedInterruptedTail(history, manager.#index.pathTo());
@@ -5844,7 +5896,8 @@ export class SessionManager {
 		if (!path.isAbsolute(sessionFile)) throw new TypeError("Session transcript path must be absolute");
 		if (!sessionId.trim()) throw new TypeError("Session id must be nonempty");
 		const held = isSessionLeaseHeld(sessionId);
-		if (held === null) throw new SessionReservationUnavailableError(sessionId, "the ownership lease could not be probed");
+		if (held === null)
+			throw new SessionReservationUnavailableError(sessionId, "the ownership lease could not be probed");
 		if (held) throw new SessionReservationBusyError(sessionId);
 		const storage = new FileSessionStorage();
 		if (!storage.existsSync(sessionFile))
@@ -5859,6 +5912,14 @@ export class SessionManager {
 			const opened = await SessionManager.open(sessionFile, path.dirname(path.resolve(sessionFile)), storage, {
 				throwIfMissing: true,
 				suppressBreadcrumb: true,
+				ownershipPolicy: "require-owner",
+				ownershipReservation: reservation,
+				validateHeader: header => {
+					if (!header) throw new Error(`Session transcript ${sessionFile} has no session header`);
+					if (header.id !== sessionId) {
+						throw new Error(`Session transcript ${sessionFile} identifies "${header.id}", not "${sessionId}"`);
+					}
+				},
 			});
 			manager = opened;
 			const assertExactJournal = (): void => {

@@ -90,6 +90,11 @@ describe("omp sock discovery CLI", () => {
 		expect(result.stderr).toContain('No session identity matches "omp_lead"');
 		expect(result.stderr).not.toContain("SessionIdentityNotFoundError");
 		expect(result.stderr).not.toMatch(/\bat (?:async |resolveSessionIdentityReference)/);
-		expect(await fs.readdir(getSessionsDir(agentDir))).toEqual([]);
+		const sessionsDir = getSessionsDir(agentDir);
+		const sessions = await fs.readdir(sessionsDir).catch(error => {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			throw error;
+		});
+		expect(sessions).toEqual([]);
 	});
 });

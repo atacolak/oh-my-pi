@@ -7,6 +7,8 @@ export * from "./streaming-output";
 export * from "../task";
 export * from "../web/search";
 export * from "./ask";
+export * from "./agent-mail";
+export * from "./agent-sessions";
 export * from "./ast-edit";
 export * from "./ast-grep";
 export * from "./bash";

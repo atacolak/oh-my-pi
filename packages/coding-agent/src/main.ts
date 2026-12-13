@@ -1845,6 +1845,12 @@ export async function runRootCommand(
 			process.exit(0);
 		}
 
+		if (parsedArgs.attach !== undefined) {
+			const { runNamedSessionAttach } = await import("./launch/named-session-attach");
+			await runNamedSessionAttach(parsedArgs.attach);
+			process.exit(process.exitCode ?? 0);
+		}
+
 		if (isRpcMode(parsedArgs.mode) && parsedArgs.fileArgs.length > 0) {
 			exitWithError("Error: @file arguments are not supported in RPC mode");
 		}

@@ -515,6 +515,7 @@ import {
 	type SessionMailHost,
 } from "./session-mail";
 import type { ContextAssemblyReceipt } from "./context-assembly";
+import { retainContextAssembly } from "./retained-context-assembly";
 import { readRuntimeBootIdentity } from "../launch/runtime-generation";
 import {
 	buildActorToolChangeNotice,
@@ -8366,6 +8367,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#cacheWarmer.onRefreshEnd = undefined;
 			this.#cacheWarmer.cancel();
 		}
+		const finalAssembly = this.contextAssemblyReceipt;
+		if (finalAssembly) await retainContextAssembly(this.sessionManager, finalAssembly);
 		this.#recordSessionExit(options.reason ?? "dispose");
 		this.#cancelExitRecorder?.();
 		this.#cancelExitRecorder = undefined;
@@ -14862,6 +14865,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.newSession(options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		this.#assertTranscriptNotPinned("start a new session");
 		this.#assertVibeSessionTransitionAllowed("start a new session");
 		if (options?.sessionId !== undefined) {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
@@ -15050,6 +15054,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.fork(entryId, options));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		this.#assertTranscriptNotPinned("fork the session");
 		this.#assertVibeSessionTransitionAllowed("fork the session");
 		const requireIdleFor = entryId !== undefined || options?.requireIdle ? "fork the session" : undefined;
 		if (entryId !== undefined) {
@@ -15343,6 +15348,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Move the active session and artifacts after enforcing mode transition invariants. */
 	async moveSession(newCwd: string, targetSessionDir?: string): Promise<void> {
+		const queued = this.#enterSessionTransition(() => this.moveSession(newCwd, targetSessionDir));
+		if (queued) return queued;
+		using _transition = this.#beginSessionTransition();
+		this.#assertTranscriptNotPinned("move the session");
 		this.#assertVibeSessionTransitionAllowed("move the session");
 		await this.sessionManager.moveTo(newCwd, targetSessionDir);
 	}
@@ -17052,6 +17061,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
+		if (switchingToDifferentSession) this.#assertTranscriptNotPinned("switch sessions");
 		// Emit session_before_switch event (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
 			const result = (await this.#extensionRunner.emit({
@@ -17534,6 +17544,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const queued = this.#enterSessionTransition(() => this.branch(entryId));
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		this.#assertTranscriptNotPinned("branch into another transcript");
 		const selectedEntry = this.sessionManager.getEntry(entryId);
 		if (!selectedEntry || !isTranscriptEntry(selectedEntry) || !isUserRequestEntry(selectedEntry)) {
 			throw new Error("Invalid entry ID for branching");
@@ -17709,6 +17720,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
+		this.#assertTranscriptNotPinned("branch /btw into another transcript");
 		const previousSessionFile = this.sessionFile;
 		if (!this.sessionManager.getSessionFile()) {
 			throw new Error("Cannot branch /btw: session is not persisted");

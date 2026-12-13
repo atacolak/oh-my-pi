@@ -41,8 +41,11 @@ export interface OptionalFlagConfig {
 const STRING_FIELDS = {
 	"--cwd": "cwd",
 	"--fork": "fork",
+	"--attach": "attach",
 	"--provider": "provider",
 	"--model": "model",
+	"--agent": "agent",
+	"--agent-cwd": "agentCwd",
 	"--smol": "smol",
 	"--slow": "slow",
 	"--plan": "plan",
@@ -113,6 +116,7 @@ const BOOLEAN_FIELDS = {
 	"--no-skills": "noSkills",
 	"--no-rules": "noRules",
 	"--no-context-files": "noContextFiles",
+	"--auto-title": "autoTitle",
 	"--no-title": "noTitle",
 	/** RPC modes only: run extensions without a UI; `rpc-ui` tool UI remains enabled. */
 	"--no-ui": "noUi",

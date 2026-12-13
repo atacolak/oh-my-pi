@@ -208,6 +208,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 	// `--` ends option parsing (POSIX end-of-options); everything after it is a literal message.
 	let sawSeparator = false;
 	let trustedFlagCount = 0;
+	let attachFlagCount = 0;
 	for (let i = 0; i < args.length; i++) {
 		let arg = args[i];
 		if (sawSeparator) {
@@ -243,6 +244,7 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		} else if (Object.hasOwn(STRING_SETTERS, arg)) {
 			const required = Object.hasOwn(REQUIRED_VALUE_ERRORS, arg);
 			if (arg === "--trusted-extension") trustedFlagCount++;
+			if (arg === "--attach") attachFlagCount++;
 			// Built-ins consume even a flag-looking value (`--system-prompt --profile` ⇒ the prompt is
 			// "--profile"); shadowable ones (`--plan`) mirror extension string-flag consumption.
 			if (required || EXTENSION_SHADOWABLE_STRING_FLAGS.has(arg) ? valueLike : hasValue) {
@@ -279,6 +281,30 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		}
 		// Drop an unconsumed inline value so it does not become a positional message.
 		if (inlineValue && i === flagIndex) args.splice(flagIndex + 1, 1);
+	}
+
+	if (attachFlagCount > 0) {
+		if (attachFlagCount !== 1) throw new CliUsageError("--attach requires exactly one target");
+		if (!result.attach || (!path.isAbsolute(result.attach) && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(result.attach))) {
+			throw new CliUsageError("--attach requires an absolute transcript path, actor handle, or session UUID prefix");
+		}
+		for (let i = 0; i < inputArgs.length; i++) {
+			const arg = inputArgs[i];
+			if (arg === PROFILE_BOOTSTRAP_BOUNDARY_ARG) continue;
+			if (arg === "--profile") {
+				i++;
+				continue;
+			}
+			if (arg.startsWith("--profile=")) continue;
+			if (arg === "--attach") {
+				i++;
+				continue;
+			}
+			if (arg.startsWith("--attach=")) {
+				continue;
+			}
+			throw new CliUsageError(`--attach cannot be combined with other launch arguments: ${arg}`);
+		}
 	}
 
 	const extensionCount = (result.extensions?.length ?? 0) + (result.hooks?.length ?? 0);

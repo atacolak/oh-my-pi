@@ -54,11 +54,18 @@ import {
 	JUDGMENT_CACHE_WORKER_ARG,
 	STATS_ACTIVITY_WORKER_ARG,
 	SESSION_LEASE_WORKER_ARG,
+	SESSION_OWNER_WORKER_ARG,
 	SUBAGENT_WORKER_ARG,
 	TRANSCRIPT_INDEX_WORKER_ARG,
 } from "./cli/worker-selectors";
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
+import {
+	RESTART_RECEIVER_PROBE_ARG,
+	RESTART_RECEIVER_PROTOCOL,
+	type RestartReceiverProbe,
+} from "./launch/restart-receiver-probe";
+import { readRuntimeBootIdentity } from "./launch/runtime-generation";
 import { DAEMON_WORKER_ARG } from "./daemon/protocol";
 import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import { listenForPerfWindows } from "./perf/thread-listener";
@@ -341,6 +348,11 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./stats/activity-worker");
+		return true;
+	}
+	if (arg === SESSION_OWNER_WORKER_ARG) {
+		const { runSessionOwner } = await import("./launch/session-owner");
+		await runSessionOwner(process.argv.slice(process.argv.indexOf(SESSION_OWNER_WORKER_ARG) + 1));
 		return true;
 	}
 	if (arg === SESSION_LEASE_WORKER_ARG) {
@@ -653,6 +665,21 @@ export async function runCli(argv: string[]): Promise<void> {
 	if (isProcessEntry) materializeDatalessFiles();
 	// Also before anything is spawned: a startup-enabled JSC jitdump stays this process's.
 	if (isProcessEntry) adoptJitDump();
+
+	if (resolvedArgv[0] === "--version" && resolvedArgv[1] === RESTART_RECEIVER_PROBE_ARG) {
+		const nonce = resolvedArgv[2];
+		if (!nonce || resolvedArgv.length !== 3) throw new TypeError("Restart receiver probe requires one nonce");
+		const probe: RestartReceiverProbe = {
+			type: "restart_receiver",
+			protocol: RESTART_RECEIVER_PROTOCOL,
+			nonce,
+			version: VERSION,
+			generation: readRuntimeBootIdentity().importedGeneration,
+			nativeSessionIdentity: true,
+		};
+		process.stdout.write(`${JSON.stringify(probe)}\n`);
+		return;
+	}
 
 	if (resolvedArgv[0] === "--license") {
 		// Command boundary: bundled notices are read only when requested.

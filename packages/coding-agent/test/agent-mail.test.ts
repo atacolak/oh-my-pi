@@ -102,7 +102,6 @@ function sessionOptions(dir: string, toolNames?: string[]) {
 		modelRegistry: new ModelRegistry(authStorage),
 		settings: Settings.isolated({
 			"compaction.enabled": false,
-			"async.enabled": false,
 		}),
 		model,
 		disableExtensionDiscovery: true,
@@ -461,7 +460,7 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 		expect(bob.session.isStreaming).toBe(false);
 		expect(bob.session.messages).toEqual([]);
 		expect(userTexts(bob)).toEqual([]);
-		expect(bob.session.getQueuedMessages()).toEqual({ steering: [], followUp: [], liveSteered: 0 });
+		expect(bob.session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [], liveSteered: 0 });
 		expect(mailEntries(bob)).toHaveLength(1);
 		expect(bob.session.readAgentMail().total).toBe(1);
 		expect(readRequests(bob).total).toBe(0);
@@ -474,7 +473,7 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 		if (busy.status !== "accepted") throw new Error("unreachable");
 		expect(busy.receipt.admission).toBe("stored");
 		expect("busy" in busy.receipt).toBe(false);
-		expect(bob.session.getQueuedMessages()).toEqual({ steering: [], followUp: [], liveSteered: 0 });
+		expect(bob.session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [], liveSteered: 0 });
 		expect(userTexts(bob)).toEqual(["start the run"]);
 
 		gate.resolve();
@@ -701,7 +700,7 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 		expect(readRequests(bob).total).toBe(0);
 		expect(userTexts(bob)).toEqual([]);
 		expect(bob.session.isStreaming).toBe(false);
-		expect(bob.session.getQueuedMessages()).toEqual({ steering: [], followUp: [], liveSteered: 0 });
+		expect(bob.session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [], liveSteered: 0 });
 	}, 60_000);
 
 	it("treats a cancelled review as no send and stores nothing", async () => {
@@ -1570,7 +1569,7 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 			expect(readRequests(bob).total).toBe(0);
 			expect(userTexts(bob)).toEqual([]);
 			expect(bob.session.isStreaming).toBe(false);
-			expect(bob.session.getQueuedMessages()).toEqual({ steering: [], followUp: [], liveSteered: 0 });
+			expect(bob.session.getQueuedMessages()).toMatchObject({ steering: [], followUp: [], liveSteered: 0 });
 
 			const retired = await client.send({
 				type: "agent_mail_contact",

@@ -29,6 +29,18 @@
 >
 > PR heads stay independently reviewable without this banner.
 >
+
+> ## `cap/comments-dock` — runtime `mg` is comments dock
+>
+> Fork-local topology pin. Comments dock landed in mardi-gras at `5ac1138` (`feat: comments dock for bead threads`); the pin accepts any `mg` build containing that commit, and records the build verified at pin time. Not mardi-gras product; systemd-ops capability-maintainer owns this branch.
+>
+> - **Daily composition:** [`runtime`](https://github.com/atacolak/oh-my-pi/tree/runtime)
+> - **Status:** fork-local (no upstream PR)
+> - **Upstream base:** [OMP 18.20.0 (`c3089702`)](https://github.com/can1357/oh-my-pi/tree/c308970263ae13744ea15ab67302e3dac840e266)
+> - **Pinned mg:** `c37b7b65777e5598f8ea06a398f4767975808a68` (`/home/sf/.local/bin/mg`, contains `5ac1138`)
+>
+> Not stacked on other capabilities; merged into `runtime` independently.
+
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
 </p>

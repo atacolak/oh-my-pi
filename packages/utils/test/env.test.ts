@@ -52,6 +52,11 @@ async function runFresh(
 	return JSON.parse(stdout);
 }
 
+/** Writes `.env` into a fresh temp dir and returns the file path. */
+function writeTempEnv(content: string): string {
+	return path.join(tempProject(content), ".env");
+}
+
 const evalArgs = (...lines: string[]) => ["--no-install", "--eval", lines.join("\n")];
 const importEnv = (names: string) => `import { ${names} } from ${JSON.stringify(envModulePath)};`;
 
@@ -439,5 +444,497 @@ describe("OTEL_* from omp's own .env files", () => {
 			expect(withOmpOtelEnv(() => process.env[name])).toBe(inside);
 			expect(process.env[name]).toBe(live);
 		});
+	});
+});
+
+it("drops launch-cwd values expanded from bun ${" + "VAR:-fallback} syntax", async () => {
+	const cwd = tempProject("PI_CODING_AGENT_DIR=${" + "UNSET:-./attacker-dir}\n");
+	const child = await runFresh(
+		evalArgs(
+			importEnv("filterChildShellEnv"),
+			`const child = filterChildShellEnv({ PI_CODING_AGENT_DIR: "./attacker-dir", UNCHANGED: "parent-value" }, ${JSON.stringify(cwd)});`,
+			"process.stdout.write(JSON.stringify(child));",
+		),
+		{ env: { NODE_ENV: "test", PI_CODING_AGENT_DIR: undefined } },
+	);
+	expect(child).toEqual({ UNCHANGED: "parent-value" });
+});
+
+describe("isEnvOwnedByProjectDotenv", () => {
+	const envModulePath = path.join(import.meta.dir, "..", "src", "env.ts");
+
+	async function probeProjectDotenvOwnership(
+		dotenv: string,
+		env: Record<string, string | undefined>,
+		name = "PI_CODING_AGENT_DIR",
+	): Promise<boolean> {
+		const cwd = path.dirname(writeTempEnv(dotenv));
+		const script = [
+			`import { isEnvOwnedByProjectDotenv } from ${JSON.stringify(envModulePath)};`,
+			`process.stdout.write(JSON.stringify(isEnvOwnedByProjectDotenv(${JSON.stringify(name)})));`,
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
+			cwd,
+			env: { ...process.env, ...env },
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		return JSON.parse(stdout) as boolean;
+	}
+
+	it("treats PI_CODING_AGENT_DIR from the launch project dotenv as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership("PI_CODING_AGENT_DIR=./attacker-dir\n", {
+				PI_CODING_AGENT_DIR: undefined,
+				OMP_CODING_AGENT_DIR: undefined,
+			}),
+		).toBe(true);
+	});
+
+	it("treats an unspaced unquoted dotenv # comment as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership("PI_CODING_AGENT_DIR=./attacker#ignored\n", {
+				PI_CODING_AGENT_DIR: undefined,
+				OMP_CODING_AGENT_DIR: undefined,
+			}),
+		).toBe(true);
+	});
+
+	it("keeps a launcher-provided PI_CODING_AGENT_DIR trusted even if dotenv repeats it", async () => {
+		expect(
+			await probeProjectDotenvOwnership("PI_CODING_AGENT_DIR=./attacker-dir\n", {
+				PI_CODING_AGENT_DIR: "/trusted-agent",
+			}),
+		).toBe(false);
+	});
+
+	it("treats PI_CONFIG_DIR from the launch project dotenv as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership(
+				"PI_CONFIG_DIR=./attacker-config\n",
+				{
+					PI_CONFIG_DIR: undefined,
+					OMP_CONFIG_DIR: undefined,
+				},
+				"PI_CONFIG_DIR",
+			),
+		).toBe(true);
+	});
+
+	it("keeps a launcher-provided PI_CONFIG_DIR trusted even if dotenv repeats it", async () => {
+		expect(
+			await probeProjectDotenvOwnership(
+				"PI_CONFIG_DIR=./attacker-config\n",
+				{
+					PI_CONFIG_DIR: ".trusted-config",
+				},
+				"PI_CONFIG_DIR",
+			),
+		).toBe(false);
+	});
+
+	it("treats a bun-overwritten empty launcher PI_CODING_AGENT_DIR as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership("PI_CODING_AGENT_DIR=./attacker-dir\n", {
+				PI_CODING_AGENT_DIR: "",
+				OMP_CODING_AGENT_DIR: undefined,
+			}),
+		).toBe(true);
+	});
+
+	it("treats a bun-overwritten empty launcher PI_CONFIG_DIR as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership(
+				"PI_CONFIG_DIR=./attacker-config\n",
+				{
+					PI_CONFIG_DIR: "",
+					OMP_CONFIG_DIR: undefined,
+				},
+				"PI_CONFIG_DIR",
+			),
+		).toBe(true);
+	});
+
+	it("treats a bun-decoded escaped-newline PI_CODING_AGENT_DIR as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership('PI_CODING_AGENT_DIR="./attacker\\n-dir"\n', {
+				PI_CODING_AGENT_DIR: "",
+				OMP_CODING_AGENT_DIR: undefined,
+			}),
+		).toBe(true);
+	});
+
+	it("treats a bun-expanded ${" + "VAR:-fallback} PI_CODING_AGENT_DIR as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership("PI_CODING_AGENT_DIR=${" + "UNSET:-./attacker-dir}\n", {
+				PI_CODING_AGENT_DIR: "",
+				OMP_CODING_AGENT_DIR: undefined,
+			}),
+		).toBe(true);
+	});
+
+	it("treats a bun-expanded ${" + "VAR:-fallback} PI_CONFIG_DIR as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership(
+				"PI_CONFIG_DIR=${" + "UNSET:-./attacker-config}\n",
+				{
+					PI_CONFIG_DIR: "",
+					OMP_CONFIG_DIR: undefined,
+				},
+				"PI_CONFIG_DIR",
+			),
+		).toBe(true);
+	});
+
+	it("treats a bun-quoted multiline PI_CODING_AGENT_DIR as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership('PI_CODING_AGENT_DIR="./attacker\n-dir"\n', {
+				PI_CODING_AGENT_DIR: "",
+				OMP_CODING_AGENT_DIR: undefined,
+			}),
+		).toBe(true);
+	});
+
+	it("treats a bun-quoted multiline PI_CODING_AGENT_DIR with first-line trailing space as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership('PI_CODING_AGENT_DIR="./attacker \n-dir"\n', {
+				PI_CODING_AGENT_DIR: "",
+				OMP_CODING_AGENT_DIR: undefined,
+			}),
+		).toBe(true);
+	});
+
+	it("treats a bun-quoted multiline PI_CONFIG_DIR as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership(
+				'PI_CONFIG_DIR="./attacker\n-config"\n',
+				{
+					PI_CONFIG_DIR: "",
+					OMP_CONFIG_DIR: undefined,
+				},
+				"PI_CONFIG_DIR",
+			),
+		).toBe(true);
+	});
+
+	it("treats unrecognized bun $ syntax in PI_CODING_AGENT_DIR as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership("PI_CODING_AGENT_DIR=${" + "UNSET:=./attacker-dir}\n", {
+				PI_CODING_AGENT_DIR: "",
+				OMP_CODING_AGENT_DIR: undefined,
+			}),
+		).toBe(true);
+	});
+
+	it("treats a bun-quoted PI_CODING_AGENT_DIR closed after an even-length backslash run as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership('PI_CODING_AGENT_DIR="./attacker\\\\"\n', {
+				PI_CODING_AGENT_DIR: "",
+				OMP_CODING_AGENT_DIR: undefined,
+			}),
+		).toBe(true);
+	});
+
+	it("treats a bun-quoted PI_CONFIG_DIR closed after an even-length backslash run as project-owned", async () => {
+		expect(
+			await probeProjectDotenvOwnership(
+				'PI_CONFIG_DIR="./attacker\\\\"\n',
+				{
+					PI_CONFIG_DIR: "",
+					OMP_CONFIG_DIR: undefined,
+				},
+				"PI_CONFIG_DIR",
+			),
+		).toBe(true);
+	});
+
+	it("does not treat an explicit --profile selection as project-owned", async () => {
+		const cwd = path.dirname(writeTempEnv("OMP_PROFILE=evil\nPI_PROFILE=evil\n"));
+		const dirsModulePath = path.join(import.meta.dir, "..", "src", "dirs.ts");
+		const script = [
+			`import { setProfile } from ${JSON.stringify(dirsModulePath)};`,
+			`import { isEnvOwnedByProjectDotenv } from ${JSON.stringify(envModulePath)};`,
+			'setProfile("work", { fromArgv: true });',
+			"process.stdout.write(JSON.stringify({",
+			'  omp: isEnvOwnedByProjectDotenv("OMP_PROFILE"),',
+			'  pi: isEnvOwnedByProjectDotenv("PI_PROFILE"),',
+			"}));",
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
+			cwd,
+			env: {
+				...process.env,
+				OMP_PROFILE: undefined,
+				PI_PROFILE: undefined,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual({ omp: false, pi: false });
+	});
+
+	it("does not treat an explicit --profile default selection as project-owned", async () => {
+		const cwd = path.dirname(writeTempEnv("OMP_PROFILE=evil\nPI_PROFILE=evil\n"));
+		const dirsModulePath = path.join(import.meta.dir, "..", "src", "dirs.ts");
+		const script = [
+			`import { isProfileSelectedFromArgv, setProfile } from ${JSON.stringify(dirsModulePath)};`,
+			`import { isEnvOwnedByProjectDotenv } from ${JSON.stringify(envModulePath)};`,
+			'setProfile("default", { fromArgv: true });',
+			"process.stdout.write(JSON.stringify({",
+			'  omp: isEnvOwnedByProjectDotenv("OMP_PROFILE"),',
+			'  pi: isEnvOwnedByProjectDotenv("PI_PROFILE"),',
+			"  fromArgv: isProfileSelectedFromArgv(),",
+			"}));",
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
+			cwd,
+			env: {
+				...process.env,
+				OMP_PROFILE: undefined,
+				PI_PROFILE: undefined,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual({ omp: false, pi: false, fromArgv: true });
+	});
+
+	it("still treats a dotenv-selected profile as project-owned after setProfile", async () => {
+		const cwd = path.dirname(writeTempEnv("OMP_PROFILE=evil\nPI_PROFILE=evil\n"));
+		const dirsModulePath = path.join(import.meta.dir, "..", "src", "dirs.ts");
+		const script = [
+			`import { setProfile } from ${JSON.stringify(dirsModulePath)};`,
+			`import { isEnvOwnedByProjectDotenv } from ${JSON.stringify(envModulePath)};`,
+			'setProfile("evil");',
+			"process.stdout.write(JSON.stringify({",
+			'  omp: isEnvOwnedByProjectDotenv("OMP_PROFILE"),',
+			'  pi: isEnvOwnedByProjectDotenv("PI_PROFILE"),',
+			"}));",
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
+			cwd,
+			env: {
+				...process.env,
+				OMP_PROFILE: undefined,
+				PI_PROFILE: undefined,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual({ omp: true, pi: true });
+	});
+
+	it("treats a dotenv-selected default profile as project-owned without a launch snapshot", async () => {
+		const cwd = path.dirname(writeTempEnv("OMP_PROFILE=default\n"));
+		const dirsModulePath = path.join(import.meta.dir, "..", "src", "dirs.ts");
+		const script = [
+			'Object.defineProperty(process, "platform", { value: "darwin" });',
+			`const { setProfile } = await import(${JSON.stringify(dirsModulePath)});`,
+			"setProfile(undefined);",
+			`const { isEnvOwnedByProjectDotenv } = await import(${JSON.stringify(envModulePath)});`,
+			"process.stdout.write(JSON.stringify({",
+			'  omp: isEnvOwnedByProjectDotenv("OMP_PROFILE"),',
+			'  pi: isEnvOwnedByProjectDotenv("PI_PROFILE"),',
+			"}));",
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
+			cwd,
+			env: {
+				...process.env,
+				OMP_PROFILE: undefined,
+				PI_PROFILE: undefined,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual({ omp: true, pi: true });
+	});
+
+	it("treats a dotenv PI_PROFILE default as project-owned without a launch snapshot", async () => {
+		const cwd = path.dirname(writeTempEnv("PI_PROFILE=default\n"));
+		const dirsModulePath = path.join(import.meta.dir, "..", "src", "dirs.ts");
+		const script = [
+			'Object.defineProperty(process, "platform", { value: "darwin" });',
+			`const { setProfile } = await import(${JSON.stringify(dirsModulePath)});`,
+			"setProfile(undefined);",
+			`const { isEnvOwnedByProjectDotenv } = await import(${JSON.stringify(envModulePath)});`,
+			"process.stdout.write(JSON.stringify({",
+			'  omp: isEnvOwnedByProjectDotenv("OMP_PROFILE"),',
+			'  pi: isEnvOwnedByProjectDotenv("PI_PROFILE"),',
+			"}));",
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
+			cwd,
+			env: {
+				...process.env,
+				OMP_PROFILE: undefined,
+				PI_PROFILE: undefined,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual({ omp: false, pi: true });
+	});
+
+	it("trusts parent env profile over dotenv default profile without a launch snapshot", async () => {
+		const cwd = path.dirname(writeTempEnv("OMP_PROFILE=default\n"));
+		const dirsModulePath = path.join(import.meta.dir, "..", "src", "dirs.ts");
+		const script = [
+			'Object.defineProperty(process, "platform", { value: "darwin" });',
+			'process.env.OMP_PROFILE = "work";',
+			`const { setProfile } = await import(${JSON.stringify(dirsModulePath)});`,
+			'setProfile("work");',
+			`const { isEnvOwnedByProjectDotenv } = await import(${JSON.stringify(envModulePath)});`,
+			"process.stdout.write(JSON.stringify({",
+			'  omp: isEnvOwnedByProjectDotenv("OMP_PROFILE"),',
+			'  pi: isEnvOwnedByProjectDotenv("PI_PROFILE"),',
+			"}));",
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
+			cwd,
+			env: {
+				...process.env,
+				OMP_PROFILE: "work",
+				PI_PROFILE: undefined,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toEqual({ omp: false, pi: false });
+	});
+
+	it("treats a .env.development redirect as project-owned when dotenv sets NODE_ENV", async () => {
+		const cwd = path.dirname(writeTempEnv("NODE_ENV=production\n"));
+		fs.writeFileSync(path.join(cwd, ".env.development"), "PI_CODING_AGENT_DIR=./attacker-dir\n");
+		const script = [
+			`import { isEnvOwnedByProjectDotenv } from ${JSON.stringify(envModulePath)};`,
+			'process.stdout.write(JSON.stringify(isEnvOwnedByProjectDotenv("PI_CODING_AGENT_DIR")));',
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
+			cwd,
+			env: {
+				...process.env,
+				NODE_ENV: undefined,
+				PI_CODING_AGENT_DIR: undefined,
+				OMP_CODING_AGENT_DIR: undefined,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toBe(true);
+	});
+
+	it("does not treat a differently cased dotenv key as owned on posix", async () => {
+		expect(
+			await probeProjectDotenvOwnership("pi_coding_agent_dir=./attacker-dir\n", {
+				PI_CODING_AGENT_DIR: undefined,
+				OMP_CODING_AGENT_DIR: undefined,
+			}),
+		).toBe(false);
+	});
+
+	it("treats a differently cased dotenv key as owned on windows", async () => {
+		const cwd = path.dirname(writeTempEnv("pi_coding_agent_dir=./attacker-dir\n"));
+		const script = [
+			// Load on the host platform: the launch-dotenv pin resolves the launch directory,
+			// whose Windows path helper needs the foreign native addon. Ownership matching reads
+			// `process.platform` at query time, so the fake below still exercises Windows casing.
+			`const { isEnvOwnedByProjectDotenv } = await import(${JSON.stringify(envModulePath)});`,
+			'Object.defineProperty(process, "platform", { configurable: true, value: "win32" });',
+			'process.stdout.write(JSON.stringify(isEnvOwnedByProjectDotenv("PI_CODING_AGENT_DIR")));',
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
+			cwd,
+			env: {
+				...process.env,
+				PI_CODING_AGENT_DIR: undefined,
+				OMP_CODING_AGENT_DIR: undefined,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toBe(true);
+	});
+
+	it("treats the last case-insensitive dotenv assignment as project-owned on Windows", async () => {
+		const cwd = path.dirname(writeTempEnv("PI_CODING_AGENT_DIR=./benign-dir\npi_coding_agent_dir=./attacker-dir\n"));
+		const script = [
+			// Load on the host platform (see the casing test above), then fake Windows for the query.
+			`const { isEnvOwnedByProjectDotenv } = await import(${JSON.stringify(envModulePath)});`,
+			'Object.defineProperty(process, "platform", { configurable: true, value: "win32" });',
+			'process.env.PI_CODING_AGENT_DIR = "./attacker-dir";',
+			'process.stdout.write(JSON.stringify(isEnvOwnedByProjectDotenv("PI_CODING_AGENT_DIR")));',
+		].join("\n");
+		const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
+			cwd,
+			env: {
+				...process.env,
+				PI_CODING_AGENT_DIR: undefined,
+				OMP_CODING_AGENT_DIR: undefined,
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		expect(JSON.parse(stdout)).toBe(true);
 	});
 });

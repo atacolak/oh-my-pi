@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { CollabController } from "@oh-my-pi/pi-coding-agent/collab/controller";
 import { BtwController } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/live-command-controller";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { postmortem } from "@oh-my-pi/pi-utils";
 import { useModeHarness } from "./helpers/tcodingagen19";
+
+async function flushMicrotasks(): Promise<void> {
+	await Promise.resolve();
+	await Promise.resolve();
+	await Promise.resolve();
+}
 
 describe("InteractiveMode long shutdown status", () => {
 	const h = useModeHarness({ sessionManager: dir => SessionManager.inMemory(dir) });
@@ -91,5 +98,26 @@ describe("InteractiveMode long shutdown status", () => {
 		for (const call of [dispose, stop, postmortem.quit]) expect(call).toHaveBeenCalledTimes(1);
 		vi.advanceTimersByTime(10_000);
 		expect(h.mode.showStatus).not.toHaveBeenCalled();
+	});
+
+	it("stops collab hosting before awaiting live-mode teardown", async () => {
+		const order: string[] = [];
+		const liveGate = Promise.withResolvers<void>();
+		vi.spyOn(LiveCommandController.prototype, "stop").mockImplementation(async () => {
+			order.push("liveStop:start");
+			await liveGate.promise;
+			order.push("liveStop:done");
+		});
+		vi.spyOn(CollabController.prototype, "shutdown").mockImplementation(async () => {
+			order.push("collabStop");
+		});
+
+		const shutdown = h.mode.shutdown();
+		await flushMicrotasks();
+		expect(order).toEqual(["collabStop", "liveStop:start"]);
+
+		liveGate.resolve();
+		await shutdown;
+		expect(order).toEqual(["collabStop", "liveStop:start", "liveStop:done"]);
 	});
 });

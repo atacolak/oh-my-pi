@@ -98,6 +98,8 @@ export function hostContext(
 		eventBus: undefined,
 		statusLine: { setCollabStatus: noop, setAwaitingAnswer: noop, facts },
 		showStatus: noop,
+		showError: noop,
+		showWarning: noop,
 		collabHost: undefined,
 	};
 	layer(ctx, over);

@@ -560,7 +560,7 @@ export async function runCli(argv: string[]): Promise<void> {
 					`${extracted.resume} belongs to profile "${owner}"; pass --profile ${owner} or drop --profile ${extracted.profile}`,
 				);
 			}
-			setProfile(extracted.profile);
+			setProfile(extracted.profile, { fromArgv: true });
 		} else if (owner !== undefined) {
 			const inherited = resolveProfileEnv(process.env.OMP_PROFILE, process.env.PI_PROFILE);
 			if (inherited !== undefined && inherited !== owner) {

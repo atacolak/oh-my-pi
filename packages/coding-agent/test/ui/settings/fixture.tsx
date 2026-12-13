@@ -43,8 +43,18 @@ export function buildSettings(corpus: CorpusCase): Driven {
 	const settings: SettingsHost = {
 		entries,
 		get: p => values.get(p),
+		getGlobal: p => values.get(p),
+		getProjectScoped: p => values.get(p),
+		getProjectInherited: p => values.get(p),
 		set: (p, value) => void values.set(p, value),
 		unset: p => void values.set(p, entries.find(entry => entry.path === p)?.defaultValue),
+		clearProject: p => {
+			values.set(p, entries.find(entry => entry.path === p)?.defaultValue);
+			return true;
+		},
+		hasProjectConfig: () => false,
+		isCredential: () => false,
+		projectLabel: () => "project",
 		normalizeProviderLimits: normalize,
 		validateProviderLimits: normalize,
 	};

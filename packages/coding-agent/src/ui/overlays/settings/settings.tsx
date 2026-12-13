@@ -38,6 +38,7 @@ import {
 	type SettingDef,
 	type SettingsHost,
 	type SettingTab,
+	type SettingsUiScope,
 	type SubmenuOption,
 } from "../../../config/settings-defs";
 import { sanitizeDisplayLineField, sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
@@ -274,6 +275,13 @@ export function SettingsWindow(props: {
 	 */
 	const live = signal(0);
 	const tab = signal<PageId>("appearance");
+	/**
+	 * The layer the window reads and writes: the project's native config once it exists,
+	 * else the global config. Alt+S switches, so a project value is never silently promoted
+	 * to the global profile and an inherited project value can be overridden in place.
+	 */
+	const scope = signal<SettingsUiScope>(settings.hasProjectConfig() ? "project" : "global");
+	const projectLabel = settings.projectLabel();
 	const preSearchTab = signal<PageId>("appearance");
 	const query = signal<LineState>({ text: "", cursor: 0 });
 	const selected = signal<string | undefined>(undefined);
@@ -310,6 +318,49 @@ export function SettingsWindow(props: {
 	};
 
 	// ── Values ──────────────────────────────────────────────────────────
+
+	/** The configured value of `path` in the selected layer, else its default (never an env override). */
+	const scoped = (path: string): unknown =>
+		scope() === "global" ? settings.getGlobal(path) : settings.getProjectScoped(path);
+
+	const write = (path: string, value: unknown): void => {
+		if (
+			scope() === "project" &&
+			settings.isCredential(path) &&
+			Bun.deepEquals(value, settings.getProjectInherited(path)) &&
+			Bun.deepEquals(scoped(path), settings.getProjectInherited(path))
+		) {
+			return;
+		}
+		settings.set(path, value, scope());
+	};
+
+	/** Removes `path` from the selected layer: a project key inherits, a global key falls to the default. */
+	const clear = (path: string): void => {
+		if (scope() === "project") settings.clearProject(path);
+		else settings.unset(path);
+	};
+
+	/** Writes `value` and reports the change only when the effective value moved (a project layer can shadow it). */
+	const commit = (path: string, value: unknown): void => {
+		const before = settings.get(path);
+		write(path, value);
+		const after = settings.get(path);
+		if (!Bun.deepEquals(before, after)) callbacks.onChange(path, after);
+	};
+
+	const commitClear = (path: string): void => {
+		const before = settings.get(path);
+		clear(path);
+		const after = settings.get(path);
+		if (!Bun.deepEquals(before, after)) callbacks.onChange(path, after);
+	};
+
+	const toggleScope = (): void => {
+		scope.set(scope() === "project" ? "global" : "project");
+		triggerStatusLinePreview();
+		bump();
+	};
 
 	const submenuOptions = (def: SettingDef & { type: "submenu" }): readonly SubmenuOption[] => {
 		if (def.path === "defaultThinkingLevel")
@@ -415,7 +466,7 @@ export function SettingsWindow(props: {
 
 	const toItem = (def: SettingDef): Item | null => {
 		if (def.condition && !def.condition()) return null;
-		const value = settings.get(def.path);
+		const value = scoped(def.path);
 		const changed = isChanged(def, value);
 		const base = {
 			id: def.path,
@@ -563,12 +614,12 @@ export function SettingsWindow(props: {
 
 	const triggerStatusLinePreview = (): void => {
 		callbacks.onStatusLinePreview?.({
-			preset: settings.get("statusLine.preset"),
-			leftSegments: settings.get("statusLine.leftSegments"),
-			rightSegments: settings.get("statusLine.rightSegments"),
-			separator: settings.get("statusLine.separator"),
-			sessionAccent: settings.get("statusLine.sessionAccent"),
-			transparent: settings.get("statusLine.transparent"),
+			preset: scoped("statusLine.preset"),
+			leftSegments: scoped("statusLine.leftSegments"),
+			rightSegments: scoped("statusLine.rightSegments"),
+			separator: scoped("statusLine.separator"),
+			sessionAccent: scoped("statusLine.sessionAccent"),
+			transparent: scoped("statusLine.transparent"),
 		});
 	};
 
@@ -582,20 +633,19 @@ export function SettingsWindow(props: {
 	const cancelPreview = (path: string, before: string): void => {
 		if (path === "theme.dark" || path === "theme.light") void callbacks.onThemePreview?.(before);
 		else if (path === "statusLine.separator")
-			callbacks.onStatusLinePreview?.({ separator: settings.get("statusLine.separator") });
+			callbacks.onStatusLinePreview?.({ separator: scoped("statusLine.separator") });
 		else if (path === "statusLine.contextLine")
-			callbacks.onStatusLinePreview?.({ contextLine: settings.get("statusLine.contextLine") });
-		else if (path === "statusLine.preset")
-			callbacks.onStatusLinePreview?.({ preset: settings.get("statusLine.preset") });
+			callbacks.onStatusLinePreview?.({ contextLine: scoped("statusLine.contextLine") });
+		else if (path === "statusLine.preset") callbacks.onStatusLinePreview?.({ preset: scoped("statusLine.preset") });
 	};
 
 	// ── Writes ──────────────────────────────────────────────────────────
 
 	const setValue = (path: string, value: string): void => {
-		const current = settings.get(path);
+		const current = scoped(path);
 		const def = getSettingDef(entries, path);
 		if ((path === "compaction.thresholdPercent" || path === "compaction.thresholdTokens") && value === "default") {
-			settings.set(path, -1);
+			write(path, -1);
 		} else if (def?.schemaType === "array") {
 			let parsed: unknown;
 			try {
@@ -604,7 +654,7 @@ export function SettingsWindow(props: {
 				throw new Error(`Invalid array JSON for ${path}`);
 			}
 			if (!Array.isArray(parsed)) throw new Error(`Invalid array JSON for ${path}`);
-			settings.set(path, parsed);
+			write(path, parsed);
 		} else if (def?.schemaType === "record") {
 			let parsed: unknown;
 			try {
@@ -614,16 +664,13 @@ export function SettingsWindow(props: {
 			}
 			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
 				throw new Error(`Invalid record JSON for ${path}`);
-			settings.set(
-				path,
-				path === "providers.maxInFlightRequests" ? settings.validateProviderLimits(parsed) : parsed,
-			);
+			write(path, path === "providers.maxInFlightRequests" ? settings.validateProviderLimits(parsed) : parsed);
 		} else if (typeof current === "number") {
-			settings.set(path, Number(value));
+			write(path, Number(value));
 		} else if (typeof current === "boolean") {
-			settings.set(path, value === "true");
+			write(path, value === "true");
 		} else {
-			settings.set(path, value);
+			write(path, value);
 		}
 	};
 
@@ -631,13 +678,10 @@ export function SettingsWindow(props: {
 	const applyCycle = (item: Item, value: string): void => {
 		const def = item.def!;
 		if (def.type === "boolean") {
-			const on = value === "true";
-			settings.set(def.path, on);
-			callbacks.onChange(def.path, on);
+			commit(def.path, value === "true");
 			if (def.tab === "appearance") triggerStatusLinePreview();
 		} else {
-			settings.set(def.path, value);
-			callbacks.onChange(def.path, value);
+			commit(def.path, value);
 			if (searching() && def.tab === "appearance") triggerStatusLinePreview();
 		}
 		bump();
@@ -709,26 +753,37 @@ export function SettingsWindow(props: {
 				});
 				return;
 			case "text": {
-				const text = textValue(settings.get(def.path));
+				const text = textValue(scoped(def.path));
 				editing.set({ kind: "text", row: id, line: { text, cursor: text.length } });
 				return;
 			}
 			case "multiselect":
 				editing.set({ kind: "multi", row: id, option: def.options[0]?.value ?? "" });
 				return;
-			case "providerLimits":
+			case "providerLimits": {
+				let before: unknown;
+				const scopedHost: SettingsHost = {
+					...settings,
+					get: path => scoped(path),
+					set: (path, value) => {
+						before = settings.get(path);
+						write(path, value);
+					},
+				};
 				editing.set({
 					kind: "limits",
 					row: id,
-					editor: createProviderLimitsEditor(settings, context.providers, {
-						onChange: value => {
-							callbacks.onChange("providers.maxInFlightRequests", value);
+					editor: createProviderLimitsEditor(scopedHost, context.providers, {
+						onChange: () => {
+							const after = settings.get("providers.maxInFlightRequests");
+							if (!Bun.deepEquals(before, after)) callbacks.onChange("providers.maxInFlightRequests", after);
 							bump();
 						},
 						onClose: closeEditor,
 					}),
 				});
 				return;
+			}
 		}
 	};
 
@@ -736,8 +791,7 @@ export function SettingsWindow(props: {
 	const pickMenu = (open: MenuEditing, value: string): void => {
 		const def = getSettingDef(entries, open.row);
 		if (!def) return;
-		setValue(def.path, value);
-		callbacks.onChange(def.path, value);
+		commit(def.path, value);
 		closeEditor();
 	};
 
@@ -768,14 +822,16 @@ export function SettingsWindow(props: {
 		const def = getSettingDef(entries, open.row);
 		if (!def) return;
 		const value = open.line.text;
+		const before = settings.get(def.path);
 		try {
-			if (value === "") settings.unset(def.path);
+			if (value === "") clear(def.path);
 			else setValue(def.path, value);
 		} catch (error) {
 			editing.set({ ...open, error: error instanceof Error ? error.message : String(error) });
 			return;
 		}
-		callbacks.onChange(def.path, settings.get(def.path));
+		const after = settings.get(def.path);
+		if (!Bun.deepEquals(before, after)) callbacks.onChange(def.path, after);
 		closeEditor();
 	};
 
@@ -783,8 +839,7 @@ export function SettingsWindow(props: {
 		const def = getSettingDef(entries, id);
 		if (def?.type !== "multiselect") return;
 		const next = values.filter(value => def.options.some(option => option.value === value));
-		settings.set(def.path, next);
-		callbacks.onChange(def.path, next);
+		commit(def.path, next);
 		if (editing()?.row === id) live.set(live() + 1);
 		else bump();
 	};
@@ -932,6 +987,11 @@ export function SettingsWindow(props: {
 		// An open menu's list keys and an open multi-select are the widget's.
 		if (open) return false;
 
+		if (key.id === "alt+s") {
+			toggleScope();
+			return true;
+		}
+
 		if (searching()) {
 			if (nav === "escape") endSearch(true);
 			else if (key.id === "tab") jumpSearchTab(1);
@@ -957,6 +1017,15 @@ export function SettingsWindow(props: {
 			const page = pluginsPage();
 			if (page) return page.key(key);
 			if (nav === "escape") callbacks.onCancel();
+			return true;
+		}
+
+		if (scope() === "project" && key.id === "delete") {
+			const id = selectedId();
+			if (id !== undefined) {
+				commitClear(id);
+				bump();
+			}
 			return true;
 		}
 
@@ -1071,8 +1140,7 @@ export function SettingsWindow(props: {
 		const item = findItem(id);
 		if (value === null) {
 			if (editing()) cancelEditor();
-			settings.unset(def.path);
-			callbacks.onChange(def.path, settings.get(def.path));
+			commitClear(def.path);
 			if (def.tab === "appearance") triggerStatusLinePreview();
 			bump();
 			return;
@@ -1139,7 +1207,7 @@ export function SettingsWindow(props: {
 		let count = 0;
 		for (const def of getSettingsForTab(entries, id)) {
 			if (def.condition && !def.condition()) continue;
-			if (isChanged(def, settings.get(def.path))) count++;
+			if (isChanged(def, scoped(def.path))) count++;
 		}
 		return count;
 	};
@@ -1155,7 +1223,7 @@ export function SettingsWindow(props: {
 
 	const control = (item: Item): TspPrefsControl | undefined => {
 		const def = item.def!;
-		const value = settings.get(def.path);
+		const value = scoped(def.path);
 		switch (def.type) {
 			case "boolean":
 				return { k: "switch", on: value === true };
@@ -1285,7 +1353,12 @@ export function SettingsWindow(props: {
 		const open = editing();
 		const page = pluginsPage();
 		return {
-			title: "Settings",
+			title:
+				tab() === PLUGINS_PAGE
+					? "Settings"
+					: scope() === "project"
+						? `Settings · ${projectLabel}`
+						: "Settings · global",
 			values,
 			headless,
 			sidebar,

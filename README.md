@@ -122,6 +122,16 @@
 >
 > Not stacked on other capabilities; merged into `runtime` independently.
 
+> ## `cap/settings-project-scope` — project-scoped `/settings`
+>
+> Durable local capability: `/settings` reads and writes the project settings layer correctly.
+>
+> - **Daily composition:** [`runtime`](https://github.com/atacolak/oh-my-pi/tree/runtime)
+> - **Upstream PR:** [#9363](https://github.com/can1357/oh-my-pi/pull/9363) — respect project scope in `/settings`
+> - **Upstream base:** [OMP 19.6.0 (`f8e5b80`)](https://github.com/can1357/oh-my-pi/tree/f8e5b80af1229795be26731e0904864a0090f3de)
+>
+> PR head `fix/settings-project-scope` stays independently reviewable without this banner.
+
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
 </p>

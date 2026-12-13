@@ -510,7 +510,7 @@ export class SelectorController {
 								providers: [
 									...new Set(this.ctx.session.getAvailableModels().map(model => model.provider)),
 								].sort((a, b) => a.localeCompare(b)),
-								settings: createSettingsHost(),
+								settings: createSettingsHost(getProjectDir()),
 								plugins: createPluginSettingsHost(getProjectDir()),
 								composerPreviewStatus: {
 									settings: this.ctx.statusLine.settings,

@@ -145,6 +145,10 @@
 ### Fixed
 
 - Models that no role owns now use the configured default retry fallback chain when that chain still has a candidate.
+### Fixed
+
+- Fixed `/settings` silently writing project-shadowed edits to the global profile by adding explicit project/global scopes and project override inheritance. ([#8208](https://github.com/can1357/oh-my-pi/issues/8208))
+- Fixed repeated project settings edits being discarded when another process changes a different setting before the save.
 ## [19.6.0] - 2026-12-12
 
 ### Added

@@ -173,12 +173,7 @@ import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "./plan-mode/settings";
 import { cfgAdvisorEnabled } from "./advisor/settings";
 import { syncRelayInstallsOnStartup } from "./tools/browser/relay/installs";
 import { claimTerminal } from "./tools/browser/terminal-owner";
-import {
-	cfgAsyncPrintWake,
-	cfgLaunchPersist,
-	cfgReadSummarizeEnabled,
-	cfgToolsApprovalMode,
-} from "./tools/settings";
+import { cfgAsyncPrintWake, cfgLaunchPersist, cfgReadSummarizeEnabled, cfgToolsApprovalMode } from "./tools/settings";
 import {
 	cfgAutocompleteMaxVisible,
 	cfgAutoResume,

@@ -16,10 +16,7 @@ import {
  * environment over every settings layer, and an override is written only when the variable is
  * unset. The agent's value then wins over persisted settings.
  */
-export function applyAgentMemoryPolicy(
-	settings: Settings,
-	policy: boolean | AgentMemoryPolicy | undefined,
-): void {
+export function applyAgentMemoryPolicy(settings: Settings, policy: boolean | AgentMemoryPolicy | undefined): void {
 	if (typeof policy !== "object" || policy === null) return;
 	if (policy?.autoRetain !== undefined && cfgHindsightAutoRetain.envValue() === undefined) {
 		cfgHindsightAutoRetain.override(settings, policy.autoRetain);

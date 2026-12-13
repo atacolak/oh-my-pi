@@ -131,7 +131,7 @@ Defaults below are the built-in values. `omp config get <key>` shows what is in 
 | Setting | Default | What it does |
 |---|---|---|
 | `steeringMode` | `one-at-a-time` | How messages you send during a turn are delivered: `one-at-a-time` or `all`. |
-| `followUpMode` | `one-at-a-time` | How queued follow-ups are delivered after a turn ends. |
+| `followUpMode` | `all` | How queued follow-ups are delivered after a turn ends: `all` or `one-at-a-time`. |
 | `interruptMode` | `immediate` | Whether a steering message interrupts running tools (`immediate`) or waits (`wait`). |
 | `doubleEscapeAction` | `rewind` | What pressing Escape twice does: `rewind`, `tree`, or `none`. |
 | `tui.vimMode` | `false` | Vim-style editing in the prompt. |

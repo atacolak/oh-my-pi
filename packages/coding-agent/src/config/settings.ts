@@ -3213,6 +3213,7 @@ export class Settings {
 	/** Adopts the read-side state of a project read whose layer is being committed. */
 	#commitProjectRead(result: ProjectSettingsReadResult): void {
 		this.#projectFileSettings = result.fileSettings;
+		this.#projectSettingsLayers = result.layers;
 		this.#projectWithoutNative = result.withoutNative;
 		this.#projectConfigExists = result.configExists;
 		this.#projectShellPathSource = result.shellPathSource;
@@ -4781,6 +4782,10 @@ export class Settings {
 				const source = loaded.generation.kind === "content" ? loaded.generation.source : "";
 				await this.#writeYamlAtomically(writePath, reconcileYamlConfig(writePath, source, projectSettings));
 				this.#projectFileSettings = structuredClone(projectSettings);
+				this.#projectSettingsLayers = [
+					...this.#projectSettingsLayers.slice(0, -1),
+					structuredClone(projectSettings),
+				];
 				this.#project = this.#deepMerge(structuredClone(this.#projectWithoutNative), this.#projectFileSettings, {
 					arrays: "combine",
 				});

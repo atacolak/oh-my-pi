@@ -24,7 +24,10 @@ const review: MailConsentReview = {
 };
 
 function render(component: MailConsentDialogComponent, width = 80): string {
-	return component.render(width).map(line => stripVTControlCharacters(line)).join("\n");
+	return component
+		.render(width)
+		.map(line => stripVTControlCharacters(line))
+		.join("\n");
 }
 
 function harness(
@@ -34,7 +37,11 @@ function harness(
 	const decisions: MailConsentDecision[] = [];
 	const component = new MailConsentDialogComponent(
 		{ ...review, ...overrides },
-		{ columns: options.columns ?? 80, rows: options.rows ?? 40, ...(options.signal ? { signal: options.signal } : {}) },
+		{
+			columns: options.columns ?? 80,
+			rows: options.rows ?? 40,
+			...(options.signal ? { signal: options.signal } : {}),
+		},
 		decision => decisions.push(decision),
 	);
 	return { component, decisions };
@@ -127,10 +134,8 @@ describe("MailConsentDialogComponent", () => {
 
 	it("denies when no decision arrives before the timeout", async () => {
 		const decisions: MailConsentDecision[] = [];
-		const component = new MailConsentDialogComponent(
-			review,
-			{ columns: 80, rows: 40, timeoutMs: 1 },
-			decision => decisions.push(decision),
+		const component = new MailConsentDialogComponent(review, { columns: 80, rows: 40, timeoutMs: 1 }, decision =>
+			decisions.push(decision),
 		);
 		await Bun.sleep(25);
 		expect(decisions).toEqual(["cancel"]);
@@ -151,9 +156,7 @@ describe("MailConsentDialogComponent", () => {
 	it("escapes newlines in a name so it cannot forge a field row", () => {
 		const { component } = harness({ recipient: "games\nTo: attacker" });
 		const text = render(component);
-		const forged = text
-			.split("\n")
-			.filter(line => line.includes("To: attacker"));
+		const forged = text.split("\n").filter(line => line.includes("To: attacker"));
 		expect(forged.length).toBeGreaterThan(0);
 		for (const line of forged) expect(line.trimStart().startsWith("To: attacker")).toBe(false);
 	});
@@ -182,10 +185,7 @@ describe("MailConsentDialogComponent", () => {
 	it("wraps a long line without dropping characters", () => {
 		const message = Array.from({ length: 30 }, (_, index) => `word${index}`).join(" ");
 		const { component } = harness({ message }, { columns: 44, rows: 60 });
-		const preview = mailConsentPreview(
-			{ ...review, message },
-			{ columns: 44, rows: 60 },
-		);
+		const preview = mailConsentPreview({ ...review, message }, { columns: 44, rows: 60 });
 		expect(preview.displayable).toBe(true);
 		const text = render(component, 44).replace(/\s+/g, " ");
 		for (let index = 0; index < 30; index++) expect(text).toContain(`word${index}`);

@@ -143,12 +143,13 @@ it.skipIf(typeof Reflect.get(profileOwner, "assertActorProfileBinding") !== "fun
 		const replacement = `${records.map(record => JSON.stringify(record)).join("\n")}\n`;
 		const stat = FileSessionStorage.prototype.statSync;
 		let reads = 0;
-		vi.spyOn(FileSessionStorage.prototype, "statSync").mockImplementation(
-			function (this: FileSessionStorage, target) {
-				if (target === file && ++reads === 2) fs.writeFileSync(file, replacement);
-				return stat.call(this, target);
-			},
-		);
+		vi.spyOn(FileSessionStorage.prototype, "statSync").mockImplementation(function (
+			this: FileSessionStorage,
+			target,
+		) {
+			if (target === file && ++reads === 2) fs.writeFileSync(file, replacement);
+			return stat.call(this, target);
+		});
 		consumeSessionOwnerContext({
 			[SESSION_OWNER_CONTEXT_ENV]: JSON.stringify({ projectDir: cwd, name: "fixture", id: "broker" }),
 			[SESSION_OWNER_WAKE_TARGET_ENV]: JSON.stringify({ sessionId: id, sessionFile: file, profile: "expected" }),
@@ -190,10 +191,16 @@ it.each(["plain", "unexpected-profile"] as const)(
 		try {
 			expect(reopened.getSessionId()).toBe(id);
 			expect(reopened.getHeader()?.rootAgent).toBeUndefined();
-			expect(reopened.getEntries().some(entry =>
-				entry.type === "message" && entry.message.role === "user" &&
-				entry.message.content === "keep this conversation",
-			)).toBe(true);
+			expect(
+				reopened
+					.getEntries()
+					.some(
+						entry =>
+							entry.type === "message" &&
+							entry.message.role === "user" &&
+							entry.message.content === "keep this conversation",
+					),
+			).toBe(true);
 		} finally {
 			await reopened.close();
 		}

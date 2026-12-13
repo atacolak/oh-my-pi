@@ -1,5 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { type Agent, type AgentMessage, type AgentTool, type AgentToolContext, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import {
+	type Agent,
+	type AgentMessage,
+	type AgentTool,
+	type AgentToolContext,
+	Tokenizer,
+} from "@oh-my-pi/pi-agent-core";
 import type { Model, Tool } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
@@ -34,6 +40,7 @@ import {
 	setActiveSkills,
 	withExplicitSkills,
 } from "../extensibility/skills";
+import { selectSkills, type SkillLoadPolicy } from "../extensibility/skill-load-policy";
 import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
@@ -278,6 +285,8 @@ interface SessionToolsOptions {
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
 	skillsReloadable?: boolean;
+	/** Root profile visibility: rediscovery never widens past this policy. */
+	skillLoadPolicy?: SkillLoadPolicy;
 	/** Receives every accepted effective context assembly. */
 	onContextAssembly?: (receipt: ContextAssemblyReceipt) => void;
 	/** Host identity fence for receipts; defaults to the live session/model. */
@@ -744,6 +753,7 @@ export class SessionTools {
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
+	#skillLoadPolicy: SkillLoadPolicy | undefined;
 	/** Explicit `skillPaths` skills, re-added to every discovery so a reload keeps them. */
 	#explicitSkills: Skill[];
 	/** Skill names extensions hid from the listing (`ctx.hideSkill`); replaced, never mutated, on change. */
@@ -814,6 +824,7 @@ export class SessionTools {
 		this.#skillWarnings = options.skillWarnings ?? [];
 		this.#skillsSettings = options.skillsSettings;
 		this.#skillsReloadable = options.skillsReloadable ?? true;
+		this.#skillLoadPolicy = options.skillLoadPolicy;
 		this.#explicitSkills = options.explicitSkills ?? [];
 		// Seed from the construction slate (top-level tools plus tool command mounts).
 		// Left empty, getEnabledToolNames() falls back to live agent.state.tools,
@@ -910,6 +921,15 @@ export class SessionTools {
 		this.#turnSystemPromptOverride = prompt;
 		this.#lastTurnSystemPromptOverride = { prompt, base };
 		this.#host.agent.setSystemPrompt(prompt);
+		this.#publishContextAssembly({
+			basePrompt: base,
+			effectivePrompt: prompt,
+			composition: this.#basePromptComposition,
+			overridden: true,
+			toolNames: this.getActiveToolNames(),
+			mounted: [...(this.#toolCommands?.mountedNames ?? [])],
+			tools: this.#host.agent.state.tools,
+		});
 	}
 
 	/**
@@ -923,6 +943,7 @@ export class SessionTools {
 	/** Drops the active per-turn override; later rebuilds fall back to the base prompt. */
 	clearTurnSystemPromptOverride(): void {
 		this.#turnSystemPromptOverride = undefined;
+		this.#overrideContextAssembly = undefined;
 	}
 
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
@@ -1024,15 +1045,16 @@ export class SessionTools {
 			clearPluginRootsAndCaches();
 			resetCapabilities();
 			const { discovered, skillsSettings } = await this.#discoverSkills();
+			const visible = selectSkills(discovered.skills, this.#skillLoadPolicy);
 			const held = new Set(this.#skills.map(skill => `${skill.name}\0${skill.filePath}`));
 			if (
-				discovered.skills.length === this.#skills.length &&
-				discovered.skills.every(skill => held.has(`${skill.name}\0${skill.filePath}`))
+				visible.length === this.#skills.length &&
+				visible.every(skill => held.has(`${skill.name}\0${skill.filePath}`))
 			) {
 				return this.#skills;
 			}
 			const published = getActiveSkills() === this.#skills;
-			this.#skills = discovered.skills;
+			this.#skills = visible;
 			this.#skillWarnings = discovered.warnings;
 			this.#skillsSettings = skillsSettings;
 			if (published) setActiveSkills(this.#skills);
@@ -3508,6 +3530,15 @@ export class SessionTools {
 				this.#lastAppliedToolSignature = signature;
 				this.#promptToolShapes = catalogShapes(built.toolCatalog);
 				this.#recordPromptRoster(activeToolNames);
+				this.#basePromptComposition = built.composition;
+				this.#publishContextAssembly({
+					basePrompt: this.#baseSystemPrompt,
+					composition: built.composition,
+					overridden: false,
+					toolNames: activeToolNames,
+					mounted: [...(this.#toolCommands?.mountedNames ?? [])],
+					tools: this.#host.agent.state.tools,
+				});
 				return true;
 			},
 		};

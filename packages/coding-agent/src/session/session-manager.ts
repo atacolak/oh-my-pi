@@ -2838,6 +2838,8 @@ export class SessionManager {
 			...origin,
 			providerPromptCacheKey: options?.providerPromptCacheKey,
 			taskPromptCacheKey: options?.taskPromptCacheKey,
+			rootAgent: options?.rootAgent,
+			rootAgentCwd: options?.rootAgentCwd,
 		};
 		const workspace = normalizeSessionWorkspace({
 			cwd: this.#cwd,
@@ -3420,7 +3422,16 @@ export class SessionManager {
 				? await this.resolveBranchOrigin(null)
 				: undefined;
 		await this.#drainAndCloseWriter();
-		const sessionFile = this.#resetToNewSession(options, undefined, origin);
+		const sessionFile = this.#resetToNewSession(
+			{
+				...options,
+				rootAgent: options?.rootAgent ?? this.#header.rootAgent,
+				rootAgentCwd:
+					options?.rootAgentCwd ?? (options?.rootAgent === undefined ? this.#header.rootAgentCwd : undefined),
+			},
+			undefined,
+			origin,
+		);
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
 	}
@@ -3545,6 +3556,8 @@ export class SessionManager {
 			taskPromptCacheKey: this.#header.taskPromptCacheKey,
 			inheritedThroughEntryId: inheritedPrefixEnd(this.#header.inheritedThroughEntryId, this.#entries),
 			forkBaseline: subagentTree && this.#forkBaseline(subagentTree),
+			rootAgent: this.#header.rootAgent,
+			rootAgentCwd: this.#header.rootAgentCwd,
 		};
 		this.#sessionName = this.#header.title;
 		this.#titleSource = this.#header.titleSource;
@@ -5783,6 +5796,8 @@ export class SessionManager {
 				providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(sourceHeader),
 				taskPromptCacheKey: sourceHeader?.taskPromptCacheKey,
 				sessionId: options?.sessionId,
+				rootAgent: sourceHeader?.rootAgent,
+				rootAgentCwd: sourceHeader?.rootAgentCwd,
 			},
 			options?.sessionFile,
 		);

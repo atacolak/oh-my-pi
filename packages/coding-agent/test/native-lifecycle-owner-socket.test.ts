@@ -119,6 +119,7 @@ async function createFixture(responses: MockHandler[]): Promise<Fixture> {
 			getApiKey: () => "test-key",
 			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
 			isProviderDiscoveryPending: () => false,
+			isUsingSubscription: () => false,
 			hasProvider: () => true,
 			getAll: () => [model],
 			getProviderModels: () => [model],

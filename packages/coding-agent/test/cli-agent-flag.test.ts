@@ -151,11 +151,10 @@ describe("parseArgs — --agent flag", () => {
 describe("restartArgv — --agent flags", () => {
 	it("keeps --agent and --agent-cwd as configuration flags across /restart", () => {
 		expect(
-			restartArgv(
-				["--agent", "runtime-maintainer", "--agent-cwd", "/roles", "--cwd", "/work", "open ubereats"],
-				"sid",
-			),
-		).toEqual(["--agent", "runtime-maintainer", "--agent-cwd", "/roles", "--cwd", "/work", "--restore", "sid"]);
+			restartArgv(["--agent", "runtime-maintainer", "--agent-cwd", "/roles", "--cwd", "/work", "open ubereats"], {
+				"--cwd": true,
+			}),
+		).toEqual(["--agent", "runtime-maintainer", "--agent-cwd", "/roles"]);
 	});
 });
 
@@ -265,7 +264,7 @@ describe("buildSessionOptions — --agent", () => {
 		authStorage = await AuthStorage.create(":memory:");
 		const registry = new ModelRegistry(authStorage);
 		const settings = Settings.isolated({
-			"async.enabled": false,
+			"async.printWake": false,
 			"marketplace.autoUpdate": "off",
 		});
 		const parsed = parseArgs(argv);
@@ -357,8 +356,6 @@ describe("buildSessionOptions — --agent", () => {
 				authStorage,
 				modelRegistry: new ModelRegistry(authStorage, path.join(cwd, "models.yml")),
 				settings: Settings.isolated({
-					"skills.enableCodexUser": false,
-					"skills.enableClaudeUser": false,
 					"skills.enableClaudeProject": false,
 					"skills.enablePiUser": false,
 					"skills.enablePiProject": true,
@@ -501,7 +498,7 @@ describe("buildSessionOptions — --agent", () => {
 			authStorage = await AuthStorage.create(":memory:");
 			const registry = new ModelRegistry(authStorage);
 			const settings = Settings.isolated({
-				"async.enabled": false,
+				"async.printWake": false,
 				"marketplace.autoUpdate": "off",
 			});
 			const parsed = parseArgs(["--continue"]);
@@ -584,7 +581,7 @@ describe("buildSessionOptions — --agent", () => {
 				authStorage = await AuthStorage.create(":memory:");
 				const registry = new ModelRegistry(authStorage);
 				const settings = Settings.isolated({
-					"async.enabled": false,
+					"async.printWake": false,
 					"marketplace.autoUpdate": "off",
 				});
 				const parsed = parseArgs([...argv]);
@@ -623,7 +620,7 @@ describe("buildSessionOptions — --agent", () => {
 			authStorage = await AuthStorage.create(":memory:");
 			const registry = new ModelRegistry(authStorage);
 			const settings = Settings.isolated({
-				"async.enabled": false,
+				"async.printWake": false,
 				"marketplace.autoUpdate": "off",
 			});
 			const parsed = parseArgs(["--agent", "hidden-probe", "--continue"]);
@@ -650,7 +647,7 @@ describe("buildSessionOptions — --agent", () => {
 			authStorage = await AuthStorage.create(":memory:");
 			const registry = new ModelRegistry(authStorage);
 			const settings = Settings.isolated({
-				"async.enabled": false,
+				"async.printWake": false,
 				"marketplace.autoUpdate": "off",
 			});
 			const parsed = parseArgs(["--continue"]);
@@ -787,7 +784,7 @@ describe("createAgentSession — agentMemory", () => {
 		authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		authStorage.keys.setRuntime("openai", "test-key");
 		const settings = Settings.isolated({
-			"async.enabled": false,
+			"async.printWake": false,
 			"marketplace.autoUpdate": "off",
 		});
 		const created = await createAgentSession({

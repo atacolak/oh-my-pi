@@ -426,10 +426,7 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 			sessionFile: expected.manager.getCanonicalSessionFile(),
 			bootId: readRuntimeBootIdentity().bootId,
 		});
-		await waitFor(
-			() => expected.session.readAgentMail().total === 1,
-			"canonical prefix recipient to store mail",
-		);
+		await waitFor(() => expected.session.readAgentMail().total === 1, "canonical prefix recipient to store mail");
 		expect(expected.session.readAgentMail().messages[0]!.folder).toBe("inbox");
 		expect(wrong.session.readAgentMail().total).toBe(0);
 		expect(readRequests(expected).total).toBe(0);
@@ -593,30 +590,32 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 		}
 		for (const field of ["sessionId", "sessionFile", "bootId"] as const) {
 			const send = RpcClient.prototype.send;
-			const altered = spyOn(RpcClient.prototype, "send").mockImplementation(
-				async function (this: RpcClient, command, timeout): Promise<RpcResponse> {
-					const response = await send.call(this, command, timeout);
-					if (
-						command.type === "get_refresh_preflight" &&
-						response.success &&
-						response.command === "get_refresh_preflight" &&
-						response.data.restartReceipt?.sessionId === bob.session.sessionId
-					) {
-						const receipt = response.data.restartReceipt;
-						return {
-							...response,
-							data: {
-								...response.data,
-								restartReceipt: {
-									...receipt,
-									[field]: `${receipt[field]}-stale`,
-								},
+			const altered = spyOn(RpcClient.prototype, "send").mockImplementation(async function (
+				this: RpcClient,
+				command,
+				timeout,
+			): Promise<RpcResponse> {
+				const response = await send.call(this, command, timeout);
+				if (
+					command.type === "get_refresh_preflight" &&
+					response.success &&
+					response.command === "get_refresh_preflight" &&
+					response.data.restartReceipt?.sessionId === bob.session.sessionId
+				) {
+					const receipt = response.data.restartReceipt;
+					return {
+						...response,
+						data: {
+							...response.data,
+							restartReceipt: {
+								...receipt,
+								[field]: `${receipt[field]}-stale`,
 							},
-						};
-					}
-					return response;
-				},
-			);
+						},
+					};
+				}
+				return response;
+			});
 			try {
 				const result = await sendMail(alice, { to: bob.session.sessionId, message: `stale ${field}` });
 				expect(result.status).toBe("refused");
@@ -819,11 +818,7 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 			dialogs += 1;
 			return "once";
 		};
-		const approved = await sendMail(
-			alice,
-			{ to: bob.session.sessionId, message: "existing grant" },
-			{ approve },
-		);
+		const approved = await sendMail(alice, { to: bob.session.sessionId, message: "existing grant" }, { approve });
 		expect(approved.status).toBe("accepted");
 		expect(dialogs).toBe(0);
 		expect(bob.session.readAgentMail().total).toBe(1);
@@ -844,13 +839,17 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 		const alice = await createOwner(homes, { name: "review-alice", toolNames: ["agent_mail"] });
 		const bob = await createOwner(homes, { name: "review-bob" });
 		const peer = alice.session.sessionId;
-		const result = await sendMail(alice, { to: bob.session.sessionId, message: "outdated review" }, {
-			approve: async () => {
-				// A reset still displays as unknown, but invalidates the decision being reviewed.
-				await bob.session.setAgentMailContact({ peer, rule: "reset" });
-				return "always";
+		const result = await sendMail(
+			alice,
+			{ to: bob.session.sessionId, message: "outdated review" },
+			{
+				approve: async () => {
+					// A reset still displays as unknown, but invalidates the decision being reviewed.
+					await bob.session.setAgentMailContact({ peer, rule: "reset" });
+					return "always";
+				},
 			},
-		});
+		);
 		expect(result).toMatchObject({ status: "refused", code: "mail_policy_changed" });
 		expect(bob.session.getAgentMailPolicy(peer).rule).toBe("unknown");
 		expect(bob.session.readAgentMail().total).toBe(0);
@@ -915,14 +914,16 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 		await allowMailFrom(bob, alice);
 		await allowMailFrom(alice, bob);
 		const send = RpcClient.prototype.send;
-		const lostAck = spyOn(RpcClient.prototype, "send").mockImplementation(
-			async function (this: RpcClient, command, timeout): Promise<RpcResponse> {
-				const response = await send.call(this, command, timeout);
-				if (command.type === "agent_mail_deliver_consented" && command.recipientSessionId === bob.session.sessionId)
-					throw new Error("fixture: receipt lost after native admission");
-				return response;
-			},
-		);
+		const lostAck = spyOn(RpcClient.prototype, "send").mockImplementation(async function (
+			this: RpcClient,
+			command,
+			timeout,
+		): Promise<RpcResponse> {
+			const response = await send.call(this, command, timeout);
+			if (command.type === "agent_mail_deliver_consented" && command.recipientSessionId === bob.session.sessionId)
+				throw new Error("fixture: receipt lost after native admission");
+			return response;
+		});
 		try {
 			expect(
 				(
@@ -1065,8 +1066,7 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 			await sourceClient.stop();
 		}
 		expect((await pending).status).toBe("unknown");
-		const deliveries = () =>
-			silent.captured.filter(frame => frame.type === "agent_mail_deliver_consented").length;
+		const deliveries = () => silent.captured.filter(frame => frame.type === "agent_mail_deliver_consented").length;
 		expect(deliveries()).toBe(1);
 		await Bun.sleep(100);
 		expect(deliveries()).toBe(1);
@@ -1447,12 +1447,14 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 		await allowMailFrom(bob, alice);
 		const types: string[] = [];
 		const send = RpcClient.prototype.send;
-		const observed = spyOn(RpcClient.prototype, "send").mockImplementation(
-			async function (this: RpcClient, command, timeout): Promise<RpcResponse> {
-				types.push(command.type);
-				return send.call(this, command, timeout);
-			},
-		);
+		const observed = spyOn(RpcClient.prototype, "send").mockImplementation(async function (
+			this: RpcClient,
+			command,
+			timeout,
+		): Promise<RpcResponse> {
+			types.push(command.type);
+			return send.call(this, command, timeout);
+		});
 		const client = await socketClient(alice);
 		try {
 			const api = new NativeSessionApi({
@@ -1729,10 +1731,7 @@ describe("native agent mail between two real socket owners (mocked agent-loop)",
 
 		const reopened = await reopenOwner(sessionFile, bob.dir);
 		const inbox = reopened.session.readAgentMail();
-		expect(inbox.messages.map(record => record.body)).toEqual([
-			"offline always first",
-			"offline always second",
-		]);
+		expect(inbox.messages.map(record => record.body)).toEqual(["offline always first", "offline always second"]);
 		expect(inbox.messages[0]!.target.bootId).toBeNull();
 		expect(readRequests(reopened).total).toBe(0);
 		expect(userTexts(reopened)).toEqual([]);

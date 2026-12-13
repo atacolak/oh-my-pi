@@ -98,7 +98,9 @@ async function consult(
 	if (signal?.aborted) return "cancel";
 	const call = new AbortController();
 	const relayAbort = () => call.abort();
-	const relays = [scope.lifetime.signal, signal].filter((candidate): candidate is AbortSignal => candidate !== undefined);
+	const relays = [scope.lifetime.signal, signal].filter(
+		(candidate): candidate is AbortSignal => candidate !== undefined,
+	);
 	for (const relay of relays) relay.addEventListener("abort", relayAbort, { once: true });
 	if (relays.some(relay => relay.aborted)) call.abort();
 	try {

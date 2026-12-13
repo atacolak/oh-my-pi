@@ -59,6 +59,8 @@ export interface BashSessionTransition {
 
 /** Capabilities the bash runner borrows from its owning session. */
 export interface BashRunnerHost {
+	/** True once the owning session began disposal; a late admission refuses. */
+	isDisposed?(): boolean;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -90,6 +92,7 @@ export class BashRunner {
 		onChunk?: (chunk: string) => void,
 		options?: BashExecuteOptions,
 	): Promise<BashResult> {
+		this.#assertExecutionAllowed();
 		const target = this.#captureSessionTarget();
 		let targetTransferred = false;
 		const excludeFromContext = options?.excludeFromContext === true;
@@ -105,6 +108,7 @@ export class BashRunner {
 					excludeFromContext,
 					cwd,
 				});
+				this.#assertExecutionAllowed();
 				if (hookResult?.result) {
 					this.#abortControllers.delete(abortController);
 					targetTransferred = true;
@@ -128,6 +132,7 @@ export class BashRunner {
 							?.getRegisteredTool("bash")
 							?.definition.shellEnv?.({ command, cwd, env: { ...this.#host.settings.getShellConfig().env } })
 					: undefined;
+			this.#assertExecutionAllowed();
 
 			let result: BashResult;
 			try {
@@ -329,6 +334,10 @@ export class BashRunner {
 			timestamp: Date.now(),
 			excludeFromContext: options?.excludeFromContext,
 		};
+	}
+
+	#assertExecutionAllowed(): void {
+		if (this.#host.isDisposed?.()) throw new Error("Session is disposed; cannot execute bash");
 	}
 
 	#captureSessionTarget(): BashSessionTarget {

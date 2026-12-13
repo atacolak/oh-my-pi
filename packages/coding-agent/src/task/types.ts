@@ -5,6 +5,7 @@ import { type BaseType, type FluentType, type } from "@oh-my-pi/omptype";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 
 import type { ServiceTierInheritSettingValue } from "../config/service-tier";
+import type { SkillLoadPolicy } from "../extensibility/skill-load-policy";
 import type { AgentSessionEvent } from "../session/agent-session";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 
@@ -331,12 +332,17 @@ export interface AgentDefinition {
 	/**
 	 * Allowlist of parent skills this agent's subagents receive: exact names or `Bun.Glob` patterns, matched like
 	 * `skills.includeSkills`. Absent = every parent skill; empty = none. `autoloadSkills` load regardless, unlisted.
+	 * A root profile may instead declare `{eager, discoverable}`: discoverable selects the listed profile while the
+	 * eager names also inject their bodies as hidden prompts.
 	 */
-	skills?: string[];
+	skills?: string[] | SkillLoadPolicy;
 	/** When `false`, the agent's `read` tool returns verbatim file content instead of structural summaries. */
 	readSummarize?: boolean;
-	/** When `false`, spawned sessions get no memory recall, memory tools, or autolearn, so they neither read nor write the memory bank. */
-	memory?: boolean;
+	/**
+	 * When `false`, spawned sessions get no memory recall, memory tools, or autolearn, so they neither read nor write
+	 * the memory bank. A root profile may instead declare the Hindsight policy object applied to its settings.
+	 */
+	memory?: AgentMemoryPolicy | boolean;
 	/** Prewalk hand-off for the spawned session: `true` = switch to the default prewalk target at the first edit/write, string = custom target model pattern. */
 	prewalk?: boolean | string;
 	/** Advisor for spawned sessions of this agent: `true` = advise with the default advisor-role model, string = advise with that model pattern (optional `:level` suffix). Absent/`false` = no advisor. */

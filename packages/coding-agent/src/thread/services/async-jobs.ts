@@ -337,9 +337,11 @@ function serveManager(
 					(jobId, text, job) => {
 						ignoreSettle(sink(jobId, text, job ? toJobWire(job) : undefined));
 					},
-					notify ? batch => {
-						ignoreSettle(notify(batch));
-					} : undefined,
+					notify
+						? batch => {
+								ignoreSettle(notify(batch));
+							}
+						: undefined,
 				),
 			),
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),

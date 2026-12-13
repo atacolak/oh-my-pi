@@ -258,7 +258,7 @@ describe("daemon broker guarded process control", () => {
 		const marker = path.join(projectDir, "generation-marker");
 		const script = [
 			`const marker = ${JSON.stringify(marker)};`,
-			'if (!(await Bun.file(marker).exists())) {',
+			"if (!(await Bun.file(marker).exists())) {",
 			'\tawait Bun.write(marker, "1");',
 			"\tsetTimeout(() => process.exit(0), 300);",
 			"} else {",
@@ -421,9 +421,9 @@ describe("daemon guarded stop protocol", () => {
 	});
 
 	it("keeps a legacy stop request field for field", () => {
-		expect(JSON.stringify(parseDaemonWireRequest(wire({ op: "stop", name: "owner", timeoutMs: 1_500 })).operation)).toBe(
-			'{"op":"stop","name":"owner","timeoutMs":1500}',
-		);
+		expect(
+			JSON.stringify(parseDaemonWireRequest(wire({ op: "stop", name: "owner", timeoutMs: 1_500 })).operation),
+		).toBe('{"op":"stop","name":"owner","timeoutMs":1500}');
 	});
 
 	it("rejects guarded stop without an exact generation", () => {

@@ -22,12 +22,7 @@ import type { CompactMode } from "../../session/compact-modes";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { SessionIdentityPatch, SessionIdentityRecord } from "../../session/session-identity";
-import {
-	MAX_RPC_FRAME_BYTES,
-	MAX_RPC_REASSEMBLED_BYTES,
-	RpcFrameDecoder,
-	type RpcProtocolVersion,
-} from "./rpc-frame";
+import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
 import type { McpReauthStatus, McpServerStatusEntry } from "./rpc-mcp";

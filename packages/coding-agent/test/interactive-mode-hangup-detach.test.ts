@@ -19,11 +19,10 @@ import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
-import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
+import { Composer } from "@oh-my-pi/pi-coding-agent/ui/composer/composer";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { getProjectDir, postmortem, setProjectDir, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
 import * as utils from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { createTestSession, type TestSessionContext } from "./utilities";
 
 type Frame = Record<string, unknown> & { type?: string };
@@ -151,15 +150,7 @@ describe("terminal hangup detaches the view, not the session", () => {
 		cfgStartupShowSplash.override(session.settings, false);
 		cfgMarketplaceAutoUpdate.override(session.settings, "off");
 		vi.spyOn(session, "prewarmModelConnection").mockImplementation(() => {});
-		mode = new InteractiveMode(
-			session,
-			"test",
-			undefined,
-			undefined,
-			undefined,
-			undefined,
-			new Composer({ terminal: new VirtualTerminal(200, 60) }),
-		);
+		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, undefined, new Composer());
 		spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
 		socket = createAgentSessionSocket(session, { endpointDir: tmp });
 		await mode.attachSessionSocket(socket);

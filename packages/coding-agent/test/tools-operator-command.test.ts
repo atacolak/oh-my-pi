@@ -93,7 +93,7 @@ function createTuiRuntime(session: ReturnType<typeof createToolSession>["session
 		handleToolsCommand: () => {
 			listed += 1;
 		},
-		editor: { setText: (_text: string) => {} },
+		composer: { setText: (_text: string) => {}, clearDraft: () => {}, addToHistory: () => {} },
 	};
 	return { runtime: { ctx: ctx as unknown as InteractiveModeContext }, status, warnings, listed: () => listed };
 }

@@ -499,9 +499,7 @@ function parseDaemonOperation(value: unknown): DaemonOperation {
 					? undefined
 					: booleanValue(source.requireProcessHandle, "operation.requireProcessHandle");
 			const expectedPid =
-				source.expectedPid === undefined
-					? undefined
-					: positiveInteger(source.expectedPid, "operation.expectedPid");
+				source.expectedPid === undefined ? undefined : positiveInteger(source.expectedPid, "operation.expectedPid");
 			if (requireProcessHandle === true && expectedPid === undefined) {
 				throw new Error("operation.expectedPid is required when operation.requireProcessHandle is true");
 			}

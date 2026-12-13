@@ -227,10 +227,7 @@ export interface TerminalOutputOptions {
 }
 
 /** Replays daemon bytes with the same xterm screen renderer used by PTY mode. */
-export function renderTerminalOutput(
-	output: string,
-	options: TerminalOutputOptions,
-): Promise<string[] | undefined> {
+export function renderTerminalOutput(output: string, options: TerminalOutputOptions): Promise<string[] | undefined> {
 	if (!output) return Promise.resolve([]);
 	const maxRows = Math.max(1, Math.floor(options.maxRows));
 	try {

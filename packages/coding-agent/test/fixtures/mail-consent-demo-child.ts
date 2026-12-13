@@ -106,7 +106,9 @@ const mock = createMockModel({
 				: typeof lastUser.content === "string"
 					? lastUser.content
 					: lastUser.content
-							.map(block => (isRecord(block) && block.type === "text" && typeof block.text === "string" ? block.text : ""))
+							.map(block =>
+								isRecord(block) && block.type === "text" && typeof block.text === "string" ? block.text : "",
+							)
 							.join("");
 		if (!text.includes("games")) {
 			return { content: [{ type: "text", text: `Type exactly: ${TYPED_PROMPT}` }] };
@@ -127,7 +129,7 @@ const sender = await createAgentSession({
 	modelRegistry: new ModelRegistry(authStorage),
 	settings: Settings.isolated({
 		"compaction.enabled": false,
-		"async.enabled": false,
+		"async.printWake": false,
 		"spelling.autocomplete": "off",
 	}),
 	model,
@@ -240,7 +242,13 @@ interface JournalMailFacts {
 async function readJournalMail(): Promise<JournalMailFacts> {
 	const manager = await SessionManager.open(recipientSessionFile);
 	try {
-		const facts: JournalMailFacts = { stored: 0, requests: 0, messageIds: [], senderHandles: [], targetBootIdNull: false };
+		const facts: JournalMailFacts = {
+			stored: 0,
+			requests: 0,
+			messageIds: [],
+			senderHandles: [],
+			targetBootIdNull: false,
+		};
 		for (const entry of manager.getEntries()) {
 			if (entry.type !== "custom" || entry.customType !== AGENT_MAIL_CUSTOM_TYPE) continue;
 			const data: unknown = entry.data;

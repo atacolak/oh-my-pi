@@ -101,7 +101,7 @@ describe("createAgentSession — agentIdleSleepSeconds", () => {
 	): Promise<Settings> {
 		authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		authStorage.keys.setRuntime("openai", "test-key");
-		const settings = Settings.isolated({ "async.enabled": false, "marketplace.autoUpdate": "off" });
+		const settings = Settings.isolated({ "async.printWake": false, "marketplace.autoUpdate": "off" });
 		const created = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
@@ -159,7 +159,7 @@ describe("buildSessionOptions — agent idle sleep", () => {
 		try {
 			const parsed = parseArgs(["--agent", name]);
 			parsed.cwd = cwd;
-			const settings = Settings.isolated({ "async.enabled": false, "marketplace.autoUpdate": "off" });
+			const settings = Settings.isolated({ "async.printWake": false, "marketplace.autoUpdate": "off" });
 			const options = await buildSessionOptions(parsed, [], undefined, new ModelRegistry(authStorage), settings);
 			return { cwd, options };
 		} finally {

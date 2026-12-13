@@ -345,7 +345,7 @@ import { prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { endsRunOnYield, yieldItem } from "../task/yield-sections";
-import type { AgentDefinition } from "../task/types";
+import type { AgentDefinition, AgentMemoryPolicy } from "../task/types";
 import type { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
 import type { ModelMention } from "./model-mention-syntax";
@@ -516,6 +516,14 @@ import {
 } from "./session-mail";
 import type { ContextAssemblyReceipt } from "./context-assembly";
 import { retainContextAssembly } from "./retained-context-assembly";
+import {
+	cfgHindsightAutoRecall,
+	cfgHindsightAutoRetain,
+	cfgHindsightRecallMaxTokens,
+	cfgHindsightRetainEveryNTurns,
+} from "../hindsight/settings";
+import { readSessionHeader } from "./session-loader";
+import { loadQueuedMessages, persistQueuedMessages } from "./queued-message-persist";
 import { readRuntimeBootIdentity } from "../launch/runtime-generation";
 import {
 	buildActorToolChangeNotice,
@@ -1580,6 +1588,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #unsettledTurnObservations = new Set<Promise<void>>();
 	// Agent identity (registry id) used for IRC routing and job ownership.
 	#agentId: string | undefined;
+	readonly #rootAgentName: string | undefined;
 	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is open. */
 	readonly #agentRegistry: AgentRegistryApi | undefined;
 	/** Names `agent://` and `session://` mention chips: this session's agents, mesh peers, indexed session titles. */
@@ -3376,6 +3385,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			skillWarnings: config.skillWarnings,
 			skillsSettings: config.skillsSettings,
 			skillsReloadable: config.skillsReloadable,
+			skillLoadPolicy: config.skillLoadPolicy,
 		});
 		this.#disconnectOwnedMcpManager = config.disconnectOwnedMcpManager;
 		this.#reloadOwnedMcpServers = config.reloadOwnedMcpServers;
@@ -3422,9 +3432,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			},
 		});
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
-		this.agent.setOnModelCallSystemPrompt(prompt => {
+		this.agent.setOnModelCallSystemPrompt((prompt, appendInput) => {
 			this.#tools.recordPrimaryModelCall(prompt);
 			this.#recordModelCallSystemPrompt(prompt);
+			for (const pending of this.#takePendingActorToolChangeNotices()) {
+				appendInput(pending, { transcript: false });
+			}
 		});
 		this.#secrets =
 			config.secrets ??
@@ -3464,6 +3477,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#streamingEditGuard = new StreamingEditGuard(streamGuardsHost);
 		this.#loopGuards = new LoopGuards(streamGuardsHost);
 		this.#agentId = config.agentId;
+		this.#rootAgentName = config.rootAgentName;
 		this.#agentRegistry = config.agentRegistry;
 		this.#agentKind = config.agentKind ?? "main";
 		// A subagent's streamed text reaches no output sink until the run settles
@@ -3858,6 +3872,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// (session persistence, hooks, auto-compaction, retry logic)
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
+		this.#restoreQueuedMessages();
 		this.addDisposer(this.agent.onPauseChange(paused => this.#onAgentPauseChange(paused)));
 		// Re-evaluate append-only context mode when the setting changes at runtime.
 		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.model));
@@ -4307,6 +4322,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Request preference from the live setting for the current model's API. */
 	get preferWebsockets(): boolean | undefined {
 		return resolveWebsocketPreference(this.settings, this.model);
+	}
+
+	/** Effective Hindsight memory policy: environment overrides, then settings. */
+	getAgentMemoryPolicy(): Required<AgentMemoryPolicy> {
+		return {
+			autoRetain: cfgHindsightAutoRetain.get(this.settings),
+			autoRecall: cfgHindsightAutoRecall.get(this.settings),
+			recallBudget: "default",
+			recallMaxTokens: cfgHindsightRecallMaxTokens.get(this.settings),
+			retainEveryNTurns: cfgHindsightRetainEveryNTurns.get(this.settings),
+		};
+	}
+
+	/** Root agent profile mounted in this running session, if any. */
+	getAgentProfileName(): string | undefined {
+		return this.#rootAgentName;
+	}
+
+	/** Saved root binding for the currently selected transcript, if recorded. */
+	getAgentProfileBinding(): string | undefined {
+		return this.sessionManager.getHeader()?.rootAgent;
+	}
+
+	#assertResumeProfile(profile: string | undefined): void {
+		if (profile === this.#rootAgentName) return;
+		throw new Error(
+			"Cannot load this conversation into a different agent profile. Resume it from startup with omp --resume instead.",
+		);
 	}
 
 	getHindsightSessionState(): HindsightSessionState | undefined {
@@ -7994,6 +8037,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#disconnectedMessageCount = undefined;
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
 		this.#unsubscribeQueueChange = this.agent.onQueueChange(() => this.#handleAgentQueueChange());
+		this.#restoreQueuedMessages();
 		this.#wakeQueueDrainWaiters();
 		this.#scheduleRunCheck();
 	}
@@ -9209,6 +9253,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		await this.sessionManager.appendCustomMessageAtomically(notice);
 		return () => this.#publishActorToolChange(notice);
+	}
+
+	#takePendingActorToolChangeNotices(): CustomMessage<ActorToolChangeNoticeDetails>[] {
+		if (this.#pendingActorToolChangeNotices.length === 0) return [];
+		const pending = this.#pendingActorToolChangeNotices;
+		this.#pendingActorToolChangeNotices = [];
+		return pending;
 	}
 
 	async #publishActorToolChange(notice: CustomMessage<ActorToolChangeNoticeDetails>): Promise<void> {
@@ -13685,6 +13736,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#handleAgentQueueChange(): void {
 		this.#wakeQueueDrainWaiters();
 		this.#emitQueueUpdateIfChanged();
+		this.#persistQueuedMessages();
+	}
+
+	#persistQueuedMessages(): void {
+		const artifactsDir = this.sessionManager.getArtifactsDir();
+		if (!artifactsDir) return;
+		persistQueuedMessages(artifactsDir, this.sessionManager.getSessionId(), {
+			steering: this.agent.peekSteeringQueue(),
+			followUp: this.agent.peekFollowUpQueue(),
+		});
+	}
+
+	#restoreQueuedMessages(): void {
+		const artifactsDir = this.sessionManager.getArtifactsDir();
+		if (!artifactsDir) return;
+		if (this.agent.peekSteeringQueue().length > 0 || this.agent.peekFollowUpQueue().length > 0) return;
+		const snapshot = loadQueuedMessages(artifactsDir, this.sessionManager.getSessionId());
+		if (!snapshot) return;
+		if (snapshot.steering.length === 0 && snapshot.followUp.length === 0) return;
+		this.agent.replaceQueues(snapshot.steering, snapshot.followUp);
 	}
 
 	#emitQueueUpdateIfChanged(): void {
@@ -16493,6 +16564,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
+	/** The native mailbox this session's mail tools and owner APIs share. */
+	get agentMail(): SessionMail {
+		return this.#mail;
+	}
+
 	/** Deposit quiet mail; a receipt never proves it was read. */
 	sendAgentMail(params: AgentMailSendParams, options?: AgentMailSendOptions): Promise<AgentMailSendResult> {
 		return this.#mail.send(params, options);
@@ -17061,7 +17137,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const switchingToDifferentSession = previousSessionFile
 			? path.resolve(previousSessionFile) !== path.resolve(sessionPath)
 			: true;
-		if (switchingToDifferentSession) this.#assertTranscriptNotPinned("switch sessions");
+		if (switchingToDifferentSession) {
+			this.#assertTranscriptNotPinned("switch sessions");
+			this.#assertResumeProfile((await readSessionHeader(sessionPath))?.rootAgent);
+		}
 		// Emit session_before_switch event (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
 			const result = (await this.#extensionRunner.emit({
@@ -17167,6 +17246,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			previousSessionClaim = this.sessionManager.takeSessionClaim();
 			claimTaken = true;
 			await this.sessionManager.setSessionFile(sessionPath);
+			this.#assertResumeProfile(this.sessionManager.getHeader()?.rootAgent);
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;

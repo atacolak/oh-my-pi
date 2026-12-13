@@ -224,8 +224,11 @@ export async function visitEntriesFromFileStream(
 	options: VisitEntriesFromFileStreamOptions = {},
 ): Promise<SessionTitleUpdate | undefined> {
 	let titleSlot: SessionTitleUpdate | undefined;
-	let sawFirstLine = false;
-	let sawFirstEntry = false;
+	let bytesToSkip = options.skipBytes ?? 0;
+	if (!Number.isSafeInteger(bytesToSkip) || bytesToSkip < 0)
+		throw new RangeError("skipBytes must be a nonnegative safe integer");
+	let sawFirstLine = bytesToSkip > 0;
+	let sawFirstEntry = bytesToSkip > 0;
 	let bytesSinceYield = 0;
 	let parseWorkSinceYield = 0;
 	let entriesSinceYield = 0;
@@ -378,10 +381,8 @@ export async function visitEntriesFromFileStream(
 		// load, as are bytes past the byte budget.
 		handle = await fs.open(filePath, "r");
 		const size = (await handle.stat()).size;
-		const start = Math.min(Math.max(0, options.skipBytes ?? 0), size);
-		if (start > 0) sawFirstLine = true;
-		let position = start;
-		let unread = Math.min(maxBytes, size - start);
+		let position = 0;
+		let unread = Math.min(maxBytes, size);
 		const readBuffer = Buffer.allocUnsafe(Math.max(1, Math.min(STREAM_READ_BYTES, unread)));
 		let readSize = STREAM_FIRST_READ_BYTES;
 		while (unread > 0 && !stopped) {
@@ -389,11 +390,17 @@ export async function visitEntriesFromFileStream(
 			position += bytesRead;
 			if (bytesRead === 0) break;
 			readSize = Math.min(readSize * 2, STREAM_READ_BYTES);
-			const chunk = readBuffer.subarray(0, bytesRead);
+			let chunk = readBuffer.subarray(0, bytesRead);
 			options.onChunk?.(chunk);
 			unread -= bytesRead;
 			bytesSinceYield += bytesRead;
 			options.onBytesConsumed?.(bytesRead);
+			if (bytesToSkip > 0) {
+				const skipped = Math.min(bytesToSkip, chunk.byteLength);
+				bytesToSkip -= skipped;
+				chunk = chunk.subarray(skipped);
+				if (chunk.byteLength === 0) continue;
+			}
 			// Parsing before the chunk closes a line re-scans the unfinished record
 			// on every chunk, which is quadratic for large records.
 			if (chunk.lastIndexOf(0x0a) === -1) {

@@ -768,7 +768,6 @@ export function getSessionIndexDatabase(): Database | undefined {
 	return openSessionIndex()?.db;
 }
 
-
 export function closeSessionIndex(): void {
 	closeHandle();
 	failedPath = undefined;

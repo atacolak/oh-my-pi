@@ -15,6 +15,7 @@ import type { AdvisorMessageDetails } from "../../advisor";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "../../collab/protocol";
 import type { MessageRenderer } from "../../extensibility/extensions/render-types";
+import { ACTOR_TOOL_CHANGE_MESSAGE_TYPE, type ActorToolChangeNoticeDetails } from "../../session/actor-tool-change";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
 import {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
@@ -49,7 +50,7 @@ import { CustomMessageBlock, type FrameRenderer, HookMessageBlock } from "../../
 import { LateDiagnostics } from "../../ui/transcript/messages/late-diagnostics";
 import { IdleCompactionMarker } from "../../ui/transcript/messages/markers";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
-import { TangentDispatch, TangentResult } from "../../ui/transcript/messages/notices";
+import { ActorToolChange, TangentDispatch, TangentResult } from "../../ui/transcript/messages/notices";
 import { SkillMessage } from "../../ui/transcript/messages/skill-message";
 import {
 	BranchSummaryBlock,
@@ -258,6 +259,10 @@ function customFace(
 	if (customType === FLEET_RECEIPT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<Receipt>).details;
 		return details?.kind === "agent" ? { face: () => <FleetReceipt details={details} /> } : undefined;
+	}
+	if (customType === ACTOR_TOOL_CHANGE_MESSAGE_TYPE) {
+		const details = (message as CustomMessage<ActorToolChangeNoticeDetails>).details;
+		return { face: () => <ActorToolChange details={details} />, presented: message };
 	}
 	if (customType === FLEET_SENT_MESSAGE_TYPE) {
 		const details = (message as CustomMessage<FleetSentDetails>).details;

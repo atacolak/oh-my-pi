@@ -65,6 +65,7 @@ import { type OverlayLayers, Settings } from "../config/settings";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import type { PreparedExtension } from "../extensibility/extensions/types";
+import { selectSkills } from "../extensibility/skill-load-policy";
 import { buildSkillPromptMessage, filterSkillsByAllowlist, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
@@ -5428,7 +5429,9 @@ export function runSubagentRunRequest(request: SubagentRunRequest): Promise<Sing
 function subagentSkills(options: ExecutorOptions): ExecutorOptions["skills"] {
 	const { skills, agent, autoloadSkills } = options;
 	if (skills === undefined || agent.skills === undefined) return skills;
-	const allowed = filterSkillsByAllowlist(skills, agent.skills);
+	const allowed = Array.isArray(agent.skills)
+		? filterSkillsByAllowlist(skills, agent.skills)
+		: selectSkills(skills, agent.skills);
 	const unlisted = (autoloadSkills ?? [])
 		.filter(skill => !allowed.some(kept => kept.name === skill.name))
 		.map(skill => (skill.hide === true ? skill : { ...skill, hide: true }));
@@ -5741,13 +5744,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
 						)
 					: undefined;
-			const {
-				model,
-				thinkingLevel: resolvedThinkingLevel,
-				explicitThinkingLevel,
-				authFallbackUsed,
-				warning: modelResolutionWarning,
-			} = await awaitAbortable(
+			const resolveConfiguredModel = () =>
 				resolveModelOverrideWithAuthFallback(
 					modelPatterns,
 					options.parentActiveModelPattern,
@@ -5755,8 +5752,20 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					settings,
 					id,
 					{ exactOnly: !!options.perCallModelGrants, allowedProvider },
-				),
-			);
+				);
+			let resolution = await awaitAbortable(resolveConfiguredModel());
+			if (!resolution.model && !options.perCallModelGrants && configuredModelPatterns.length > 0) {
+				modelRegistry.refreshInBackground();
+				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
+				resolution = await awaitAbortable(resolveConfiguredModel());
+			}
+			const {
+				model,
+				thinkingLevel: resolvedThinkingLevel,
+				explicitThinkingLevel,
+				authFallbackUsed,
+				warning: modelResolutionWarning,
+			} = resolution;
 			if (cfgOffline.get(settings) && !model) {
 				throw new Error("Offline mode: no subagent model is available on the active parent provider.");
 			}
@@ -6324,7 +6333,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				readOnly: isReadOnlyAgent(agent),
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
-				memory: agent.memory,
+				memory: typeof agent.memory === "boolean" ? agent.memory : undefined,
 				...narrowedSkillsInit(agent, sessionSpec.options.skills),
 				advisor: advisorSelection ? (advisorRolePattern ?? "on") : undefined,
 				compactionThreshold: options.compactionThresholdOverride,

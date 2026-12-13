@@ -49,10 +49,7 @@ export class AgentSessionsTool implements AgentTool<typeof agentSessionsSchema, 
 
 	constructor(private readonly session: ToolSession) {}
 
-	async execute(
-		_toolCallId: string,
-		params: AgentSessionsParams,
-	): Promise<AgentToolResult<AgentSessionsDetails>> {
+	async execute(_toolCallId: string, params: AgentSessionsParams): Promise<AgentToolResult<AgentSessionsDetails>> {
 		const mail = this.session.agentMail;
 		if (!mail) {
 			return {

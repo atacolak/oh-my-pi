@@ -19,6 +19,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspChecklistItem, TspPreview, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import type { ActorToolChangeNoticeDetails } from "../../../session/actor-tool-change";
 import type { BackgroundTanDispatchDetails, TanResultDetails } from "../../../session/transcript/messages";
 import type { StatusDelivery } from "../../../modes/view-model/chrome/status-notice";
 import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
@@ -250,6 +251,41 @@ export function TangentDispatch(props: { details?: Partial<BackgroundTanDispatch
 	);
 	// Natively a named tangent is its card: live at the transcript's end, then its result's.
 	return agentId === undefined ? block : <col hidden={() => nativeRendering() || undefined}>{block}</col>;
+}
+
+/** Tools shown by name in an applied tool-change row before the row summarizes the rest. */
+const ACTOR_TOOL_PREVIEW = 4;
+
+function previewTools(names: readonly string[]): string {
+	const shown = names.slice(0, ACTOR_TOOL_PREVIEW).join(", ");
+	const hidden = names.length - ACTOR_TOOL_PREVIEW;
+	return hidden > 0 ? `${shown}, +${hidden} more` : shown;
+}
+
+/**
+ * One compact transcript row for a committed operator tool-selection change.
+ * The persisted `<system-notice>` body is for the model only; the reader sees
+ * the delta that was actually applied.
+ */
+export function ActorToolChange(props: { details?: Partial<ActorToolChangeNoticeDetails> }): JSXNode {
+	const added = props.details?.added ?? [];
+	const removed = props.details?.removed ?? [];
+	const symbols = currentTheme().symbols;
+	const parts: { text: string; color: string }[] = [
+		{ text: `${symbols.icon("output")} Tool access updated`, color: "muted" },
+	];
+	const message: TspSpan[] = [{ t: "Tool access updated", s: "muted" }];
+	if (added.length > 0) {
+		const text = `+${previewTools(added)}`;
+		parts.push({ text, color: "success" });
+		message.push({ t: " · ", s: "dim" }, { t: text, s: "success" });
+	}
+	if (removed.length > 0) {
+		const text = `-${previewTools(removed)}`;
+		parts.push({ text, color: "warning" });
+		message.push({ t: " · ", s: "dim" }, { t: text, s: "warning" });
+	}
+	return <StatusBlock rows={[{ parts, native: { tone: "info", icon: "output", message } }]} />;
 }
 
 /**

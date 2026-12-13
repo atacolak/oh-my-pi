@@ -8,12 +8,7 @@ import { isEnoent, isRecord, logger, postmortem, procmgr, sanitizeText, setProce
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
 import { replaceFileAtomically } from "../utils/atomic-file";
-import {
-	truncateHead,
-	truncateHeadBytes,
-	truncateTail,
-	truncateTailBytes,
-} from "../tools/streaming-output";
+import { truncateHead, truncateHeadBytes, truncateTail, truncateTailBytes } from "../tools/streaming-output";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { SESSION_OWNER_CONTEXT_ENV, SESSION_OWNER_IDENTITY_KEYS, type SessionOwnerContext } from "./session-owner";
 import {

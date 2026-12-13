@@ -3,7 +3,7 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import actorToolChangeNoticePrompt from "../prompts/system/actor-tool-change-notice.md" with { type: "text" };
 
 /** Message type carrying a committed operator tool-selection change. */
-export const ACTOR_TOOL_CHANGE_MESSAGE_TYPE = "actor_tool_change";
+export const ACTOR_TOOL_CHANGE_MESSAGE_TYPE = "actor-tool-change";
 
 /** Details persisted with {@link ACTOR_TOOL_CHANGE_MESSAGE_TYPE}. */
 export interface ActorToolChangeNoticeDetails {

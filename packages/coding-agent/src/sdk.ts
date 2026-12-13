@@ -263,6 +263,7 @@ import {
 	convertToLlm,
 	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
 	replaceLlmImagesWithText,
+	SKILL_PROMPT_MESSAGE_TYPE,
 	USER_INTERRUPT_LABEL,
 	wrapSteeringForModel,
 } from "./session/messages";
@@ -329,7 +330,13 @@ import {
 	projectSystemPromptToolMetadata,
 	withoutAgentsMd,
 } from "./system-prompt";
-import type { AgentDefinition } from "./task/types";
+import type { AgentDefinition, AgentMemoryPolicy, AutomationAuthorPolicy } from "./task/types";
+import type { RootAgentToolProfile } from "./session/role-tool-refresh";
+import type { ActorToolFactory } from "./session/session-tools";
+import { applyAgentMemoryPolicy } from "./hindsight/agent-memory-policy";
+import { applyAgentIdleSleepPolicy } from "./session/idle-sleep-policy";
+import { selectSkills, type SkillLoadPolicy } from "./extensibility/skill-load-policy";
+import { buildSkillPromptMessage } from "./extensibility/skills";
 import { refreshAgentDiscovery } from "./task";
 import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
 import { AgentOutputManager } from "./task/output-manager";
@@ -365,6 +372,7 @@ import { GrepTool } from "./tools/grep";
 import { ReadTool } from "./tools/read";
 import {
 	BUILTIN_TOOLS,
+	type ToolFactory,
 	createTools,
 	createToolCommandState,
 	type DeferredDiagnosticsEntry,
@@ -945,6 +953,10 @@ export interface CreateAgentSessionOptions {
 
 	/** Skills. Default: discovered from multiple locations */
 	skills?: Skill[];
+	/** Skill names to inject as hidden autoload prompts before the first turn. */
+	autoloadSkills?: string[];
+	/** Root profile skill visibility: eager names also inject their bodies; discoverable names stay listed. */
+	skillLoadPolicy?: SkillLoadPolicy;
 	/** @internal Restore a parked subagent's live and rendered skill visibility. */
 	initialSkillVisibility?: SkillVisibilitySnapshot;
 	/** Skill files or directories loaded in addition to `skills`/discovery, even when `skills` is `[]` (`--skill`). */
@@ -1051,6 +1063,16 @@ export interface CreateAgentSessionOptions {
 	agentId?: string;
 	/** Display name for the agent in IRC. Default: "main" or "sub". */
 	agentDisplayName?: string;
+	/** Resolved root `--agent` name. Distinct from the IRC display name. */
+	rootAgentName?: string;
+	/** Exact root role roster (`--agent` profile), enabling operator tool overrides. */
+	rootAgentProfile?: RootAgentToolProfile;
+	/** Effective durable authoring grant from the resolved root AgentDefinition. */
+	automationAuthor?: AutomationAuthorPolicy;
+	/** Root agent `memory` policy, applied to root-session settings; `HINDSIGHT_AUTO_*` wins over it. */
+	agentMemory?: AgentMemoryPolicy;
+	/** Root agent idle sleep override; subagents inherit the parent's scheduling. */
+	agentIdleSleepSeconds?: number;
 	/**
 	 * Agent definition name used to evaluate rule `agents` scoping. Defaults to
 	 * "main" for a top-level session / "sub" for a subagent.
@@ -2084,6 +2106,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const settings = await (options.settings ??
 		options.settingsManager ??
 		logger.time("settings", Settings.init, { cwd, agentDir }));
+	if (!options.parentTaskPrefix && !options.taskDepth) {
+		applyAgentMemoryPolicy(settings, options.agentMemory);
+		applyAgentIdleSleepPolicy(settings, options.agentIdleSleepSeconds);
+	}
 	// Discovery provider toggles and process-wide setting effects (theme, request limits, …)
 	// follow the newest holder: each top-level session holds both on its settings until disposed,
 	// then hands them back to the previous holder. Subagents and helper sessions never take them,
@@ -2725,6 +2751,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		skillWarnings = [...skillWarnings, ...explicitLoads.flatMap(load => load.warnings)];
 		skills = withExplicitSkills(skills, explicitSkills);
 	}
+	const eagerSkills = [...new Set([...(options.autoloadSkills ?? []), ...(options.skillLoadPolicy?.eager ?? [])])];
+	const skillLoadPolicy: SkillLoadPolicy | undefined = options.skillLoadPolicy
+		? {
+				eager: eagerSkills,
+				...(options.skillLoadPolicy.discoverable !== undefined
+					? { discoverable: [...options.skillLoadPolicy.discoverable] }
+					: {}),
+			}
+		: undefined;
+	skills = selectSkills(skills, skillLoadPolicy);
 
 	// Bucket discovered rules in one pass now that session history (for restored TTSR state) is ready.
 	const discovered = await (async () => {
@@ -2981,6 +3017,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,
+			get agentMail() {
+				return session?.agentMail;
+			},
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			getEvalSessionId: () => session?.getEvalSessionId() ?? defaultEvalSessionId(toolSession),
 			assertEvalExecutionAllowed: () => session?.assertEvalExecutionAllowed(),
@@ -5973,6 +6012,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigWarnings: discoveredAdvisors.warnings,
 			advisorConfigDir: agentDir,
 			agent,
+			rootAgentName: options.rootAgentName,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel: options.assertDispatchModel,
@@ -6012,6 +6052,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			mcpNamespaces,
 			skillWarnings,
 			skillsReloadable: options.skills === undefined,
+			skillLoadPolicy,
 			skillsSettings: cfgSkills.get(settings),
 			modelRegistry,
 			allowSessionModelFallback: options.hasUI === true && options.allowSessionModelFallback !== false,
@@ -6208,6 +6249,47 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				});
 			}),
 		);
+		const roleProfile = options.rootAgentProfile;
+		const startupRoleToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
+		const profileToolNames = roleProfile ? normalizeToolNames(roleProfile.toolNames) : undefined;
+		if (
+			agentKind === "main" &&
+			!restrictToolNames &&
+			roleProfile !== undefined &&
+			startupRoleToolNames !== undefined &&
+			profileToolNames !== undefined &&
+			startupRoleToolNames.length === profileToolNames.length &&
+			startupRoleToolNames.every((name, index) => name === profileToolNames[index])
+		) {
+			const roleToolFactories: Record<string, ToolFactory> = { ...BUILTIN_TOOLS, ...HIDDEN_TOOLS };
+			const pendingActorTools = new Map<string, Tool>();
+			const actorToolCandidates = [...new Set([...Object.keys(BUILTIN_TOOLS), ...Object.keys(HIDDEN_TOOLS)])].filter(
+				name => name !== "yield",
+			);
+			const plan = await resolveBuiltinToolPlan(toolSession, [...profileToolNames, ...actorToolCandidates]);
+			const actorToolAvailable = actorToolCandidates.filter(name => plan.isAllowed(name));
+			const actorToolFactory: ActorToolFactory = {
+				available: () => {
+					if (!session.isDisposed) {
+						for (const [name, native] of pendingActorTools) {
+							if (!session.hasBuiltInTool(name)) continue;
+							builtInRegistryToolNames.add(name);
+							if (!nativeToolsByName.has(name)) nativeToolsByName.set(name, native);
+						}
+					}
+					return actorToolAvailable;
+				},
+				createTool: async name => {
+					if (!actorToolAvailable.includes(name)) return null;
+					const currentPlan = await resolveBuiltinToolPlan(toolSession, [...profileToolNames, name]);
+					if (!currentPlan.isAllowed(name)) return null;
+					const tool = await roleToolFactories[name]?.(toolSession);
+					if (tool) pendingActorTools.set(name, tool);
+					return tool ?? null;
+				},
+			};
+			await session.configureActorTools(actorToolFactory);
+		}
 		// Backfill the resumed advisor spend without blocking startup: the scan
 		// runs after the session is live, so `--resume` no longer scales with the
 		// advisor transcript size (issue #9553).
@@ -7068,6 +7150,39 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			session.setPendingMCPDiscovery(options.deferInteractiveStartupWork ? startDiscovery : startDiscovery());
 		}
 
+		if (eagerSkills.length > 0 && skills.length > 0) {
+			for (const name of eagerSkills) {
+				if (
+					hasExistingSession &&
+					session.messages.some(
+						entry =>
+							entry.role === "custom" &&
+							entry.customType === SKILL_PROMPT_MESSAGE_TYPE &&
+							entry.details !== null &&
+							typeof entry.details === "object" &&
+							"name" in entry.details &&
+							entry.details.name === name,
+					)
+				) {
+					continue;
+				}
+				const skill = skills.find(entry => entry.name === name);
+				if (!skill) {
+					logger.warn("Autoload skill not found", { name });
+					continue;
+				}
+				const { message } = await buildSkillPromptMessage(skill, { args: "" }, "autoload");
+				await session.sendCustomMessage(
+					{
+						customType: SKILL_PROMPT_MESSAGE_TYPE,
+						content: message,
+						display: false,
+						details: { name: skill.name, path: skill.filePath },
+					},
+					{ triggerTurn: false },
+				);
+			}
+		}
 		startupCleanup.move();
 		return {
 			session,

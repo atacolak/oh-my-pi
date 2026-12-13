@@ -30,7 +30,10 @@ import {
 import type { Skill, SkillFrontmatter } from "../capability/skill";
 import type { CustomTool } from "../capability/tool";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
+import type { SkillLoadPolicy } from "../extensibility/skill-load-policy";
 import type { MCPRequestIdFormat } from "../mcp/types";
+import { validateIdleSleepSeconds } from "../session/idle-sleep-policy";
+import type { AgentMemoryPolicy, AutomationAuthorPolicy } from "../task/types";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { normalizeToolNames } from "../tools/builtin-names";
@@ -265,9 +268,19 @@ export interface ParsedAgentFields {
 	output?: unknown;
 	thinkingLevel?: ConfiguredThinkingLevel;
 	autoloadSkills?: string[];
-	skills?: string[];
+	/** Allowlist of names/globs, or a root profile's `{eager, discoverable}` visibility policy. */
+	skills?: string[] | SkillLoadPolicy;
 	readSummarize?: boolean;
-	memory?: boolean;
+	/** `false` disables a spawned session's memory; a root profile may declare the Hindsight policy object. */
+	memory?: AgentMemoryPolicy | boolean;
+	/** `false` = the agent's sessions never fall back to another model, client- or server-side. */
+	modelFallback?: boolean;
+	/** Omit this definition from ambient agent rosters while preserving exact-name resolution. */
+	hide?: boolean;
+	/** Root-only idle sleep after this many seconds without activity; `0` disables it. */
+	idleSleepSeconds?: number;
+	/** Root-only durable authoring grant. Independent from `spawns`. */
+	automationAuthor?: AutomationAuthorPolicy;
 	blocking?: boolean;
 	/** `true` = keep the output schema (and with it `yield`) when `task.structured` is off. */
 	structured?: boolean;
@@ -281,7 +294,8 @@ export interface ParsedAgentFields {
  * Parse agent fields from frontmatter.
  * Returns null if required fields (name, description) are missing.
  */
-export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAgentFields | null {
+export function parseAgentFields(rawFrontmatter: Record<string, unknown>): ParsedAgentFields | null {
+	const frontmatter = withCamelCaseAliases(rawFrontmatter);
 	const name = typeof frontmatter.name === "string" ? frontmatter.name : undefined;
 	const description = typeof frontmatter.description === "string" ? frontmatter.description : undefined;
 
@@ -341,10 +355,14 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 
 	const thinkingLevel = parseConfiguredThinkingLevel(rawThinkingLevel);
 	const model = parseModelList(frontmatter.model);
+	const modelFallback = parseBoolean(frontmatter.modelFallback);
 	const blocking = parseBoolean(frontmatter.blocking);
+	const hide = parseBoolean(frontmatter.hide);
 	const structured = parseBoolean(frontmatter.structured);
 	const readSummarize = parseBoolean(frontmatter.readSummarize);
-	const memory = parseBoolean(frontmatter.memory);
+	const memory = parseAgentMemoryField(frontmatter.memory);
+	const idleSleepSeconds = parseIdleSleepSeconds(frontmatter.idleSleepSeconds);
+	const automationAuthor = parseAutomationAuthor(frontmatter.automationAuthor);
 	// prewalk: true → hand off to the default prewalk target; "<pattern>" → custom target.
 	let prewalk: boolean | string | undefined = parseBoolean(frontmatter.prewalk);
 	if (prewalk === undefined && typeof frontmatter.prewalk === "string") {
@@ -358,17 +376,10 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		if (trimmed) advisor = trimmed;
 	}
 	const mcp = parseAgentMcp(frontmatter.mcp);
-	const autoloadSkills = parseArrayOrCSV(frontmatter.autoloadSkills)
+	const declaredAutoload = parseArrayOrCSV(frontmatter.autoloadSkills)
 		?.map(s => s.trim())
 		.filter(Boolean);
-	// Only an absent or null field inherits the parent's skills; any other declaration, empty or malformed
-	// included, is an allowlist and never widens to every skill.
-	const skills =
-		frontmatter.skills == null
-			? undefined
-			: (parseArrayOrCSV(frontmatter.skills)
-					?.map(s => s.trim())
-					.filter(Boolean) ?? []);
+	const parsedSkills = parseAgentSkills(frontmatter.skills, declaredAutoload);
 	return {
 		name,
 		description,
@@ -380,13 +391,143 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		thinkingLevel,
 		blocking,
 		structured,
-		autoloadSkills,
-		skills,
+		autoloadSkills: parsedSkills.autoloadSkills,
+		skills: parsedSkills.skills,
 		readSummarize,
 		memory,
+		modelFallback,
+		hide,
+		idleSleepSeconds,
+		automationAuthor,
 		prewalk,
 		advisor,
 	};
+}
+
+function withCamelCaseAliases(record: Record<string, unknown>): Record<string, unknown> {
+	let aliased: Record<string, unknown> | undefined;
+	for (const [key, value] of Object.entries(record)) {
+		if (!key.includes("-")) continue;
+		const camel = key.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
+		if (camel === key || record[camel] !== undefined) continue;
+		aliased ??= { ...record };
+		aliased[camel] = value;
+	}
+	return aliased ?? record;
+}
+
+/** Skills as a names/globs allowlist, or a root profile's visibility policy with its eager injections merged in. */
+function parseAgentSkills(
+	raw: unknown,
+	declaredAutoload: string[] | undefined,
+): { skills?: string[] | SkillLoadPolicy; autoloadSkills?: string[] } {
+	if (raw === null || raw === undefined) return { autoloadSkills: declaredAutoload };
+	if (typeof raw === "object" && !Array.isArray(raw)) {
+		const fields = withCamelCaseAliases(raw as Record<string, unknown>);
+		const unique = (value: unknown): string[] => [
+			...new Set((parseArrayOrCSV(value) ?? []).map(name => name.trim()).filter(Boolean)),
+		];
+		const eager = [...new Set([...(declaredAutoload ?? []), ...unique(fields.eager)])];
+		return {
+			skills: {
+				eager,
+				...(Object.hasOwn(fields, "discoverable") ? { discoverable: unique(fields.discoverable) } : {}),
+			},
+			autoloadSkills: eager.length > 0 ? eager : undefined,
+		};
+	}
+	// Only an absent or null field inherits the parent's skills; any other declaration, empty or malformed
+	// included, is an allowlist and never widens to every skill.
+	return {
+		skills:
+			parseArrayOrCSV(raw)
+				?.map(s => s.trim())
+				.filter(Boolean) ?? [],
+		autoloadSkills: declaredAutoload,
+	};
+}
+
+function parseIdleSleepSeconds(value: unknown): number | undefined {
+	if (value === undefined || value === null) return undefined;
+	return validateIdleSleepSeconds(value);
+}
+
+function parseAgentMemoryField(value: unknown): AgentMemoryPolicy | boolean | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "object" || Array.isArray(value)) return parseBoolean(value);
+	return parseAgentMemoryPolicy(value as Record<string, unknown>);
+}
+
+function parseAgentMemoryPolicy(value: Record<string, unknown>): AgentMemoryPolicy | undefined {
+	const record = withCamelCaseAliases(value);
+	const autoRetain = parseBoolean(record.autoRetain);
+	const autoRecall = parseBoolean(record.autoRecall);
+	const recallBudget = parseRecallBudget(record.recallBudget);
+	const recallMaxTokens =
+		typeof record.recallMaxTokens === "number" &&
+		Number.isSafeInteger(record.recallMaxTokens) &&
+		record.recallMaxTokens > 0
+			? Math.min(16384, Math.max(512, record.recallMaxTokens))
+			: undefined;
+	const retainEveryNTurns =
+		typeof record.retainEveryNTurns === "number" &&
+		Number.isSafeInteger(record.retainEveryNTurns) &&
+		record.retainEveryNTurns >= 1
+			? record.retainEveryNTurns
+			: undefined;
+	if (
+		autoRetain === undefined &&
+		autoRecall === undefined &&
+		recallBudget === undefined &&
+		recallMaxTokens === undefined &&
+		retainEveryNTurns === undefined
+	)
+		return undefined;
+	return {
+		...(autoRetain !== undefined ? { autoRetain } : {}),
+		...(autoRecall !== undefined ? { autoRecall } : {}),
+		...(recallBudget !== undefined ? { recallBudget } : {}),
+		...(recallMaxTokens !== undefined ? { recallMaxTokens } : {}),
+		...(retainEveryNTurns !== undefined ? { retainEveryNTurns } : {}),
+	};
+}
+
+function parseRecallBudget(value: unknown): AgentMemoryPolicy["recallBudget"] {
+	switch (value) {
+		case "default":
+		case "low":
+		case "mid":
+		case "high":
+			return "default";
+		case "deep":
+		case "xhigh":
+			return "deep";
+		case "max":
+			return "max";
+		default:
+			return undefined;
+	}
+}
+
+function parseAutomationAuthor(value: unknown): AutomationAuthorPolicy | undefined {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const record = withCamelCaseAliases(value as Record<string, unknown>);
+	const jurisdiction = record.jurisdiction;
+	if (jurisdiction !== "descendants" && jurisdiction !== "scope") return undefined;
+	const allowed = record.allowedAgents;
+	let allowedAgents: string[] | "*";
+	if (allowed === "*") {
+		allowedAgents = "*";
+	} else if (
+		Array.isArray(allowed) &&
+		allowed.length > 0 &&
+		allowed.every(item => typeof item === "string" && item.trim().length > 0)
+	) {
+		allowedAgents = allowed.map(item => String(item).trim());
+	} else {
+		return undefined;
+	}
+	return { allowedAgents, jurisdiction };
 }
 
 async function globIf(

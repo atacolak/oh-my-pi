@@ -352,6 +352,24 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(content.match(/<\/todo_context>/g)).toHaveLength(1);
 	});
 
+	it("labels a passive phase in the hidden goal todo context", async () => {
+		await startGoal();
+		await session.setActiveToolsByName([...session.getEnabledToolNames(), "todo"]);
+		session.setTodoPhases([
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+			{ name: "Work", tasks: [{ content: "ship change", status: "pending" }] },
+		]);
+		const sendCustomMessage = vi.spyOn(session, "sendCustomMessage").mockResolvedValue(false);
+
+		await session.sendGoalModeContext({ deliverAs: "steer" });
+
+		const message = normalizeCustomMessagePayload(sendCustomMessage.mock.calls[0]?.[0]);
+		const content = typeof message.content === "string" ? message.content : "";
+		expect(content).toContain("- Reference (passive)");
+		expect(content).toContain("- Work\n");
+		expect(content).toContain("Overall: 0/2 done, 2 open.");
+	});
+
 	// The 800ms continuation timer armed by getUserInput() can outlive the idle window when a turn
 	// starts between schedule and fire; firing anyway resurfaces AgentBusyError. A run paused on
 	// background work (`agent_pause`) streams nothing yet still owns the continuation until `agent_end`.

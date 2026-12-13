@@ -21,10 +21,15 @@ export interface TodoItem {
 	notes?: string[];
 }
 
+/** Phase continuation behavior. Absent means continuing. */
+export type TodoPhaseKind = "continuing" | "passive";
+
 /** A named group of todo tasks. */
 export interface TodoPhase {
 	name: string;
 	tasks: TodoItem[];
+	/** Absent means continuing; only the exact `"passive"` opts out of todo automation. */
+	kind?: TodoPhaseKind;
 }
 
 /** A task that became complete in the latest update. */
@@ -120,6 +125,16 @@ export function todoMatchesAnyDescription(content: string, descriptions: readonl
  *  auto-clear can never disagree about what "done" hides. */
 export function isClosedTodo<T extends { status: TodoStatus }>(task: T): boolean {
 	return task.status === "completed" || task.status === "abandoned";
+}
+
+/** A phase whose tasks participate in todo automation: everything but the exact literal `"passive"`. */
+export function isContinuingPhase(phase: { readonly kind?: string }): boolean {
+	return phase.kind !== "passive";
+}
+
+/** The automation projection: the phases todo automation is allowed to act on. */
+export function continuingPhases<T extends { readonly kind?: string }>(phases: readonly T[]): T[] {
+	return phases.filter(isContinuingPhase);
 }
 
 /**
@@ -298,8 +313,13 @@ function forDisplay(text: string): string {
  * the name may carry provider or session text holding control sequences. The
  * raw `phase.name` stays the lookup key everywhere else.
  */
-export function formatPhaseDisplayName(name: string, oneBasedIndex: number): string {
-	return `${romanNumeral(oneBasedIndex)}. ${forDisplay(name)}`;
+export function formatPhaseDisplayName(name: string, oneBasedIndex: number, kind?: TodoPhaseKind): string {
+	return `${romanNumeral(oneBasedIndex)}. ${formatPhaseName({ name, kind })}`;
+}
+
+/** A phase's bare display name: a lone stage drops the numeral, so it carries its own kind marker. */
+export function formatPhaseName(phase: { readonly name: string; readonly kind?: TodoPhaseKind }): string {
+	return phase.kind === "passive" ? `${forDisplay(phase.name)} (passive)` : forDisplay(phase.name);
 }
 
 /** Frames held before revealing a completion strike. */

@@ -5,13 +5,19 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { validateToolArguments } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
+	getLatestTodoPhasesFromEntries,
+	isTodoPhase,
 	markdownToPhases,
 	nextActionableTask,
+	phasesToMarkdown,
 	resolveTodoMarkdownPath,
 	TodoTool,
+	USER_TODO_EDIT_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/tools";
 import {
+	isContinuingPhase,
 	selectCollapsedTodos,
 	TODO_STRIKE_FRAME_MS,
 	TODO_STRIKE_HOLD_FRAMES,
@@ -568,5 +574,223 @@ describe("todo card sanitization", () => {
 		const rendered = render();
 		for (const bytes of forbidden) expect(rendered).not.toContain(bytes);
 		for (const fragment of readable) expect(Bun.stripANSI(rendered)).toContain(fragment);
+	});
+});
+
+describe("passive todo phases", () => {
+	it("creates an unnamed passive append phase without auto-starting its tasks", async () => {
+		const { run } = setup();
+		const result = await run({ op: "append", kind: "passive", items: ["retain report"] });
+		expect(result.isError).toBeUndefined();
+		expect(result.details?.phases).toEqual([
+			{ name: "Tasks", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+		]);
+		expect(nextActionableTask(result.details?.phases ?? [])).toBeUndefined();
+	});
+
+	it("ignores passive in-progress tasks when selecting an implicit append phase", async () => {
+		const { run } = setup([
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "in_progress" }] },
+			{ name: "Work", tasks: [{ content: "ship change", status: "pending" }] },
+		]);
+		const result = await run({ op: "append", items: ["verify change"] });
+		expect(result.isError).toBeUndefined();
+		expect(result.details?.phases).toEqual([
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "in_progress" }] },
+			{
+				name: "Work",
+				tasks: [
+					{ content: "ship change", status: "in_progress" },
+					{ content: "verify change", status: "pending" },
+				],
+			},
+		]);
+	});
+
+	it("preserves a passive last phase when implicit append has no continuing task", async () => {
+		const { run } = setup([
+			{ name: "Work", tasks: [{ content: "ship change", status: "completed" }] },
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+		]);
+		const result = await run({ op: "append", items: ["keep note"] });
+		expect(result.isError).toBeUndefined();
+		expect(result.details?.phases).toEqual([
+			{ name: "Work", tasks: [{ content: "ship change", status: "completed" }] },
+			{
+				name: "Reference",
+				kind: "passive",
+				tasks: [
+					{ content: "retain report", status: "pending" },
+					{ content: "keep note", status: "pending" },
+				],
+			},
+		]);
+		expect(nextActionableTask(result.details?.phases ?? [])).toBeUndefined();
+	});
+
+	it("keeps unnamed passive init phases pending and addressable by the fallback name", async () => {
+		for (const args of [
+			{ op: "init" as const, kind: "passive" as const, items: ["retain report"] },
+			{ op: "init" as const, list: [{ phase: "", kind: "passive" as const, items: ["retain report"] }] },
+		]) {
+			const { run } = setup();
+			const initialized = await run(args);
+			expect(initialized.isError).toBeUndefined();
+			expect(initialized.details?.phases).toEqual([
+				{ name: "Tasks", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+			]);
+			const appended = await run({ op: "append", phase: "Tasks", items: ["keep note"] });
+			expect(appended.isError).toBeUndefined();
+			expect(appended.details?.phases).toEqual([
+				{
+					name: "Tasks",
+					kind: "passive",
+					tasks: [
+						{ content: "retain report", status: "pending" },
+						{ content: "keep note", status: "pending" },
+					],
+				},
+			]);
+			expect(nextActionableTask(appended.details?.phases ?? [])).toBeUndefined();
+		}
+	});
+
+	it("keeps absent kind continuing and skips passive phases for promotion and selection", async () => {
+		const { run } = setup();
+		const result = await run({
+			op: "init",
+			list: [
+				{ phase: "Reference", kind: "passive", items: ["retain report"] },
+				{ phase: "Execution", items: ["ship change"] },
+			],
+		});
+
+		expect(result.details?.phases).toEqual([
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+			{ name: "Execution", tasks: [{ content: "ship change", status: "in_progress" }] },
+		]);
+
+		const started = await run({ op: "start", task: "retain report" });
+		const startedPhases = started.details?.phases ?? [];
+		expect(startedPhases[0]?.tasks[0]?.status).toBe("in_progress");
+		expect(nextActionableTask(startedPhases)?.content).toBe("ship change");
+
+		const finished = await run({ op: "done", task: "ship change" });
+		const finishedPhases = finished.details?.phases ?? [];
+		expect(finishedPhases[1]?.tasks[0]?.status).toBe("completed");
+		expect(nextActionableTask(finishedPhases)).toBeUndefined();
+	});
+
+	it("leaves an explicitly-started passive task outside the continuing pointer", async () => {
+		const { run } = setup();
+		await run({
+			op: "init",
+			list: [
+				{ phase: "Reference", kind: "passive", items: ["retain report"] },
+				{ phase: "Execution", items: ["ship change", "verify change"] },
+			],
+		});
+		const passiveStarted = await run({ op: "start", task: "retain report" });
+		expect(passiveStarted.details?.phases[0]?.tasks[0]?.status).toBe("in_progress");
+		expect(passiveStarted.details?.phases[1]?.tasks[0]?.status).toBe("in_progress");
+
+		const continuingStarted = await run({ op: "start", task: "verify change" });
+		expect(continuingStarted.details?.phases[0]?.tasks[0]?.status).toBe("in_progress");
+		expect(continuingStarted.details?.phases[1]?.tasks.map(task => task.status)).toEqual(["pending", "in_progress"]);
+	});
+
+	it("accepts generic kind inputs and rejects an invalid tool literal", async () => {
+		const flat = await setup().run({
+			op: "init",
+			phase: "Reference",
+			kind: "passive",
+			items: ["retain report"],
+		});
+		expect(flat.details?.phases[0]).toMatchObject({ name: "Reference", kind: "passive" });
+		expect(flat.details?.phases[0]?.tasks[0]?.status).toBe("pending");
+
+		const { run } = setup([{ name: "Work", tasks: [] }]);
+		const appended = await run({ op: "append", phase: "Work", kind: "passive", items: ["keep note"] });
+		expect(appended.details?.phases[0]?.kind).toBe("passive");
+		const invalid = await run({ op: "append", phase: "Work", kind: "background", items: ["bad"] });
+		expect(invalid.isError).toBe(true);
+		expect(invalid.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringContaining("Invalid todo arguments"),
+		});
+	});
+
+	it("rehydrates kind from the latest session branch snapshot", () => {
+		const entries = [
+			{
+				type: "custom",
+				id: "todo-edit",
+				parentId: null,
+				timestamp: new Date(0).toISOString(),
+				customType: USER_TODO_EDIT_CUSTOM_TYPE,
+				data: {
+					phases: [
+						{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+					],
+				},
+			},
+		] as SessionEntry[];
+		expect(getLatestTodoPhasesFromEntries(entries)).toEqual([
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+		]);
+	});
+
+	it("validates persisted kinds compatibly", () => {
+		expect(isTodoPhase({ name: "Old", tasks: [] })).toBe(true);
+		expect(isTodoPhase({ name: "Passive", kind: "passive", tasks: [] })).toBe(true);
+		expect(isTodoPhase({ name: "Future", kind: "future-value", tasks: [] })).toBe(true);
+		expect(isContinuingPhase({ kind: "future-value" })).toBe(true);
+		expect(isTodoPhase({ name: "Broken", kind: 1, tasks: [] })).toBe(false);
+	});
+
+	it("marks passive phases in the model summary and transcript output", async () => {
+		const { run } = setup();
+		const result = await run({
+			op: "init",
+			list: [
+				{ phase: "Reference", kind: "passive", items: ["retain report"] },
+				{ phase: "Work", items: ["ship change"] },
+			],
+		});
+		const summary = result.content.find(part => part.type === "text");
+		if (summary?.type !== "text") throw new Error("expected summary");
+		expect(summary.text).toContain("Reference (passive):");
+
+		const rendered = Bun.stripANSI(resultRows(result, true, { op: "init" }));
+		expect(rendered).toContain("Reference (passive)");
+	});
+
+	it("marks passive phases in the collapsed transcript summary", async () => {
+		const { run } = setup();
+		await run({
+			op: "init",
+			list: [
+				{ phase: "Reference", kind: "passive", items: ["retain report"] },
+				{ phase: "Execution", items: ["ship change"] },
+			],
+		});
+		const result = await run({ op: "done", task: "ship change" });
+		const rendered = Bun.stripANSI(resultRows(result, false, { op: "done", task: "ship change" }));
+		expect(rendered).toContain("Reference (passive)");
+	});
+
+	it("round-trips passive phase metadata without changing continuing headings", () => {
+		const phases: TodoPhase[] = [
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+			{ name: "Work", tasks: [{ content: "ship change", status: "in_progress" }] },
+		];
+		const md = phasesToMarkdown(phases);
+		expect(md).toContain("# Reference <!-- kind: passive -->");
+		expect(md).toContain("\n# Work\n");
+		const parsed = markdownToPhases(md);
+		expect(parsed.errors).toEqual([]);
+		expect(parsed.phases[0]?.kind).toBe("passive");
+		expect(parsed.phases[0]?.tasks[0]?.status).toBe("pending");
+		expect(parsed.phases[1]?.kind).toBeUndefined();
 	});
 });

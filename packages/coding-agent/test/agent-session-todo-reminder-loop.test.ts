@@ -30,16 +30,14 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 		await disposeTestSessions();
 	});
 
-	function reminderEntry() {
+	function reminderEntry(incompleteCount = 2) {
+		const expected = `You stopped with ${incompleteCount} incomplete todo item(s):`;
 		return harness.sessionManager.getBranch().find(entry => {
 			if (entry.type !== "message" || entry.message.role !== "developer") return false;
 			const { content } = entry.message;
 			return (
 				Array.isArray(content) &&
-				content.some(
-					(item): item is TextContent =>
-						item.type === "text" && item.text.includes("You stopped with 2 incomplete todo item(s):"),
-				)
+				content.some((item): item is TextContent => item.type === "text" && item.text.includes(expected))
 			);
 		});
 	}
@@ -179,5 +177,39 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 		});
 		await stop();
 		expect(reminders).toEqual([1, 2]);
+	});
+
+	it("does not stop-remind or continue for passive work and omits passive work from mixed reminders", async () => {
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		session.setTodoPhases([
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+		]);
+		await stop();
+		expect(reminders).toEqual([]);
+		expect(reminderEntry()).toBeUndefined();
+		// A passive-only list is not "work in flight": the stop-time ladder must
+		// not schedule a self-continuation for it.
+		expect(continueSpy).not.toHaveBeenCalled();
+
+		session.setTodoPhases([
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+			{ name: "Work", tasks: [{ content: "ship change", status: "pending" }] },
+		]);
+		emitToolRoundTrip(session, "edit");
+		await stop();
+		// The mixed half reuses that spy: exactly the one continuation the
+		// continuing task's reminder earned, and exactly one reminder for it.
+		expect(continueSpy).toHaveBeenCalledTimes(1);
+		expect(reminders).toEqual([1]);
+		const entry = reminderEntry(1);
+		if (entry?.type !== "message" || entry.message.role !== "developer" || !Array.isArray(entry.message.content)) {
+			throw new Error("expected reminder");
+		}
+		const text = entry.message.content
+			.filter((part): part is TextContent => part.type === "text")
+			.map(part => part.text)
+			.join("\n");
+		expect(text).toContain("ship change");
+		expect(text).not.toContain("retain report");
 	});
 });

@@ -20,7 +20,9 @@ import { type Accessor, computed, type JSXNode, signal } from "@oh-my-pi/pi-tui"
 import type { TspChecklistItem, TspChecklistPhase, TspSpan, TspTreeNode } from "@oh-my-pi/pi-wire";
 import {
 	formatPhaseDisplayName,
+	formatPhaseName,
 	isClosedTodo,
+	isContinuingPhase,
 	selectCollapsedTodos,
 	type TodoItem,
 	type TodoPhase,
@@ -85,9 +87,9 @@ export interface TodoWindow {
 	readonly matched: (todo: TodoItem) => boolean;
 }
 
-/** The stage the plan is at: the first with open work, else the last. */
+/** The stage the plan is at: the first continuing phase with open work, else the last. */
 function activeIndex(phases: readonly TodoPhase[]): number {
-	const index = phases.findIndex(phase => phase.tasks.some(task => !isClosedTodo(task)));
+	const index = phases.findIndex(phase => isContinuingPhase(phase) && phase.tasks.some(task => !isClosedTodo(task)));
 	return index < 0 ? phases.length - 1 : index;
 }
 
@@ -113,7 +115,7 @@ export function todoWindow(
 		stages.push({
 			phase,
 			index,
-			name: multi ? formatPhaseDisplayName(phase.name, index + 1) : phase.name,
+			name: multi ? formatPhaseDisplayName(phase.name, index + 1, phase.kind) : formatPhaseName(phase),
 			active: isActive,
 			closed: phase.tasks.filter(isClosedTodo).length,
 			...(open
@@ -142,10 +144,11 @@ export function todoWindow(
 	};
 }
 
-/** The task the plan is on: the one in progress, else the first pending. */
+/** The task the plan is on: the first in-progress continuing task, else the first pending one. */
 export function nextTodo(phases: readonly TodoPhase[]): TodoItem | undefined {
 	let pending: TodoItem | undefined;
 	for (const phase of phases) {
+		if (!isContinuingPhase(phase)) continue;
 		for (const task of phase.tasks) {
 			if (task.status === "in_progress") return task;
 			if (!pending && task.status === "pending") pending = task;
@@ -207,7 +210,7 @@ export function todoTreeNodes(view: TodoWindow): TspTreeNode[] {
 export function todoChecklistPhases(view: TodoWindow): TspChecklistPhase[] {
 	return view.phases.map((phase, phaseIndex) => ({
 		id: `${phaseIndex}`,
-		title: view.multi ? formatPhaseDisplayName(phase.name, phaseIndex + 1) : phase.name,
+		title: view.multi ? formatPhaseDisplayName(phase.name, phaseIndex + 1, phase.kind) : formatPhaseName(phase),
 		collapsed: phase.tasks.every(isClosedTodo) || undefined,
 		items: phase.tasks.map((todo, taskIndex): TspChecklistItem => ({
 			id: `${phaseIndex}.${taskIndex}`,

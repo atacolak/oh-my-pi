@@ -327,6 +327,59 @@ describe("InteractiveMode todo HUD", () => {
 		expect(lines.find(line => line.includes("TODO"))?.trim()).toBe("TODO");
 	});
 
+	it("labels a lone passive phase in the HUD", () => {
+		setDelay(-1);
+		mode.setTodos([{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] }]);
+
+		const rendered = render();
+		expect(rendered).toContain("Reference (passive)");
+		expect(rendered).toContain("retain report");
+	});
+
+	it("marks a passive stage while continuing work leads the HUD", () => {
+		setDelay(-1);
+		mode.setTodos([
+			{ name: "Work", tasks: [{ content: "ship change", status: "in_progress" }] },
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+		]);
+
+		const rendered = render();
+		expect(rendered).toContain("II. Reference (passive)");
+		// The continuing stage is the active one, so its tasks stay expanded
+		// while the passive stage renders its header alone.
+		expect(rendered).toContain("ship change");
+		expect(rendered).not.toContain("retain report");
+	});
+
+	it("does not lead the HUD with a passive phase while continuing work remains", () => {
+		setDelay(-1);
+		mode.setTodos([
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "pending" }] },
+			{ name: "Work", tasks: [{ content: "ship change", status: "in_progress" }] },
+		]);
+
+		// The collapsed HUD starts at the active stage, so naming the continuing
+		// stage as active is what keeps the passive stage from leading.
+		const rendered = render();
+		expect(rendered).toContain("II. Work");
+		expect(rendered).toContain("ship change");
+		expect(rendered).not.toContain("Reference");
+		expect(rendered).not.toContain("retain report");
+	});
+
+	it("points the compact status line at continuing work behind a passive phase", () => {
+		setDelay(-1);
+		mode.setTodos([
+			{ name: "Reference", kind: "passive", tasks: [{ content: "retain report", status: "in_progress" }] },
+			{ name: "Work", tasks: [{ content: "ship change", status: "pending" }] },
+		]);
+		mode.hud.todo.compact.set(true);
+
+		const line = statusLine(mode, 120);
+		expect(line).toContain("ship change");
+		expect(line).not.toContain("retain report");
+	});
+
 	it("wraps a row wider than the panel beneath its own content instead of the panel edge", () => {
 		mode.setTodos(
 			todos("A stage whose name is far too long to fit on one sixty column row, stage-end", {

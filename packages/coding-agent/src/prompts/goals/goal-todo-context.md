@@ -4,7 +4,7 @@ Before substantial work: compare next action with todos. If item stale, already 
 
 Overall: {{closed}}/{{total}} done, {{open}} open.
 {% for phase in phases %}
-- {{ phase.name }}
+- {{ phase.name }}{% if phase.passive %} (passive){% endif %}
 {% for task in phase.tasks %}
   - [{{ task.status }}] {{ task.content }}
 {% endfor %}

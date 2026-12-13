@@ -14,7 +14,7 @@
  */
 import { signal } from "@oh-my-pi/pi-tui";
 import type { TspChecklistItem, TspChecklistPhase } from "@oh-my-pi/pi-wire";
-import { todoMatchesAnyDescription, todoTaskTargets } from "../../tools/details/todo";
+import { formatPhaseName, todoMatchesAnyDescription, todoTaskTargets } from "../../tools/details/todo";
 import type { ToolPresenter, ToolView } from "./contract";
 import { cleanText, countText, ErrorText, NoteText } from "./agent-common";
 import { resultText } from "./default";
@@ -30,6 +30,7 @@ export interface TodoItem {
 export interface TodoPhase {
 	readonly name: string;
 	readonly tasks: readonly TodoItem[];
+	readonly kind?: "continuing" | "passive";
 }
 
 export interface TodoDetails {
@@ -131,7 +132,7 @@ function checklistPhases(phases: readonly TodoPhase[], descriptions: readonly st
 		descriptions.length > 0 && task.status === "pending" && todoMatchesAnyDescription(task.content, descriptions);
 	return phases.map((phase, p) => ({
 		id: `p${p}`,
-		title: cleanText(phase.name),
+		title: formatPhaseName(phase),
 		items: phase.tasks.map((task, t) => ({
 			id: `p${p}.${t}`,
 			text: cleanText(task.content),

@@ -7,3 +7,4 @@ Params: `op` plus `list`, `items`, `task`, `phase` only (no `tasks` field). Exam
 `append` requires `items`; omitted `phase` uses the in-progress task's phase, else the first pending task's phase, else the last phase, else a new `Tasks` phase. Supply `phase` to target another phase; an empty name is invalid.
 Before work, init for 3+ steps, requested task sets, or new instructions. MUST list EVERY user item separately (phased/numbered/bulleted/N); NEVER omit or remember leftovers.
 After successful mutation: no active means earliest pending starts (phase order); multiple active means only earliest stays. Done out of order may rewind pointer but NEVER reopen completed. Mark done immediately; follow phase order.
+A phase may set `kind: "passive"`. Absent/`"continuing"` means today's behavior. Passive tasks remain stored and visible, but never auto-promote, drive next-action selection, or trigger stop/mid-run reminders. Explicit task ops still work.

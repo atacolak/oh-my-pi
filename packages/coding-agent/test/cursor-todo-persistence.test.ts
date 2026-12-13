@@ -102,9 +102,9 @@ describe("cursor todo persistence", () => {
 		expect(h.uiTodos()).toEqual(expected);
 	});
 
-	it("keeps existing phase grouping for tasks the session already knows", () => {
+	it("keeps existing phase grouping and kind for tasks the session already knows", () => {
 		const h = newHarness([
-			{ name: "Foundation", tasks: [{ content: "scaffold", status: "pending" }] },
+			{ name: "Foundation", kind: "passive", tasks: [{ content: "scaffold", status: "pending" }] },
 			...AUTH_PENDING,
 		]);
 		h.sync([
@@ -113,8 +113,10 @@ describe("cursor todo persistence", () => {
 			{ content: "unknown", status: "pending" },
 		]);
 
+		// A flat Cursor snapshot carries no phase metadata, so a known phase must
+		// keep its local kind instead of reverting to continuing.
 		expect(h.reload()).toEqual([
-			{ name: "Foundation", tasks: [{ content: "scaffold", status: "completed" }] },
+			{ name: "Foundation", kind: "passive", tasks: [{ content: "scaffold", status: "completed" }] },
 			{ name: "Auth", tasks: [{ content: "oauth", status: "in_progress" }] },
 			{ name: "Tasks", tasks: [{ content: "unknown", status: "pending" }] },
 		]);

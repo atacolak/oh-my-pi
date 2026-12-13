@@ -81,7 +81,7 @@ export class RpcSessionSettleWatcher {
 			if (!this.#active) this.#lifecycle?.edges.work();
 			this.#active = true;
 			this.#lifecycleActive = true;
-		} else if (event.type === "agent_end" && event.isTerminal !== false) void this.check();
+		} else if (event.type === "agent_end") void this.check();
 	}
 
 	/**

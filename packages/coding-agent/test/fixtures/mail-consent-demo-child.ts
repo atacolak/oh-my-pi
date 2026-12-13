@@ -23,7 +23,7 @@ import { assignSessionIdentity } from "@oh-my-pi/pi-coding-agent/session/session
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AGENT_MAIL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-mail";
 import { NativeSessionService } from "@oh-my-pi/pi-coding-agent/session/session-service";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";

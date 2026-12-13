@@ -25,7 +25,7 @@ import {
 import { actorProfileResumeArgv, flagConsumesValue } from "../cli/flag-tables";
 import type { SessionIdentityRecord } from "../session/session-identity";
 import { readSessionHeader } from "../session/session-loader";
-import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonSnapshot } from "./daemon-types";
 import type { DaemonBrokerClient } from "./client";
 import { createDaemonBrokerClient, requireTerminalProtocol } from "./client";
 import { type DaemonTerminalNotification, sanitizeTerminalGeometry } from "./protocol";

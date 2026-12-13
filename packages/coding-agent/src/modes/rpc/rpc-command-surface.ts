@@ -17,14 +17,14 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { wordCompletionQuery } from "@oh-my-pi/pi-tui/prompt/word-completion";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { wordCompletionQuery } from "../view-model/prompt/word-completion";
 import type {
 	WordCompletionEngine,
 	WordCompletionMethod,
 	WordCompletionQuery,
-} from "@oh-my-pi/pi-tui/prompt/word-completion";
-import { isRecord, logger, prompt, Snowflake, toError } from "@oh-my-pi/pi-utils";
+} from "../view-model/prompt/word-completion";
+import { isRecord, logger, prompt, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import * as fs from "node:fs/promises";
 import {
 	agentMailEnvelopeError,
@@ -61,10 +61,16 @@ import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
+import type { NewSessionOptions } from "../../session/session-entries";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { findCompactMode } from "../../session/compact-modes";
 import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
-import { findMostRecentNonEmptySession, findRecentSessionContinuation } from "../../session/session-listing";
+import {
+	assertSessionIdFormat,
+	findMostRecentNonEmptySession,
+	findRecentSessionContinuation,
+	resolveResumeTarget,
+} from "../../session/session-listing";
 import {
 	assignSessionIdentity,
 	SessionIdentityAmbiguousError,
@@ -275,10 +281,10 @@ export class RpcWordPredictor {
 	}
 }
 
-export type RpcSessionChangeCommand = Extract<
-	RpcCommand,
-	{ type: "new_session" } | { type: "switch_session" } | { type: "branch" } | { type: "fork" }
->;
+/** A session-changing command, with `switch_session` resolved to the file it opens. */
+export type RpcSessionChangeCommand =
+	| Extract<RpcCommand, { type: "new_session" } | { type: "branch" } | { type: "fork" }>
+	| (Extract<RpcCommand, { type: "switch_session" }> & { sessionPath: string });
 
 export type RpcQueueModeCommand = Extract<
 	RpcCommand,
@@ -378,7 +384,8 @@ export async function dispatchRpcSkillPrompt(input: {
 	// only after the in-flight submission survives the currentness check.
 	const loaded = await loadSkillPrompt(invocation.skill, input.session);
 	if (input.isCurrent && !input.isCurrent()) return "cancelled";
-	const built = input.session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
+	const built = await input.session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
+	if (input.isCurrent && !input.isCurrent()) return "cancelled";
 	// A failure before admission still resolves this wait (without rejecting this
 	// call) — reportPromptResult already routed it to onError and a failed prompt_result.
 	await watchAndReportPromptResult({
@@ -443,9 +450,9 @@ export function rpcError(id: string | undefined, command: string, message: strin
 	return { id, type: "response", command, success: false, error: message, ...(code ? { code } : {}) };
 }
 
-/** UTF-8 JSON size of `value`, as compared against `RpcFrameEncoder.maxResponseBytes`. */
-function encodedBytes(value: unknown): number {
-	return Buffer.byteLength(JSON.stringify(value));
+/** UTF-8 JSON-line size of `value`, as compared against `RpcFrameEncoder.maxIntactFrameBytes`. */
+export function encodedBytes(value: unknown): number {
+	return Buffer.byteLength(stringifyJsonLine(value));
 }
 
 /**
@@ -610,6 +617,47 @@ export async function handleRpcSteerSubagent(
 	}
 }
 
+type RpcSessionLookup = Pick<AgentSession["sessionManager"], "getCwd" | "getSessionDir">;
+
+/**
+ * The session file `switch_session` opens: `sessionPath` as given, or the session `sessionId` names, resolved as
+ * `--resume <id>` resolves it — in this session's directory first, then every project's — and followed to the copy
+ * its conversation went on in.
+ * @throws Error unless exactly one of `sessionPath` and `sessionId` is given, or when no session matches `sessionId`.
+ */
+export async function resolveRpcSessionPath(
+	sessionManager: RpcSessionLookup,
+	command: { sessionPath?: string; sessionId?: string },
+): Promise<string> {
+	const { sessionPath, sessionId } = command;
+	if (sessionPath !== undefined) {
+		if (sessionId !== undefined) throw new Error("Give sessionPath or sessionId, not both");
+		return sessionPath;
+	}
+	if (sessionId === undefined) throw new Error("sessionPath or sessionId is required");
+	const found = await findSessionFileById(sessionManager, sessionId);
+	if (!found) throw new Error(`Session ${JSON.stringify(sessionId)} not found`);
+	return found;
+}
+
+/**
+ * The file of the session `sessionId` names, resolved as `--resume <id>` resolves it and followed to the copy its
+ * conversation went on in: only in `sessionDir` when given, else in this session's directory, then every project's.
+ */
+async function findSessionFileById(
+	sessionManager: RpcSessionLookup,
+	sessionId: string,
+	sessionDir?: string,
+): Promise<string | undefined> {
+	const target = await resolveResumeTarget(
+		sessionId,
+		sessionManager.getCwd(),
+		sessionDir ?? (sessionManager.getSessionDir() || undefined),
+		{ allowGlobalFallback: sessionDir === undefined },
+	);
+	return target?.session.path;
+}
+
 export async function handleRpcSessionChange(
 	session: RpcSessionChangeSession,
 	command: RpcSessionChangeCommand,
@@ -651,50 +699,93 @@ export async function handleRpcSessionChange(
 export type RpcOpenSessionSession = Pick<
 	AgentSession,
 	"newSession" | "switchSession" | "sessionFile" | "sessionId" | "messages" | "model" | "setModel"
->;
+> & {
+	sessionManager: RpcSessionLookup & Pick<AgentSession["sessionManager"], "getSessionId" | "assertSessionIdAvailable">;
+};
+
+/** Where `open_session` lands, decided by {@link findRpcOpenSessionTarget} before anything changes. */
+export interface RpcOpenSessionTarget {
+	/** The saved session to continue; `null` starts `fresh`. */
+	resume: string | null;
+	/** The active session already is the one to continue or start: opening changes nothing. */
+	alreadyOpen: boolean;
+	/** The fresh session to start when `resume` is null. */
+	fresh?: NewSessionOptions;
+}
 
 /**
- * Continue the newest non-empty session in `sessionDir`, or start a fresh one
- * there — the runtime equivalent of `--session-dir <dir> --continue`, so a host
- * can bind a pre-spawned process to a conversation it keys by directory. Like
- * `--continue`, it opens the copy the conversation went on in when that session
- * moved off its file (see {@link findRecentSessionContinuation}).
- * Reopening the session that is already active is a no-op and does not abort a run.
+ * What `open_session` opens, checked before any session change.
+ *
+ * - `sessionDir` alone: the newest non-empty session there, or a fresh one there — the runtime equivalent of
+ *   `--session-dir <dir> --continue`, so a host can bind a pre-spawned process to a conversation it keys by
+ *   directory. Like `--continue`, it opens the copy the conversation went on in when that session moved off its
+ *   file (see {@link findRecentSessionContinuation}).
+ * - `sessionId`: the session with that id, found as `switch_session` finds it (only in `sessionDir` when given),
+ *   or a fresh session under that id, in `sessionDir` when given — so a host can key conversations by its own ids.
+ *
+ * The active session is already open when it is the target, or for `sessionDir` alone, a still-empty fresh session
+ * in that directory.
+ *
+ * @throws Error when the process runs without session persistence (`--no-session`), or neither is given.
+ * @throws SessionIdError when `sessionId` is not a lowercase UUID, or no session found carries it but one elsewhere
+ *   does (so it cannot be started).
+ */
+export async function findRpcOpenSessionTarget(
+	session: RpcOpenSessionSession,
+	params: { sessionDir?: string; sessionId?: string },
+): Promise<RpcOpenSessionTarget> {
+	if (!session.sessionFile) throw new Error("open_session requires session persistence (omit --no-session)");
+	const { sessionId } = params;
+	const dir = params.sessionDir === undefined ? undefined : path.resolve(params.sessionDir);
+	const current = path.resolve(session.sessionFile);
+	if (sessionId === undefined) {
+		if (dir === undefined) throw new Error("sessionDir or sessionId is required");
+		const recent = await findMostRecentNonEmptySession(dir);
+		const resume = recent ? ((await findRecentSessionContinuation(recent))?.session.path ?? recent) : null;
+		const alreadyOpen = resume
+			? current === path.resolve(resume)
+			: path.dirname(current) === dir && session.messages.length === 0;
+		return { resume, alreadyOpen, fresh: { sessionDir: dir } };
+	}
+	assertSessionIdFormat(sessionId);
+	const manager = session.sessionManager;
+	const resume = (await findSessionFileById(manager, sessionId, dir)) ?? null;
+	if (resume) return { resume, alreadyOpen: current === path.resolve(resume) };
+	// A session started under this id has no file to find until its first write.
+	if (manager.getSessionId() === sessionId) return { resume: null, alreadyOpen: true };
+	await manager.assertSessionIdAvailable(sessionId, dir);
+	return { resume: null, alreadyOpen: false, fresh: { sessionDir: dir, sessionId } };
+}
+
+/**
+ * Open the session `target` names (see {@link findRpcOpenSessionTarget}). Reopening the session that is already
+ * active is a no-op and does not abort a run.
  *
  * With `model`, the session uses that model instead of its saved one, like an
  * explicit `--model`; otherwise a saved model that cannot be restored fails the
  * switch (see {@link AgentSession.switchSession}).
- *
- * @throws Error when the process runs without session persistence (`--no-session`).
  */
 export async function openRpcSession(
 	session: RpcOpenSessionSession,
-	sessionDir: string,
+	target: RpcOpenSessionTarget,
 	subagentRegistry?: RpcSubagentResetRegistry,
 	model?: Model,
 ): Promise<RpcOpenSessionResult> {
-	if (!session.sessionFile) throw new Error("open_session requires session persistence (omit --no-session)");
-	const dir = path.resolve(sessionDir);
-	const recent = await findMostRecentNonEmptySession(dir);
-	const latest = recent ? ((await findRecentSessionContinuation(recent))?.session.path ?? recent) : null;
-	const current = path.resolve(session.sessionFile);
-	const alreadyOpen = latest
-		? current === path.resolve(latest)
-		: path.dirname(current) === dir && session.messages.length === 0;
+	const { resume, alreadyOpen } = target;
 	let cancelled = false;
 	if (!alreadyOpen) {
-		cancelled = latest
-			? !(await session.switchSession(latest, model ? { model } : undefined))
-			: !(await session.newSession({ sessionDir: dir }));
+		cancelled = resume
+			? !(await session.switchSession(resume, model ? { model } : undefined))
+			: !(await session.newSession(target.fresh));
 		if (!cancelled) subagentRegistry?.clear();
 	}
 	// A resumed session is bound to the model by the switch; an already-open or
 	// fresh one selects it as `set_model` would.
-	if (!cancelled && model && !modelsAreEqual(session.model, model)) await session.setModel(model);
+	if (!cancelled && model && !routedModelsAreEqual(session.model, model)) await session.setModel(model);
 	return {
 		cancelled,
-		resumed: !cancelled && latest !== null,
-		sessionId: session.sessionId,
+		resumed: !cancelled && resume !== null,
+		sessionId: session.sessionManager.getSessionId(),
 		sessionFile: session.sessionFile,
 	};
 }
@@ -2086,13 +2177,20 @@ export class RpcCommandSurface {
 				}
 				const requestedModel =
 					command.type === "switch_session" ? await resolveRequestedRpcModel(session, command) : undefined;
+				const change: RpcSessionChangeCommand =
+					command.type === "switch_session"
+						? { ...command, sessionPath: await resolveRpcSessionPath(session.sessionManager, command) }
+						: command;
+				if (command.type === "new_session" && command.sessionId !== undefined) {
+					await session.sessionManager.assertSessionIdAvailable(command.sessionId);
+				}
 				// Validation first: a refused change must not cancel the running side question.
 				await host!.stopDictationForSessionChange();
 				await host!.btw.close();
 				await host!.goal.beginSessionChange();
 				let result: RpcSessionChangeResult | undefined;
 				try {
-					result = await handleRpcSessionChange(session, command, host!.subagents, requestedModel);
+					result = await handleRpcSessionChange(session, change, host!.subagents, requestedModel);
 				} catch (err) {
 					// fork() refuses when work started while its transition awaited.
 					if (err instanceof SessionBusyError) return rpcError(id, command.type, err.message, "session_busy");
@@ -2186,7 +2284,12 @@ export class RpcCommandSurface {
 				await host!.goal.beginSessionChange();
 				let result: RpcOpenSessionResult | undefined;
 				try {
-					result = await openRpcSession(session, command.sessionDir, host!.subagents, requestedModel);
+					result = await openRpcSession(
+						session,
+						await findRpcOpenSessionTarget(session, command),
+						host!.subagents,
+						requestedModel,
+					);
 				} finally {
 					// Opening the session that is already open leaves a live run going (see below).
 					await host!.goal.endSessionChange({ detachedRun: session.sessionFile !== fileBeforeOpen });

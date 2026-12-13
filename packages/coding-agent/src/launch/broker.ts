@@ -7,13 +7,13 @@ import { FileLock, IpcConnection, IpcServer, Process, type PtyRunResult, PtySess
 import { isEnoent, isRecord, logger, postmortem, procmgr, sanitizeText, setProcessName } from "@oh-my-pi/pi-utils";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
-import { replaceFileWithRetry } from "../utils/atomic-file";
+import { replaceFileAtomically } from "../utils/atomic-file";
 import {
 	truncateHead,
 	truncateHeadBytes,
 	truncateTail,
 	truncateTailBytes,
-} from "@oh-my-pi/pi-tui/tools/streaming-output";
+} from "../tools/streaming-output";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { SESSION_OWNER_CONTEXT_ENV, SESSION_OWNER_IDENTITY_KEYS, type SessionOwnerContext } from "./session-owner";
 import {
@@ -23,7 +23,7 @@ import {
 	readStoredDaemonRecord,
 	writeDaemonScopeMeta,
 } from "./paths";
-import type { DaemonReadySpec, DaemonSnapshot, DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonReadySpec, DaemonSnapshot, DaemonSpec } from "./daemon-types";
 import { hasLiveDaemonProjectPresence, pruneDeadDaemonRuntimeDirs } from "./presence";
 import {
 	DAEMON_IDLE_GRACE_ENV,
@@ -281,7 +281,7 @@ function syncReadyPending(record: ManagedDaemon): void {
 async function writeFileAtomic(filePath: string, content: string): Promise<void> {
 	const tempPath = `${filePath}.${process.pid}.tmp`;
 	await Bun.write(tempPath, content);
-	await replaceFileWithRetry(tempPath, filePath);
+	await replaceFileAtomically(tempPath, filePath);
 }
 
 async function fileTextSlice(filePath: string, head: boolean): Promise<string> {

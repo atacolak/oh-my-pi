@@ -8,7 +8,7 @@ import { createAgentSessionSocket } from "@oh-my-pi/pi-coding-agent/modes/rpc/rp
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { createOrOpenSessionIdentity, assignSessionIdentity } from "@oh-my-pi/pi-coding-agent/session/session-identity";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 
 consumeSessionOwnerContext(process.env);
 if (!sessionOwnerContext()) throw new Error("Fixture must be launched by the native terminal broker");

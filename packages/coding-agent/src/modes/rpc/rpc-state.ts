@@ -1,6 +1,7 @@
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import { readRuntimeGeneration } from "../../launch/runtime-generation";
+import { cfgContinueShortcuts } from "../settings";
 import { redactMemorySecrets } from "../../memory-backend/redact";
 import type { AgentSession } from "../../session/agent-session";
 import { isSessionSettled } from "../../session/session-settle";
@@ -72,6 +73,7 @@ export function getRpcSessionState(session: AgentSession, scheduledTurn?: () => 
 		interruptMode: session.interruptMode,
 		sessionFile: session.sessionFile,
 		sessionId: session.sessionId,
+		continueShortcuts: [...cfgContinueShortcuts.get(session.settings)],
 		contextAssemblyReceipt: session.contextAssemblyReceipt,
 		sessionName: session.sessionName,
 		autoCompactionEnabled: session.autoCompactionEnabled,

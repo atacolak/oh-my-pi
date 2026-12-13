@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import type { DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonSpec } from "./daemon-types";
 import { SESSION_OWNER_WORKER_ARG } from "../cli/worker-selectors";
 import {
 	FileSessionStorage,

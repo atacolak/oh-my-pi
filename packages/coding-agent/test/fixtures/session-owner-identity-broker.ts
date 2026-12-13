@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import type { DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonSpec } from "../src/launch/daemon-types";
 import { createDaemonBrokerClient } from "../../src/launch/client";
 
 const [projectDir, requestFile, resultFile] = process.argv.slice(2);

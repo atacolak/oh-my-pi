@@ -18,7 +18,10 @@
  */
 import * as fs from "node:fs";
 import { $env, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
-import { theme, type Theme } from "@oh-my-pi/pi-tui/theme";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { ExtensionTheme } from "../../extensibility/extensions/render-types";
+import { extensionTheme } from "../../ui/extensions/render-output";
 import {
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
@@ -39,6 +42,7 @@ import {
 	requestRpcConfirm,
 	requestRpcDialog,
 	requestRpcEditor,
+	requestRpcFormDialog,
 	requestRpcInput,
 	requestRpcSelect,
 } from "./rpc-dialog-requests";
@@ -68,6 +72,7 @@ import {
 	dispatchRpcSkillPrompt,
 	fitAbortAndRestoreQueueResponse,
 	fitRemoveQueuedMessageResponse,
+	findRpcOpenSessionTarget,
 	handleRpcCancelSubagent,
 	handleRpcSessionChange,
 	handleRpcSteerSubagent,
@@ -123,11 +128,13 @@ export {
 	handleRpcCancelSubagent,
 	handleRpcSessionChange,
 	handleRpcSteerSubagent,
+	findRpcOpenSessionTarget,
 	openRpcSession,
 	requestRpcAskDialog,
 	requestRpcConfirm,
 	requestRpcDialog,
 	requestRpcEditor,
+	requestRpcFormDialog,
 	requestRpcInput,
 	requestRpcSelect,
 	RpcPendingExtensionRequests,
@@ -620,6 +627,17 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				requestRpcAskDialog(this.pendingRequests, this.output, questions, dialogOptions);
 		}
 
+		get formDialog(): ExtensionUIContext["formDialog"] {
+			return (html, dialogOptions) =>
+				requestRpcFormDialog(
+					this.pendingRequests,
+					this.output,
+					frameEncoder.maxIntactFrameBytes,
+					html,
+					dialogOptions,
+				);
+		}
+
 		select(
 			title: string,
 			options: ExtensionUISelectItem[],
@@ -756,15 +774,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Autocomplete provider composition is not supported in RPC mode
 		}
 
-		get theme(): Theme {
-			return theme;
+		get theme(): ExtensionTheme {
+			return extensionTheme(currentTheme());
 		}
 
 		getAllThemes(): Promise<{ name: string; path: string | undefined }[]> {
 			return Promise.resolve([]);
 		}
 
-		getTheme(_name: string): Promise<Theme | undefined> {
+		getTheme(_name: string): Promise<ExtensionTheme | undefined> {
 			return Promise.resolve(undefined);
 		}
 
@@ -910,7 +928,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		output,
 		clients,
 		defaultConn: stdioClient,
-		maxResponseBytes: () => frameEncoder.maxResponseBytes,
+		maxResponseBytes: () => frameEncoder.maxIntactFrameBytes,
 		pendingExtensionRequests,
 		promptResults,
 		extensionUserMessageTracker,

@@ -20,7 +20,7 @@ import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storag
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { IpcConnection } from "@oh-my-pi/pi-natives";
 import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { getProjectDir, postmortem, setProjectDir, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
 import * as utils from "@oh-my-pi/pi-utils";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";

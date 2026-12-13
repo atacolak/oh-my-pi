@@ -20,7 +20,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { consumeSessionOwnerContext } from "../../src/launch/session-owner";
 import { MAIN_AGENT_ID } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import { Composer } from "@oh-my-pi/pi-tui/prompt/composer";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 
 const [controlDir, endpointDir, sessionDir] = process.argv.slice(2);
 if (!controlDir || !endpointDir || !sessionDir) {

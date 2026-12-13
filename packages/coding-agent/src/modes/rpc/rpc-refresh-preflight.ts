@@ -60,7 +60,7 @@ export class GracefulRestartResults {
 			const job = this.#manager.getJob(item.id);
 			if (!job) {
 				this.#known = false;
-			} else if (!this.#manager.isJobResultConsumed(job.id, job)) {
+			} else if (!this.#manager.isJobResultConsumed(job.id)) {
 				this.#pending.add(job);
 			}
 		}
@@ -70,7 +70,7 @@ export class GracefulRestartResults {
 		this.#capture();
 		if (!this.#known || !this.#manager) return false;
 		for (const job of this.#pending) {
-			if (this.#manager.isJobResultConsumed(job.id, job)) this.#pending.delete(job);
+			if (this.#manager.isJobResultConsumed(job.id)) this.#pending.delete(job);
 		}
 		return this.#pending.size === 0;
 	}

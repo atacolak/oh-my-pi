@@ -1,6 +1,6 @@
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import { replaceTabs } from "@oh-my-pi/pi-tui";
+import { replaceTabs } from "../utils/text-width";
 import { sockHelp } from "../cli/command-help";
 import { runSockCommand } from "../cli/sock-cli";
 

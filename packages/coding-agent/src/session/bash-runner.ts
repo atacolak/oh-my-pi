@@ -8,6 +8,7 @@ import {
 	drainAbortedShells,
 	executeBash as executeBashCommand,
 	releaseShellSessions,
+	sessionShellEnv,
 } from "../exec/bash-executor";
 import type { ExtensionRunner } from "../extensibility/extensions";
 import { outputMeta } from "../tools/output-meta";
@@ -63,14 +64,12 @@ export interface BashRunnerHost {
 	settings: Settings;
 	extensionRunner(): ExtensionRunner | undefined;
 	isStreaming(): boolean;
-	isDisposed(): boolean;
 }
 
 /** Owns bash execution and preserves result ownership across transcript transitions. */
 export class BashRunner {
 	readonly #host: BashRunnerHost;
 	#abortControllers = new Set<AbortController>();
-	#activeExecutions = 0;
 	/** Session ids of cancelled commands; a command keeps the id it started under across transitions. */
 	#cancelledSessionIds = new Set<string>();
 	#pendingMessages: PendingBashMessage[] = [];
@@ -91,12 +90,12 @@ export class BashRunner {
 		onChunk?: (chunk: string) => void,
 		options?: BashExecuteOptions,
 	): Promise<BashResult> {
-		this.#assertExecutionAllowed();
 		const target = this.#captureSessionTarget();
 		let targetTransferred = false;
 		const excludeFromContext = options?.excludeFromContext === true;
 		const cwd = this.#host.sessionManager.getCwd();
-		this.#activeExecutions++;
+		const abortController = new AbortController();
+		this.#abortControllers.add(abortController);
 		try {
 			const extensionRunner = this.#host.extensionRunner();
 			if (extensionRunner?.hasHandlers("user_bash")) {
@@ -106,8 +105,8 @@ export class BashRunner {
 					excludeFromContext,
 					cwd,
 				});
-				this.#assertExecutionAllowed();
 				if (hookResult?.result) {
+					this.#abortControllers.delete(abortController);
 					targetTransferred = true;
 					await this.#recordResultForTarget(target, command, hookResult.result, options);
 					return hookResult.result;
@@ -124,15 +123,12 @@ export class BashRunner {
 			// and a legacy hook that mutates its context.env in place (a supported
 			// pattern) would otherwise poison that cache for every later command.
 			const shellEnv =
-				options?.useUserShell === true
+				options?.useUserShell === true && !abortController.signal.aborted
 					? extensionRunner
 							?.getRegisteredTool("bash")
 							?.definition.shellEnv?.({ command, cwd, env: { ...this.#host.settings.getShellConfig().env } })
 					: undefined;
-			this.#assertExecutionAllowed();
 
-			const abortController = new AbortController();
-			this.#abortControllers.add(abortController);
 			let result: BashResult;
 			try {
 				result = await executeBashCommand(command, {
@@ -145,7 +141,10 @@ export class BashRunner {
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
-					env: shellEnv,
+					env: {
+						...shellEnv,
+						...sessionShellEnv({ id: target.sessionId, file: this.#host.sessionManager.getSessionFile() }),
+					},
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
 				});
@@ -157,11 +156,8 @@ export class BashRunner {
 			await this.#recordResultForTarget(target, command, result, options);
 			return result;
 		} finally {
-			try {
-				if (!targetTransferred) await this.#releaseSessionTarget(target);
-			} finally {
-				this.#activeExecutions--;
-			}
+			this.#abortControllers.delete(abortController);
+			if (!targetTransferred) await this.#releaseSessionTarget(target);
 		}
 	}
 
@@ -196,9 +192,9 @@ export class BashRunner {
 		await Promise.all([...this.#cancelledSessionIds].map(drainAbortedShells));
 	}
 
-	/** Whether bash admission, execution or result persistence is still in flight. */
+	/** Whether a bash command is currently running. */
 	get isRunning(): boolean {
-		return this.#activeExecutions > 0;
+		return this.#abortControllers.size > 0;
 	}
 
 	/** Whether bash results are waiting for a safe persistence boundary. */
@@ -309,7 +305,7 @@ export class BashRunner {
 	async #saveOriginalArtifact(target: BashSessionTarget, originalText: string): Promise<string | undefined> {
 		try {
 			const destination = target.destination ?? (await target.pending);
-			return await destination?.manager.saveArtifact(originalText, "bash-original");
+			return await destination?.manager.saveArtifact(originalText);
 		} catch {
 			return undefined;
 		}
@@ -333,10 +329,6 @@ export class BashRunner {
 			timestamp: Date.now(),
 			excludeFromContext: options?.excludeFromContext,
 		};
-	}
-
-	#assertExecutionAllowed(): void {
-		if (this.#host.isDisposed()) throw new Error("Session is disposed; cannot execute bash");
 	}
 
 	#captureSessionTarget(): BashSessionTarget {

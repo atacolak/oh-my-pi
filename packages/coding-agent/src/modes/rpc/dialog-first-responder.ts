@@ -10,7 +10,7 @@
  * sibling presentation; a client disconnecting never rejects a dialog the
  * terminal (or another client) can still answer.
  */
-import { parseHtmlForm } from "@oh-my-pi/pi-tui/html-form/parse";
+import { parseHtmlForm } from "../../tools/html-form/parse";
 import type {
 	ExtensionAskDialogQuestion,
 	ExtensionAskDialogResult,

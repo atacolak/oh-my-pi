@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { setImmediate as nextImmediate } from "node:timers/promises";
-import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonSnapshot } from "../src/launch/daemon-types";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import type { DaemonBrokerClient } from "../../src/launch/client";
 import type {

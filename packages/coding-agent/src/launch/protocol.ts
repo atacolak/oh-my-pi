@@ -5,7 +5,7 @@ import {
 	type DaemonReadySpec,
 	type DaemonSpec,
 	type DaemonSnapshot,
-} from "@oh-my-pi/pi-tui/tools/daemon";
+} from "./daemon-types";
 /**
  * Cross-process daemon broker protocol shared by the tool, client, and broker.
  */

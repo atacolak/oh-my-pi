@@ -5,6 +5,7 @@
  * Shared by the stdio runner and by a terminal-hosted publication that serves
  * the same command on its attach socket.
  */
+import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { Snowflake } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../../session/agent-session";
@@ -57,14 +58,16 @@ export async function loginOverRpc(options: {
 			},
 			onPrompt: async prompt => {
 				if (prompt.secret) {
-					throw new Error(
+					throw new OAuthError(
 						`Provider '${command.providerId}' requires secret input, ` +
 							"which is not supported in RPC mode. Use the terminal UI to log in.",
+						{ kind: "configuration", provider: command.providerId },
 					);
 				}
-				if (!authEmitted) {
+				if (!authEmitted && !prompt.riskAcknowledgement) {
 					// onPrompt called before any auth URL — provider requires
 					// interactive input that cannot be satisfied headlessly.
+					// The login-warning acceptance is the exception: a plain yes/no the host can show.
 					return Promise.reject(
 						new Error(
 							`Provider '${command.providerId}' requires interactive prompts ` +

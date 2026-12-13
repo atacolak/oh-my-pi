@@ -12,7 +12,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Api, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { Api, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -31,7 +31,7 @@ describe("headless advisor drain with a fallback reviewer", () => {
 	let authStorage: AuthStorage | undefined;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-advisor-fallback-drain-");
+		tempDir = TempDir.createSync("pi-advisor-fallback-drain-");
 	});
 
 	afterEach(async () => {
@@ -48,12 +48,8 @@ describe("headless advisor drain with a fallback reviewer", () => {
 		await tempDir?.remove();
 	});
 
-	async function startSessionWithFailingAdvisor(backupDelayMs = 0, options: { disableModelFallback?: boolean } = {}) {
-		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!primaryModel) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
-		if (!getBundledModel("anthropic", BACKUP_ADVISOR))
-			throw new Error(`Expected bundled anthropic/${BACKUP_ADVISOR}`);
-
+	async function startSessionWithFailingAdvisor(backupDelayMs = 0) {
+		const primaryModel = getBundledModel("anthropic", PRIMARY_ADVISOR)!;
 		const primary = createMockModel({ responses: [{ content: ["primary answer"], stopReason: "stop" }] });
 		// The configured advisor endpoint is down: every call fails like an outage.
 		const unavailableAdvisor = createMockModel({
@@ -61,20 +57,6 @@ describe("headless advisor drain with a fallback reviewer", () => {
 		});
 		const backupAdvisor = createMockModel({
 			handler: () => ({ content: [], stopReason: "stop", delayMs: backupDelayMs }),
-		});
-		const advisorStreamFn = (
-			model: Model<Api>,
-			context: Context,
-			options?: SimpleStreamOptions,
-		): AssistantMessageEventStream =>
-			model.id === BACKUP_ADVISOR
-				? backupAdvisor.stream(model, context, options)
-				: unavailableAdvisor.stream(model, context, options);
-
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [] },
-			streamFn: primary.stream,
 		});
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -85,13 +67,16 @@ describe("headless advisor drain with a fallback reviewer", () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const advised = new AgentSession({
-			agent,
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [] },
+				streamFn: primary.stream,
+			}),
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
-			advisorTools: [],
-			advisorStreamFn,
-			disableModelFallback: options.disableModelFallback,
+			advisorStreamFn: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) =>
+				(model.id === BACKUP_ADVISOR ? backupAdvisor : unavailableAdvisor).stream(model, context, options),
 		});
 		session = advised;
 		expect(advised.setAdvisorEnabled(true)).toBe(true);
@@ -107,18 +92,6 @@ describe("headless advisor drain with a fallback reviewer", () => {
 		expect(await advised.waitForAdvisorCatchup(10_000, { waitThroughRecovery: true })).toBe(true);
 		expect(unavailableAdvisor.calls.length).toBeGreaterThanOrEqual(1);
 		expect(backupAdvisor.calls).toHaveLength(1);
-	}, 20_000);
-
-	it("keeps the failing advisor on its primary model when model fallback is disabled", async () => {
-		const { advised, unavailableAdvisor, backupAdvisor } = await startSessionWithFailingAdvisor(0, {
-			disableModelFallback: true,
-		});
-
-		await advised.waitForAdvisorCatchup(10_000, { waitThroughRecovery: true });
-
-		expect(unavailableAdvisor.calls.length).toBeGreaterThanOrEqual(1);
-		expect(backupAdvisor.calls).toHaveLength(0);
-		expect(advised.getAdvisorAgent()?.state.model.id).toBe(PRIMARY_ADVISOR);
 	}, 20_000);
 
 	it("releases the default drain promptly while fallback recovery is still running", async () => {

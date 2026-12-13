@@ -9,15 +9,15 @@ import {
 	type NativeLifecycleReadOptions,
 	NativeLifecycleUnavailableError,
 	projectNativeLifecycle,
-} from "./native-lifecycle-projection.ts";
-import { type NativeLifecycleSubscription, watchNativeLifecycleChanges } from "./native-lifecycle-subscription.ts";
+} from "./native-lifecycle-projection";
+import { type NativeLifecycleSubscription, watchNativeLifecycleChanges } from "./native-lifecycle-subscription";
 
-export { NativeLifecycleUnavailableError } from "./native-lifecycle-projection.ts";
+export { NativeLifecycleUnavailableError } from "./native-lifecycle-projection";
 export type {
 	NativeLifecycleCursor,
 	NativeLifecycleEntry,
 	NativeLifecycleFrame,
-} from "./native-lifecycle-projection.ts";
+} from "./native-lifecycle-projection";
 
 /** Host-owned configuration, never browser/RPC arguments. Bind both paths to the same OMP profile. */
 export interface NativeLifecycleNodeSource {

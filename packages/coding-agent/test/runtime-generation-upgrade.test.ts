@@ -30,7 +30,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as workerClient from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { isEnoent, isRecord, postmortem, readJsonl, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { SessionOverrides } from "./helpers/interactive-mode-context";
 import { createRpcSurfaceHarness } from "./helpers/rpc-command-surface";

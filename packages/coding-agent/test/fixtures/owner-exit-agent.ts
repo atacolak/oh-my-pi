@@ -8,7 +8,7 @@ import { createAgentSessionSocket } from "@oh-my-pi/pi-coding-agent/modes/rpc/rp
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 
 await initTheme();
 await Settings.init({ inMemory: true, cwd: process.cwd() });

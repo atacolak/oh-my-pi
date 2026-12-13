@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
-import type { DaemonSpec } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonSpec } from "../src/launch/daemon-types";
 import {
 	createDaemonBrokerClient,
 	DaemonTerminalUnsupportedError,

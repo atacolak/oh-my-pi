@@ -5,6 +5,7 @@ import { memoryNoticeErrorText } from "../memory-backend/messages";
 import {
 	findPersistedRecall,
 	MEMORY_RECALL_CONTEXT_MESSAGE_TYPE,
+	MEMORY_RECALL_EVIDENCE_ENTRY_TYPE,
 	persistRecall,
 	type RecalledMemory,
 } from "../memory-backend/recall-entry";
@@ -39,7 +40,13 @@ import {
 	tryLoadMentalModelsBlock,
 } from "./mental-models";
 import { loadRecallCandidates, packByTokens, type RecallCandidatePool } from "./sweep";
-import { describeRecallCoverage, type RecallCoverage, recallCoverageView } from "./recall-coverage";
+import {
+	describeRecallCoverage,
+	freezeRecallDecision,
+	type RecallCoverage,
+	type RecallDecisionTrace,
+	recallCoverageView,
+} from "./recall-coverage";
 import {
 	type DrainResult,
 	HindsightOutbox,
@@ -73,6 +80,7 @@ interface RecallOutcome {
 	/** Memories this block carries, in the order the model will read them. */
 	delivered: RecalledMemory[];
 	details?: RecallCoverage;
+	decisions?: RecallDecisionTrace[];
 }
 
 export interface HindsightConversationTrackingSnapshot {
@@ -1009,6 +1017,19 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			const score = scores?.[index];
 			return typeof score === "number" && Number.isFinite(score) ? [{ candidate, score }] : [];
 		});
+		const scope = {
+			mode: pool.mode,
+			gear: this.config.recallBudget,
+			tags: this.recallTags,
+			totalAvailable: pool.totalAvailable,
+		};
+		const policy = {
+			threshold: this.config.decisionModelThreshold,
+			floor: RECALL_SCORE_FLOOR,
+			relativeFloor: RECALL_SCORE_FLOOR_RATIO,
+			maxTokens: this.config.recallMaxTokens,
+		};
+		const alreadyRecalled = pool.candidates.map(candidate => this.recalledMemoryIds.has(recallMemoryKey(candidate)));
 		if (pool.mode === "swept" && pool.candidates.length > 0 && scored.length === 0) {
 			const fallback = await loadRecallCandidates(
 				this.client,
@@ -1024,12 +1045,21 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 				},
 				signal,
 			);
-			return this.#recallScoredContext(
+			const attempted = freezeRecallDecision(
+				describeRecallCoverage(scope, pool.candidates, scores, []),
+				query,
+				policy,
+				alreadyRecalled,
+				pool.candidates.map(() => false),
+				true,
+			);
+			const outcome = await this.#recallScoredContext(
 				query,
 				{ ...fallback, totalAvailable: pool.totalAvailable },
 				isCurrent,
 				signal,
 			);
+			return outcome.ok ? { ...outcome, decisions: [attempted, ...(outcome.decisions ?? [])] } : outcome;
 		}
 		let kept = pool.candidates;
 		if (scored.length > 0) {
@@ -1043,20 +1073,20 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 							.sort((left, right) => right.score - left.score)
 							.map(entry => entry.candidate);
 		}
-		const details = describeRecallCoverage(
-			{
-				mode: pool.mode,
-				gear: this.config.recallBudget,
-				tags: this.recallTags,
-				totalAvailable: pool.totalAvailable,
-			},
-			pool.candidates,
-			scores,
-			kept,
-		);
+		const details = describeRecallCoverage(scope, pool.candidates, scores, kept);
 		const fresh = kept.filter(candidate => !this.recalledMemoryIds.has(recallMemoryKey(candidate)));
 		const packed = packByTokens(fresh, this.config.recallMaxTokens);
-		if (packed.length === 0) return { context: null, ok: true, delivered: [], details };
+		const packedSet = new Set(packed);
+		const decisions = [
+			freezeRecallDecision(
+				details,
+				query,
+				policy,
+				alreadyRecalled,
+				pool.candidates.map(candidate => packedSet.has(candidate)),
+			),
+		];
+		if (packed.length === 0) return { context: null, ok: true, delivered: [], details, decisions };
 		const formatted = formatMemories(packed);
 		const block = prompt.render(memoriesTemplate, {
 			preamble: this.config.recallPromptPreamble,
@@ -1068,6 +1098,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			ok: true,
 			delivered: packed.map(result => ({ id: result.id ?? recallMemoryKey(result), text: result.text })),
 			details,
+			decisions,
 		};
 	}
 
@@ -1375,12 +1406,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			this.config.recallMaxQueryChars,
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);
-		const { context, ok, delivered } = await this.recallForContext(truncated, signal);
+		const { context, ok, delivered, decisions } = await this.recallForContext(truncated, signal);
 		if (!ok) return undefined;
 
 		return {
 			contextEntry: this.#recallEntry(context ?? ""),
-			commit: () => this.#commitRecall(generation, context ?? "", delivered),
+			commit: () => this.#commitRecall(generation, context ?? "", delivered, decisions),
 		};
 	}
 
@@ -1406,7 +1437,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	}
 
 	/** Adopts a recall unless a newer turn or reset superseded it; `""` means it found nothing new. */
-	#commitRecall(generation: number, context: string, delivered: readonly RecalledMemory[]): boolean {
+	#commitRecall(
+		generation: number,
+		context: string,
+		delivered: readonly RecalledMemory[],
+		decisions?: RecallDecisionTrace[],
+	): boolean {
 		if (this.#recallGeneration !== generation) return false;
 		this.recallDelivered = true;
 		for (const memory of delivered) this.recalledMemoryIds.add(recallMemoryKey(memory));
@@ -1414,6 +1450,18 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		// transcript's recall record with an empty one and lose the resume seed.
 		if (context) {
 			persistRecall(this.session.sessionManager, this.#recallScope(), { text: context, memories: [...delivered] });
+		}
+		if (decisions) {
+			// Native custom-entry id/parentId anchor the decision in this branch, even when no memory was delivered.
+			// The runtime episode resolver is optional; never invent an episode id.
+			const episodeId = this.#episodeIdFor?.(this.sessionId);
+			this.session.sessionManager.appendCustomEntry(MEMORY_RECALL_EVIDENCE_ENTRY_TYPE, {
+				version: 1,
+				scope: this.#recallScope(),
+				sessionId: this.sessionId,
+				...(episodeId ? { episodeId } : {}),
+				decisions,
+			});
 		}
 		return true;
 	}

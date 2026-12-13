@@ -13,6 +13,9 @@ import type { SessionManager } from "../session/session-manager";
 
 export const MEMORY_RECALL_ENTRY_TYPE = "memory_recall";
 
+/** Decision evidence is separate from the delivered block: an abstention must not replace the resume seed. */
+export const MEMORY_RECALL_EVIDENCE_ENTRY_TYPE = "memory_recall_evidence";
+
 /**
  * Hidden message reporting what changed in a reused recall's memories. Its details
  * ({@link MemoryRecallChangesDetails}) carry the memories still current, so the

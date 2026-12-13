@@ -25,6 +25,13 @@ import {
 import type { HindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
+import {
+	MEMORY_RECALL_ENTRY_TYPE,
+	MEMORY_RECALL_EVIDENCE_ENTRY_TYPE,
+	findPersistedRecall,
+} from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
+import type { RecallDecisionTrace } from "@oh-my-pi/pi-coding-agent/hindsight/recall-coverage";
+import { createHash } from "node:crypto";
 import { extractMessages } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
@@ -257,7 +264,14 @@ describe("recall dedupe", () => {
 		expect([...harness.state.recalledMemoryIds]).toHaveLength(1);
 		expect([...harness.state.recalledMemoryIds][0]).toStartWith("id:m1:");
 		// An empty refresh must not overwrite the transcript's recall with nothing.
-		expect(harness.sessionManager.getBranch().filter(entry => entry.type === "custom")).toHaveLength(1);
+		const custom = harness.sessionManager.getBranch().filter(entry => entry.type === "custom");
+		expect(custom.filter(entry => entry.customType === MEMORY_RECALL_ENTRY_TYPE)).toHaveLength(1);
+		const traces = custom.filter(entry => entry.customType === MEMORY_RECALL_EVIDENCE_ENTRY_TYPE);
+		expect(traces).toHaveLength(2);
+		const data = traces[1]!.data as { scope: string; decisions: RecallDecisionTrace[] };
+		expect(data.decisions[0]!.candidates[0]).toMatchObject({ kept: true, alreadyRecalled: true, packed: false });
+		appendTurn(harness.sessionManager, "second question", "second answer");
+		expect(findPersistedRecall(harness.sessionManager, data.scope)?.memories[0]?.id).toBe("m1");
 	});
 });
 
@@ -570,6 +584,134 @@ describe("decision-model abstention", () => {
 		expect(preparation!.contextEntry).toBeUndefined();
 		expect(preparation!.commit()).toBe(true);
 		expect(harness.state.recalledMemoryIds.size).toBe(0);
+	});
+
+	it("persists scored omissions and empty delivery at commit, anchored to the native turn and episode", async () => {
+		stubDecisionModel(memory => (memory.includes("beta-9") ? 0.1 : 0.05));
+		const client = new RecordingApi();
+		client.sweepBank([], 5000);
+		client.recallResponse = {
+			results: [
+				{ id: "m1", text: "deploy host is beta-9" },
+				{ id: "m2", text: "unrelated" },
+			],
+		};
+		const harness = makeHarness(client, { config: decisionConfig(), episodeIdFor: () => "ep-from-runtime" });
+		appendTurn(harness.sessionManager, "old question", "old answer");
+		const before = harness.sessionManager.getLeafId();
+		const prep = await harness.state.beforeAgentStartPrompt("where is the deploy host?");
+		expect(prep?.contextEntry).toBeUndefined();
+		expect(harness.sessionManager.getLeafId()).toBe(before);
+		expect(prep?.commit()).toBe(true);
+		const trace = harness.sessionManager.getBranch().at(-1)!;
+		if (trace.type !== "custom") throw new Error("expected trace entry");
+		expect(trace.customType).toBe(MEMORY_RECALL_EVIDENCE_ENTRY_TYPE);
+		expect(trace.parentId).toBe(before);
+		const data = trace.data as { sessionId: string; episodeId: string; decisions: RecallDecisionTrace[] };
+		expect(data.sessionId).toBe(harness.sessionManager.getSessionId());
+		expect(data.episodeId).toBe("ep-from-runtime");
+		expect(data.decisions).toHaveLength(1);
+		expect(data.decisions[0]!.policy).toEqual({ threshold: 0.25, floor: 0.2, relativeFloor: 0.4, maxTokens: 1024 });
+		expect(data.decisions[0]!.candidates).toMatchObject([
+			{
+				id: "m1",
+				textSha256: createHash("sha256").update("deploy host is beta-9").digest("hex"),
+				score: 0.1,
+				kept: false,
+				alreadyRecalled: false,
+				packed: false,
+			},
+			{ id: "m2", score: 0.05, kept: false, alreadyRecalled: false, packed: false },
+		]);
+		expect(JSON.stringify(data)).not.toContain("deploy host is beta-9");
+		appendTurn(harness.sessionManager, "where is the deploy host?", "answer");
+		const branch = harness.sessionManager.getBranch();
+		const traceIndex = branch.findIndex(entry => entry.id === trace.id);
+		expect(branch[traceIndex + 1]!.parentId).toBe(trace.id);
+	});
+
+	it("reopens frozen decision evidence and falsifies a stricter counterfactual policy", async () => {
+		// Independent synthetic answer criterion: BOTH parts of the requested setup are necessary.
+		const corpus = [
+			{ id: "host", text: "The deployment host is beta-9." },
+			{ id: "port", text: "The deployment port is 7443." },
+			{ id: "distractor", text: "The deployment was discussed yesterday." },
+			{ id: "unrelated", text: "The garden contains a zelkova." },
+		];
+		const required = new Set(["host", "port"]);
+		const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+		const frozen = new Map(corpus.map(row => [row.id, sha(row.text)]));
+		const byText = new Map(corpus.map((row, i) => [row.text, [0.9, 0.55, 0.5, 0.1][i]!]));
+		stubDecisionModel(memory => byText.get(memory) ?? null);
+		const client = new RecordingApi();
+		client.sweepBank([], 5000);
+		client.recallResponse = { results: corpus };
+		const sessions = agentDirTemp.join("sessions");
+		const manager = SessionManager.create(agentDirTemp.path(), sessions);
+		const harness = makeHarness(client, {
+			sessionManager: manager,
+			config: decisionConfig(),
+			episodeIdFor: () => "ep-fixture",
+		});
+		expect(await deliverRecall(harness, "What are the deployment host and port?")).toContain("7443");
+		appendTurn(manager, "What are the deployment host and port?", "beta-9:7443");
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("expected persisted session");
+		const reopened = await SessionManager.open(file, sessions);
+		try {
+			const trace = reopened
+				.getBranch()
+				.find(entry => entry.type === "custom" && entry.customType === MEMORY_RECALL_EVIDENCE_ENTRY_TYPE);
+			if (!trace || trace.type !== "custom") throw new Error("missing persisted decision evidence");
+			const data = trace.data as { episodeId: string; decisions: RecallDecisionTrace[] };
+			expect(data.episodeId).toBe("ep-fixture");
+			const decision = data.decisions[0]!;
+			expect(decision.candidates.every(c => c.id !== null && frozen.get(c.id) === c.textSha256)).toBe(true);
+			const replay = (relativeFloor: number, excluded = new Set<string>()) => {
+				const scores = decision.candidates.filter(c => c.score !== null);
+				const best = Math.max(...scores.map(c => c.score!));
+				const floor = Math.max(decision.policy.floor, relativeFloor * best);
+				const ranked = scores
+					.filter(c => c.score! >= floor && !c.alreadyRecalled && !excluded.has(c.id!))
+					.sort((a, b) => b.score! - a.score!);
+				const kept: string[] = [];
+				let used = 0;
+				if (best < decision.policy.threshold) return kept;
+				for (const c of ranked) {
+					if (kept.length && used + c.tokens > decision.policy.maxTokens) break;
+					kept.push(c.id!);
+					used += c.tokens;
+				}
+				return kept;
+			};
+			const base = replay(decision.policy.relativeFloor);
+			expect(base).toEqual(decision.candidates.filter(c => c.packed).map(c => c.id!));
+			const evidenceSufficient = (ids: string[]) => [...required].every(id => ids.includes(id));
+			expect(evidenceSufficient(base)).toBe(true);
+			expect(evidenceSufficient(replay(0.8))).toBe(false);
+			expect(evidenceSufficient(replay(decision.policy.relativeFloor, new Set(["port"])))).toBe(false);
+			expect(evidenceSufficient(replay(decision.policy.relativeFloor, new Set(["distractor"])))).toBe(true);
+			expect(sha(corpus[1]!.text + " changed")).not.toBe(decision.candidates.find(c => c.id === "port")!.textSha256);
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("does not persist a superseded recall preparation", async () => {
+		stubDecisionModel(0.9);
+		const client = new RecordingApi();
+		client.sweepBank([], 5000);
+		const harness = makeHarness(client, { config: decisionConfig() });
+		const first = await harness.state.beforeAgentStartPrompt("first question");
+		const second = await harness.state.beforeAgentStartPrompt("second question");
+		expect(first?.commit()).toBe(false);
+		expect(second?.commit()).toBe(true);
+		expect(
+			harness.sessionManager
+				.getBranch()
+				.filter(entry => entry.type === "custom" && entry.customType === MEMORY_RECALL_EVIDENCE_ENTRY_TYPE),
+		).toHaveLength(1);
 	});
 
 	it("fails open when the decision endpoint is unreachable", async () => {

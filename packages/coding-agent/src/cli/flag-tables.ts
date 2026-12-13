@@ -113,6 +113,8 @@ const BOOLEAN_FIELDS = {
 	"--print": "print",
 	"-p": "print",
 	"--print-thoughts": "printThoughts",
+	/** Interactive only: start on the fullscreen app viewport (`tui.screen=fullscreen`). */
+	"--alt": "alt",
 	"--no-extensions": "noExtensions",
 	"--no-skills": "noSkills",
 	"--no-rules": "noRules",

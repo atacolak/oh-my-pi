@@ -137,6 +137,21 @@
 > PR head `fix/settings-project-scope` stays independently reviewable without this banner.
 
 
+
+> ## `cap/viewport` — `--alt` / `ompalt` fullscreen viewport
+>
+> Durable local capability: the `--alt` launch option and the `ompalt` daily launcher, both selecting
+> upstream's app-owned fullscreen viewport (`tui.screen=fullscreen`: alternate screen, pinned composer,
+> transcript scrolled in-process). Upstream owns the renderer; this branch only carries the launch seam
+> (`--alt` and `PI_TUI_RENDER_BACKEND=app-viewport` map to the fullscreen screen mode for the run).
+> Retirement-eligible once the runtime entry point stops depending on the launcher.
+>
+> - **Daily composition:** [`runtime`](https://github.com/atacolak/oh-my-pi/tree/runtime)
+> - **Status:** fork-local (no upstream PR)
+> - **Upstream base:** [OMP 19.6.0 (`f8e5b80af122`)](https://github.com/can1357/oh-my-pi/tree/f8e5b80af1229795be26731e0904864a0090f3de)
+>
+> Not stacked on other capabilities; merged into `runtime` independently.
+
 <p align="center">
   <img src="https://github.com/can1357/oh-my-pi/blob/main/assets/hero.png?raw=true" alt="omp">
 </p>

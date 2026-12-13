@@ -2056,6 +2056,19 @@ export async function runRootCommand(
 		}
 		setInteractiveHost(isInteractive);
 		if (!isInteractive) stopPendingStartupComposer();
+		// Experimental app-viewport backend is interactive-only. Set the env early
+		// enough that InteractiveMode's frame constructor observes it, and reject
+		// print/protocol (and other non-interactive) startups with a clean usage error.
+		if (parsedArgs.alt) {
+			if (!isInteractive) {
+				process.stderr.write(
+					`${chalk.red("Error: --alt is only supported in interactive mode (not with --print, --mode, or piped input)")}\n`,
+				);
+				process.stderr.write(`Run \`omp --help\` for available flags.\n`);
+				process.exit(2);
+			}
+			Bun.env.PI_TUI_RENDER_BACKEND = "app-viewport";
+		}
 		let settingsInstance: Settings;
 		let authStorage: AuthStorage;
 		try {
@@ -2133,6 +2146,12 @@ export async function runRootCommand(
 		if (parsedArgs.maxFps !== undefined) cfgTuiMaxFps.override(settingsInstance, parsedArgs.maxFps);
 		if (parsedArgs.onlyMcp !== undefined) cfgMcpAllowedServers.override(settingsInstance, parsedArgs.onlyMcp);
 		if (parsedArgs.motion !== undefined) cfgTuiMotion.override(settingsInstance, parsedArgs.motion);
+		// The app-viewport backend is upstream's fullscreen screen mode: the dock is
+		// pinned and the transcript scrolls in an app-owned window. `--alt` and the
+		// launcher's historical env variable both select it for this run.
+		if (Bun.env.PI_TUI_RENDER_BACKEND === "app-viewport") {
+			cfgTuiScreen.override(settingsInstance, "fullscreen");
+		}
 
 		const symbolPreset = cfgSymbolPreset.get(settingsInstance);
 		const colorBlindMode = cfgColorBlindMode.get(settingsInstance);

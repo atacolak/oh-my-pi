@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Interactive RPC owners can name sessions again. The episode that requested a generated title receives it even when the response arrives after the turn ends.
+
 ### Added
 
 - Named profiles can grant `manage_skill` for workspace-local procedures and enable bounded episode review with `skills.review`.

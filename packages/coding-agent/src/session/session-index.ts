@@ -1134,6 +1134,19 @@ export function updateSessionEpisodeFacts(episodeId: string, facts: EpisodeFacts
 	}
 }
 
+/** Async title generation can finish after the next episode has opened.
+ * Update just the originating chapter and its search row, never the latest row. */
+export function recordEpisodeTitle(sessionId: string, episodeId: string, title: string): void {
+	const index = openSessionIndex();
+	if (!index) return;
+	try {
+		using update = index.db.prepare("UPDATE session_episodes SET focus_title = ? WHERE episode_id = ? AND session_id = ?");
+		if (update.run(title, episodeId, sessionId).changes > 0) syncEpisodeSearchRow(index, episodeId);
+	} catch (error) {
+		logger.debug("Episode title update failed", { episodeId, error: String(error) });
+	}
+}
+
 /**
  * Attach the idle recap that settled this exact episode. An episode takes one
  * recap: the first reply wins, so a replayed `agent_end` or a reloaded reporter

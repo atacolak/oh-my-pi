@@ -676,7 +676,7 @@ import {
 } from "./session-manager";
 import { customSessionStorage } from "./session-storage";
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
-import { lookupSessionTitle } from "./session-index";
+import { lookupSessionTitle, recordEpisodeTitle } from "./session-index";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import { SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
@@ -1121,6 +1121,7 @@ type SetSessionNameWithTrigger = (
 /** The operator's latest message while an auto-titled session is unnamed: what its title names. */
 interface TitleInput {
 	sessionId: string;
+	episodeId?: string | null;
 	/** Title-model text: the typed prompt, or a `/skill:` chip rather than the expanded skill body. */
 	text: string;
 	/** Its reply has started a non-thinking block for a title fork to read. */
@@ -14529,6 +14530,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!input?.replied || input.tried || input.sessionId !== sessionId || this.sessionName) return false;
 		if (this.#titleGenerationInFlightFor === sessionId) return false;
 		input.tried = true;
+		input.episodeId = this.sessionManager.episodeId;
 		this.#deferredTitle = { sessionId, declined: false, replied: false, words: 0 };
 		if (this.#cardsAutoTitles() && this.model !== undefined) this.#forkTitle(input);
 		else this.#titleWithTitleModel(input);
@@ -14541,7 +14543,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// task the text-only title model can see; skip straight to retitling from
 		// the assistant's own description of it.
 		if (isAttachmentOnlyTitleInput(input.text)) this.#afterTitleRequest();
-		else this.#startAutoTitle(input.text, input.sessionId);
+		else this.#startAutoTitle(input.text, input.sessionId, input.episodeId);
 	}
 
 	/**
@@ -14589,7 +14591,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						if (this.#titleGenerationInFlightFor === sessionId) this.#titleGenerationInFlightFor = undefined;
 					});
 					if (this.sessionManager.getSessionId() !== sessionId || this.sessionName) return;
-					await this.sessionManager.setSessionName(named, "auto");
+					if ((await this.sessionManager.setSessionName(named, "auto")) && input.episodeId) {
+						recordEpisodeTitle(sessionId, input.episodeId, named);
+					}
 					this.#deferredTitle = undefined;
 				},
 				(err: unknown) => {
@@ -14637,7 +14641,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Run one title-model request for `sessionId`, applying the result unless the
 	 * session was renamed or replaced meanwhile.
 	 */
-	#startAutoTitle(text: string, sessionId: string): void {
+	#startAutoTitle(text: string, sessionId: string, episodeId = this.sessionManager.episodeId): void {
 		this.#titleGenerationInFlightFor = sessionId;
 		const signal = this.#titleGenerationAbortController.signal;
 		this.generateTitle(text)
@@ -14649,7 +14653,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (!title || this.sessionName) return;
 				const named = this.#cardsAutoTitles() ? await this.#cardTitle(title) : title;
 				if (this.sessionManager.getSessionId() !== sessionId || this.sessionName) return;
-				await this.sessionManager.setSessionName(named, "auto");
+				if ((await this.sessionManager.setSessionName(named, "auto")) && episodeId) {
+					recordEpisodeTitle(sessionId, episodeId, named);
+				}
 			})
 			.catch(err => {
 				logger.warn("title-generator: uncaught auto-title error", {
@@ -14883,6 +14889,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * asks the judge, and regenerates only a title it finds stale.
 	 */
 	async #refreshTitle(sessionId: string, trigger: SessionNameTrigger): Promise<void> {
+		const episodeId = this.sessionManager.episodeId;
 		// A fitting title, one no judge could rate, or a session renamed or switched meanwhile keeps its title.
 		if (trigger === "drift" && !((await this.#titleDrifted()) && this.#titleRefreshable(sessionId, trigger))) return;
 		const context = this.#buildReplanTitleContext();
@@ -14893,7 +14900,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const title = this.#cardsAutoTitles() ? await this.#cardTitle(retitled) : retitled;
 		if (!this.#titleRefreshable(sessionId, trigger) || title === this.sessionName) return;
 		const setSessionName = this.sessionManager.setSessionName as SetSessionNameWithTrigger;
-		await setSessionName.call(this.sessionManager, title, "auto", trigger);
+		if ((await setSessionName.call(this.sessionManager, title, "auto", trigger)) && episodeId) {
+			recordEpisodeTitle(sessionId, episodeId, title);
+		}
 	}
 
 	/**

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -678,6 +679,7 @@ describe("brokered rpc launch", () => {
 				: "native --attach controls the same persistent --mode rpc conversation",
 			async () => {
 				harness = await createHarness();
+				if (!noUi) delete harness.env.PI_NO_TITLE;
 				const requests: string[] = [];
 				const provider = Bun.serve({
 					hostname: "127.0.0.1",
@@ -706,7 +708,9 @@ describe("brokered rpc launch", () => {
 						if (conversationTurn) requests.push(body);
 						const reply = conversationTurn
 							? `NATIVE_CONTROL_REPLY_${requests.length}`
-							: "NATIVE_SIDE_CHANNEL_REPLY";
+							: text.includes("<title-request>")
+								? '<title emoji="🧪" code="CHECK">Check episode delivery</title>'
+								: text.includes("episode log entry") ? "Recorded episode " + requests.length : "NATIVE_SIDE_CHANNEL_REPLY";
 						const chunks = [
 							{
 								id: `native-control-${requests.length}`,
@@ -880,6 +884,20 @@ describe("brokered rpc launch", () => {
 						expect(transcript).toContain("NATIVE_TERMINAL_ONE");
 						expect(transcript).toContain("NATIVE_TERMINAL_TWO");
 						expect(transcript).toContain("NATIVE_CONTROL_REPLY_3");
+						// The title arrives asynchronously, after the first episode has opened.
+						// Inspect the actual history store, including recaps, without waiting for idle.
+						using db = new Database(path.join(agentDir, "history.db"), { readonly: true });
+						const rows = db.query<{ focus_title: string | null; recap: string | null }, [string]>(
+							"SELECT focus_title, recap FROM session_episodes WHERE session_id=? ORDER BY started_at_ms",
+						);
+						const deadline = Date.now() + 5_000;
+						let episodes = rows.all(owner.sessionId);
+						while (Date.now() < deadline && (!episodes[0]?.focus_title || episodes.length < 3 || episodes.some(row => !row.recap))) {
+							await Bun.sleep(30);
+							episodes = rows.all(owner.sessionId);
+						}
+						expect(episodes[0]?.focus_title).toContain("Check episode delivery");
+						expect(episodes.map(row => row.recap)).toEqual(["Recorded episode 1", "Recorded episode 2", "Recorded episode 3"]);
 					} finally {
 						expect(await processAlive(originalOwner.pid)).toBe(true);
 						expect(await readPublication(harness)).toEqual(originalOwner);

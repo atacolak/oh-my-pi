@@ -2298,7 +2298,9 @@ export async function runRootCommand(
 		);
 		createAuthStorageSettingsSync(settingsInstance, authStorage, modelRegistry);
 		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui") Bun.env.PI_NO_PTY = "1";
-		if (parsedArgs.noTitle || isRpcMode(parsedArgs.mode) || parsedArgs.mode === "acp") Bun.env.PI_NO_TITLE = "1";
+		// A persistent RPC bridge starts an interactive owner. Forward explicit
+		// title preferences, never the bridge's own headless default.
+		if (parsedArgs.noTitle || parsedArgs.mode === "acp") Bun.env.PI_NO_TITLE = "1";
 
 		logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
 
@@ -2395,6 +2397,8 @@ export async function runRootCommand(
 		// target: the outer process must never open a transcript the owner hosts.
 		const brokersPersistentSession =
 			deps === DEFAULT_RUN_ROOT_DEPENDENCIES && shouldBootBrokeredSession(brokeredSelection, isInteractive);
+
+		if (isRpcMode(mode) && !brokersPersistentSession) Bun.env.PI_NO_TITLE = "1";
 
 		const runBrokeredOwnerLaunch = async (target: PersistentLaunchTarget, sessionSource?: string): Promise<never> => {
 			const projectDir = parsedArgs.cwd || getProjectDir();

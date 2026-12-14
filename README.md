@@ -1,6 +1,6 @@
-# OMP runtime · 19.6.0
+# OMP runtime · 19.6.1
 
-One maintainer carries the installed fork forward from [upstream 19.6.0](https://github.com/can1357/oh-my-pi/tree/f8e5b80af1229795be26731e0904864a0090f3de). The first parent records the previous daily runtime. Use `git log --first-parent -- README.md` for changes in intent. The older capability branches retain their own history. Add new behavior, its tests and a short entry here together.
+One maintainer carries the installed fork forward from [upstream 19.6.1](https://github.com/can1357/oh-my-pi/tree/5ab17fa19e9128932c8cf8a923704e82870fd913). The first parent records the previous daily runtime. Use `git log --first-parent -- README.md` for changes in intent. The older capability branches retain their own history. Add new behavior, its tests and a short entry here together.
 
 ## What to preserve
 
@@ -23,6 +23,7 @@ Tests below are relative to `packages/coding-agent/test/` unless specified. For 
 - **settings-project-scope** · `/settings` reads and writes the project settings layer correctly. [settings-scope.test.ts](packages/coding-agent/test/modes/components/settings-scope.test.ts)
 - **todo-passive-phase** · A todo phase can opt out of automatic continuation with `kind: "passive"`. [agent-session-todo-phase-persistence.test.ts](packages/coding-agent/test/agent-session-todo-phase-persistence.test.ts)
 - **viewport** · Keep the alternate screen launcher and bound the visible workspace while preserving the transcript. [viewport-launch-seam.test.ts](packages/coding-agent/test/launch/viewport-launch-seam.test.ts)
+- **Mid-turn replies** · Unlike upstream 19.6.1, the fork keeps `out://` for sessions with reply writes enabled. The model can send prose before the turn ends using its existing write, bash or eval access; this does not grant a profile another tool. [Reply transport](packages/coding-agent/test/eval/out-replies.test.ts) and [transcript tests](packages/coding-agent/test/modes/controllers/event-controller-reply-write.test.ts).
 - **session model roles** · get_model_roles and set_model_role change one session without altering shared fallback order. Reject stale writes after session switches. First added in da1648757a. [rpc-model-roles.test.ts](packages/coding-agent/test/rpc-model-roles.test.ts)
 
 The 19.6.0 migration uses the new TUI for mail review and terminal refresh. It retains tests for moved functionality. Launchers clear inherited HCOM settings. The nested-root behavior now comes from upstream.

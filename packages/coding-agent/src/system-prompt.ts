@@ -67,7 +67,13 @@ import {
 } from "./session/settings";
 import { cfgOvnfsPath, cfgTaskBatch, cfgTaskCrossInstance, cfgTaskEager } from "./task/settings";
 import { cfgBrowserCdpUrl, cfgBrowserRelayUrl } from "./tools/browser/settings";
-import { cfgToolsCommandDocs, cfgToolsCommandInline, cfgToolsIntentTracing, cfgVaultEnabled } from "./tools/settings";
+import {
+	cfgOutEnabled,
+	cfgToolsIntentTracing,
+	cfgToolsCommandDocs,
+	cfgToolsCommandInline,
+	cfgVaultEnabled,
+} from "./tools/settings";
 
 /**
  * Settings the system prompt renders from. A session rebuilds its prompt once per coalesced change, so a bulk
@@ -85,6 +91,7 @@ export const cfgSystemPromptInputs = combine({
 	toolCommandDocs: cfgToolsCommandDocs,
 	toolCommandInline: cfgToolsCommandInline,
 	vaultEnabled: cfgVaultEnabled,
+	outEnabled: cfgOutEnabled,
 	crossInstanceAgents: cfgTaskCrossInstance,
 	renderMermaid: cfgTuiRenderMermaid,
 	renderSvg: cfgTuiRenderSvg,
@@ -597,6 +604,8 @@ export interface BuildSystemPromptOptions {
 	securityEnabled?: boolean;
 	/** Whether the user approves `cfg://` writes for this session; gates advertising `cfg://`. */
 	settingsApproval?: boolean;
+	/** Whether `out://` writes reach the user as transcript replies; gates advertising `out://`. */
+	outReplies?: boolean;
 	/** Advertise cross-instance agent addressing. */
 	crossInstanceAgents?: boolean;
 	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
@@ -793,6 +802,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		memoryBackend,
 		securityEnabled = false,
 		settingsApproval = false,
+		outReplies = false,
 		crossInstanceAgents = false,
 		agentMessaging = true,
 		mcpUriAccess = true,
@@ -1114,6 +1124,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		memoryBackend,
 		securityEnabled,
 		settingsApproval,
+		outReplies,
 		crossInstanceAgents,
 		subagent,
 		agentMessaging,

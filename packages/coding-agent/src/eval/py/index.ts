@@ -69,6 +69,7 @@ export default {
 			reset: opts.reset,
 			onChunk: opts.onChunk,
 			onStatus: opts.onStatus,
+			onReply: opts.onReply,
 			onFileChange: opts.onFileChange,
 			parentToolCallId: opts.parentToolCallId,
 			toolSession: opts.session,

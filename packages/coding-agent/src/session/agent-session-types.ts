@@ -414,6 +414,7 @@ export interface AgentSessionConfig {
 	convertToLlm?: (messages: AgentMessage[], model: Model | undefined) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
+	initialContextAssembly?: import("./context-assembly").ContextAssemblyPromptComposition;
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
 	systemPromptSources?: SystemPromptSources;
 	/** Tool catalog the initial base prompt renders, as returned by `buildSystemPrompt`. */

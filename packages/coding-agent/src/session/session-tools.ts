@@ -902,12 +902,21 @@ export class SessionTools {
 	 * Pass the sources built with `prompt`; a prompt built before an appended memory promotion keeps
 	 * the current sources, since promotion only appends a block.
 	 */
-	restoreBaseSystemPrompt(prompt: string[], sources: SystemPromptSources | undefined): void {
+	restoreBaseSystemPrompt(
+		prompt: string[],
+		sources: SystemPromptSources | undefined,
+		composition: ContextAssemblyPromptComposition | undefined,
+	): void {
+		this.#basePromptComposition = composition;
 		this.#baseSystemPrompt = prompt;
 		this.#systemPromptSources = sources;
 	}
 
 	/** Sources committed with the base prompt; appended blocks (memory promotion) keep them valid. */
+	get basePromptComposition(): ContextAssemblyPromptComposition | undefined {
+		return this.#basePromptComposition;
+	}
+
 	get systemPromptSources(): SystemPromptSources | undefined {
 		return this.#systemPromptSources;
 	}
@@ -2271,6 +2280,7 @@ export class SessionTools {
 
 		let rebuiltSystemPrompt: string[] | undefined;
 		let rebuiltSources: SystemPromptSources | undefined;
+		let rebuiltComposition: ContextAssemblyPromptComposition | undefined;
 		let rebuiltSignature: string | undefined;
 		let rebuiltToolShapes: ReadonlyMap<string, string> | undefined;
 		let frozenSignature: string | undefined;
@@ -2344,6 +2354,7 @@ export class SessionTools {
 					);
 					rebuiltSystemPrompt = built.systemPrompt;
 					rebuiltSources = built.sources;
+					rebuiltComposition = built.composition;
 					if (refreshMode === "implicit") implicitRebuildSignature = triggerSignature;
 					rebuiltSignature = signature;
 					rebuiltToolShapes = catalogShapes(built.toolCatalog);
@@ -2398,6 +2409,7 @@ export class SessionTools {
 			}
 			this.#baseSystemPrompt = rebuiltSystemPrompt;
 			this.#systemPromptSources = rebuiltSources;
+			this.#basePromptComposition = rebuiltComposition;
 			this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 			invalidateToolSchemaMetadata(this.#host.agent.state.tools);
 			this.#lastAppliedToolSignature = rebuiltSignature;

@@ -457,6 +457,7 @@ import {
 	cfgToolsCommandInline,
 	cfgSessionToolGates,
 } from "./tools/settings";
+import { explicitPromptComposition } from "./session/context-assembly";
 import { cfgToolsFormat } from "./session/context-settings";
 import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings";
 import { cfgBrowserEnabled } from "./tools/browser/settings";
@@ -5001,9 +5002,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// template whose output would be discarded.
 			if (options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors);
-				return {
-					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
-				};
+				const blocks = typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt;
+				return { systemPrompt: blocks, composition: explicitPromptComposition(blocks) };
 			}
 
 			// Build combined append prompt: memory instructions + auto-learn guidance
@@ -5194,6 +5194,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setPruneToolDescriptions(inlineToolDescriptors && toolCatalog !== undefined);
 			return {
 				systemPrompt: promptBlocks,
+				composition:
+					promptBlocks.length === defaultPrompt.sources?.blocks.length &&
+					promptBlocks.every((block, index) => block === defaultPrompt.sources?.blocks[index])
+						? defaultPrompt.composition
+						: explicitPromptComposition(promptBlocks),
 				// The viewer attributes only default blocks the callback left unchanged.
 				sources: defaultPrompt.sources,
 				toolCatalog,
@@ -5367,6 +5372,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		setSessionActiveToolNames(initialToolNames);
 		const {
 			systemPrompt,
+			composition: initialContextAssembly,
 			sources: systemPromptSources,
 			toolCatalog: systemPromptToolCatalog,
 		} = await logger.time(
@@ -6237,6 +6243,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
+			initialContextAssembly,
 			systemPromptSources,
 			systemPromptToolCatalog,
 			getToolCommandEntries: () => (toolSession.toolCommands ? toolCommandEntries(toolSession.toolCommands) : []),

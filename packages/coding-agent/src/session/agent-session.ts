@@ -3429,6 +3429,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			toolCommands: config.toolCommands,
 			setActiveToolNames: config.setActiveToolNames,
 			baseSystemPrompt: this.agent.state.systemPrompt,
+			initialContextAssembly: config.initialContextAssembly,
+			getContextAssemblyIdentity: () => {
+				const { bootId, importedGeneration } = readRuntimeBootIdentity();
+				const file = this.sessionManager.getSessionFile();
+				return {
+					sessionId: this.sessionManager.getSessionId(),
+					sessionFile: file ? resolveEquivalentPath(file, { throughMissing: true }) : null,
+					bootId,
+					generation: importedGeneration,
+					provider: this.model?.provider ?? null,
+					model: this.model?.id ?? null,
+				};
+			},
 			systemPromptSources: config.systemPromptSources,
 			systemPromptToolCatalog: config.systemPromptToolCatalog,
 			skills: config.skills,
@@ -17610,6 +17623,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousTools = [...this.agent.state.tools];
 		const previousBaseSystemPrompt = this.#tools.baseSystemPrompt;
 		const previousSystemPromptSources = this.#tools.systemPromptSources;
+		const previousComposition = this.#tools.basePromptComposition;
 		const previousSystemPrompt = this.agent.state.systemPrompt;
 		const previousFreshProviderSessionId = this.#freshProviderSessionId;
 		const previousInheritedProviderPromptCacheKey = this.#inheritedProviderPromptCacheKey;
@@ -17926,7 +17940,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.hindsightCloseRetainBaselineTurns = previousHindsightCloseRetainBaselineTurns;
 			this.hindsightLoadedMessageCount = previousHindsightLoadedMessageCount;
 			this.agent.setTools(previousTools);
-			this.#tools.restoreBaseSystemPrompt(previousBaseSystemPrompt, previousSystemPromptSources);
+			this.#tools.restoreBaseSystemPrompt(previousBaseSystemPrompt, previousSystemPromptSources, previousComposition);
 			this.agent.setSystemPrompt(previousSystemPrompt);
 			this.agent.replaceMessages(previousAgentMessages);
 			this.agent.replaceQueues(

@@ -41,6 +41,7 @@ export function buildAutoLearnInstructions(available: { manageSkill: boolean; le
 }
 
 export interface AutoLearnControllerOptions {
+	workspaceReview?: () => boolean;
 	session: AgentSession;
 	settings: Settings;
 	capture: (content: string) => Promise<void>;
@@ -48,6 +49,7 @@ export interface AutoLearnControllerOptions {
 
 export class AutoLearnController {
 	readonly #session: AgentSession;
+	readonly #workspaceReview?: () => boolean;
 	readonly #settings: Settings;
 	readonly #capture: (content: string) => Promise<void>;
 	#toolCalls = 0;
@@ -65,6 +67,7 @@ export class AutoLearnController {
 
 	constructor(options: AutoLearnControllerOptions) {
 		this.#session = options.session;
+		this.#workspaceReview = options.workspaceReview;
 		this.#settings = options.settings;
 		this.#capture = options.capture;
 		// The listener closure captures `this`, so the session's listener array
@@ -101,19 +104,24 @@ export class AutoLearnController {
 		// Never nudge a turn that ended in an abort (ESC, cancel, etc.). The
 		// abort flag on the session is unreliable by the time agent_end is
 		// deferred to subscribers; read stopReason from the event messages.
+		let completed = false;
 		for (let i = event.messages.length - 1; i >= 0; i--) {
 			const message = event.messages[i];
 			if (message && typeof message === "object" && "role" in message && message.role === "assistant") {
 				if ("stopReason" in message && message.stopReason === "aborted") {
 					return;
 				}
+				completed = "stopReason" in message && message.stopReason === "stop";
 				break;
 			}
 		}
 		// The controller is installed regardless of the flag; honor its live value.
-		if (!cfgAutolearnEnabled.get(this.#settings)) return;
-		const minToolCalls = cfgAutolearnMinToolCalls.get(this.#settings);
-		if (toolCalls < minToolCalls) return;
+		if (this.#workspaceReview) {
+			if (!completed || !this.#workspaceReview()) return;
+		} else {
+			if (!cfgAutolearnEnabled.get(this.#settings)) return;
+			if (toolCalls < cfgAutolearnMinToolCalls.get(this.#settings)) return;
+		}
 		// Never interrupt plan-mode review.
 		if (this.#session.getPlanModeState()?.enabled) return;
 		// Never divert a goal loop. Skip when the turn STARTED in goal mode — a
@@ -128,7 +136,7 @@ export class AutoLearnController {
 		// auto-learn system guidance is stable; keep passive mode to that guidance
 		// so Anthropic prompt-cache prefixes survive long sessions.
 		const autoContinue = cfgAutolearnAutoContinue.get(this.#settings) === true;
-		if (!autoContinue) return;
+		if (!this.#workspaceReview && !autoContinue) return;
 
 		if (this.#captureInFlight) {
 			this.#capturePending = true;
@@ -138,6 +146,7 @@ export class AutoLearnController {
 	}
 
 	#startCapture(): void {
+		if (this.#workspaceReview && !this.#workspaceReview()) return;
 		this.#captureInFlight = true;
 		void this.#capture(AUTOLEARN_NUDGE_AUTOCONTINUE)
 			.catch(err => {

@@ -4,6 +4,8 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import {
 	deleteManagedSkill,
 	getManagedSkillsDir,
+	listManagedSkills,
+	workspaceSkillRoot,
 	sanitizeSkillName,
 	writeManagedSkill,
 } from "../autolearn/managed-skills";
@@ -13,7 +15,7 @@ import manageSkillDescription from "../prompts/tools/manage-skill.md" with { typ
 import type { ToolSession } from ".";
 
 const manageSkillSchema = type({
-	action: "'create' | 'update' | 'delete'",
+	action: "'create' | 'update' | 'delete' | 'read'",
 	name: type("string").describe("kebab-case skill name"),
 	"description?": type("string").describe(
 		"one-line description of when to use the skill (required for create/update)",
@@ -21,7 +23,7 @@ const manageSkillSchema = type({
 	"body?": type("string").describe("the SKILL.md body in markdown, no frontmatter (required for create/update)"),
 }).narrow(
 	(p, ctx) =>
-		p.action === "delete" ||
+		p.action === "read" || p.action === "delete" ||
 		(p.description !== undefined && p.body !== undefined) ||
 		// A narrow, not a discriminated union: strict mode and Anthropic tool schemas need a single root object.
 		ctx.mustBe('used with both "description" and "body" for "create" and "update"'),
@@ -29,7 +31,7 @@ const manageSkillSchema = type({
 
 export type ManageSkillParams = typeof manageSkillSchema.infer;
 
-/** Direct create/update/delete of isolated managed skills, gated behind `autolearn.enabled`. */
+/** Manage isolated skills in the session’s selected store. */
 export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 	readonly name = "manage_skill";
 	readonly approval = "write" as const;
@@ -38,17 +40,26 @@ export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 	readonly parameters = manageSkillSchema;
 	readonly strict = true;
 	readonly loadMode = "essential" as const;
-	readonly summary = "Create, update, or delete an isolated managed skill";
+	readonly summary = "Read, create or refine a managed skill";
 
 	constructor(private readonly session: ToolSession) {}
 
 	static createIf(session: ToolSession): ManageSkillTool | null {
-		if (!cfgAutolearnEnabled.get(session.settings)) return null;
+		if (!session.workspaceSkillOwner && !cfgAutolearnEnabled.get(session.settings)) return null;
 		return new ManageSkillTool(session);
 	}
 
 	async execute(_id: string, params: ManageSkillParams): Promise<AgentToolResult> {
+		const owner = this.session.workspaceSkillOwner;
+		const root = owner ? await workspaceSkillRoot(this.session.cwd, owner) : getManagedSkillsDir();
+		if (params.action === "read") {
+			const name = sanitizeSkillName(params.name);
+			const entry = (await listManagedSkills(root)).find(skill => skill.name === name);
+			if (!entry) throw new Error("No matching managed skill in this store.");
+			return {content: [{type: "text", text: await Bun.file(entry.path).text()}], details: {action:"read", name}};
+		}
 		if (params.action === "delete") {
+			if (owner) throw new Error("Workspace skills cannot be deleted by the agent.");
 			await deleteManagedSkill(params.name);
 			await this.session.refreshSkills?.();
 			return {
@@ -80,12 +91,12 @@ export class ManageSkillTool implements AgentTool<typeof manageSkillSchema> {
 			description: params.description,
 			body: params.body,
 			origin: { generator: "manage_skill", sessionId: this.session.getSessionId?.(), project: this.session.cwd },
-		});
+		}, root);
 		await this.session.refreshSkills?.();
-		const relativePath = path.relative(getManagedSkillsDir(), skillPath);
+		const relativePath = path.relative(owner ? this.session.cwd : path.dirname(root), skillPath);
 		const verb = params.action === "create" ? "Created" : "Updated";
 		return {
-			content: [{ type: "text", text: `${verb} managed skill "${params.name}" (managed-skills/${relativePath}).` }],
+			content: [{ type: "text", text: `${verb} managed skill "${params.name}" (${relativePath}).` }],
 			details: { action: params.action, name: params.name },
 		};
 	}

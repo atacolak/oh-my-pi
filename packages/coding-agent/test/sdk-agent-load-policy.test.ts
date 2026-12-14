@@ -1,3 +1,4 @@
+import { parseAgentFields } from "../src/discovery/helpers";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -76,6 +77,78 @@ describe("createAgentSession agent load policy", () => {
 		modelRegistry.authStorage.close();
 		removeSyncWithRetries(registryAuthDir);
 	});
+
+	it("keeps generated skills local across sessions and refuses linked stores", async () => {
+		const cwd = makeTempDir();
+		const open = (agentName:string, closed = false) => createAgentSession({
+			...baseOptions(cwd), agentName, sessionManager: SessionManager.inMemory(cwd),
+			skills: undefined, toolNames: ["manage_skill","read","bash","eval"],
+			skillLoadPolicy: { eager:[], discoverable: closed ? [] : ["@workspace"] },
+		});
+		const first = (await open("builder")).session;
+		const skill = {name:"fix-cache",description:"Fix this cache",body:"First procedure"};
+		try {
+			expect(first.getActiveToolNames()).toContain("manage_skill");
+			const manage = first.getToolByName("manage_skill");
+			if(!manage) throw new Error("Missing manage_skill");
+			await manage.execute("create",{action:"create",...skill});
+			expect(first.skills.some(s=>s.name===skill.name)).toBe(true);
+			expect(JSON.stringify((await manage.execute("read",{action:"read",name:skill.name})).content)).toContain(skill.body);
+			await manage.execute("update",{action:"update",...skill,body:"Revised procedure"});
+			await expect(manage.execute("delete",{action:"delete", name:skill.name})).rejects.toThrow("cannot be deleted");
+			const file = path.join(cwd,".omp/managed-skills/builder/fix-cache/SKILL.md");
+			expect(fs.readFileSync(file,"utf8")).toContain("Revised procedure");
+		} finally {await first.dispose();}
+		for (const [profile,closed,seen] of [["builder",false,true],["critic",false,false],["builder",true,false]] as const) {
+			const {session} = await open(profile,closed);
+			try {
+				expect(session.skills.some(s=>s.name===skill.name)).toBe(seen);
+				if(seen) {
+					const result = await session.getToolByName("read")?.execute("read-uri",{path:"skill://fix-cache"});
+					expect(JSON.stringify(result?.content)).toContain("Revised procedure");
+				}
+			} finally {await session.dispose();}
+		}
+		const outside = makeTempDir();
+		fs.symlinkSync(outside,path.join(cwd,".omp/managed-skills/other"));
+		const {session} = await open("other");
+		try {
+			await expect(session.getToolByName("manage_skill")?.execute("create",{action:"create",...skill})).rejects.toThrow("Unsafe workspace");
+			expect(fs.readdirSync(outside)).toEqual([]);
+		} finally {await session.dispose();}
+	},30_000);
+
+	it("retains role instructions and separately advertises usable commands when a profile requests discoverable eval", async () => {
+		const role = parseAgentFields({name:"demo-role",description:"fixture",
+			tools:{essential:["bash"],discoverable:["actor_status","eval","grep"]},
+			mcps:{essential:["mail"],discoverable:["docs"]},skills:{essential:["triage"],discoverable:["notes"], review:true}});
+		expect(role?.skills?.review).toBe(true);
+		expect(role?.skills?.eager).toEqual(["triage"]);
+		expect(role?.mcp).toEqual(["mail","docs"]);
+		if (!role?.toolLoad || !role.tools || !role.mcpLoad || !role.mcp) throw new Error("missing profile");
+		const {session} = await createAgentSession({...baseOptions(makeTempDir()),customSystemPrompt:"role instructions",
+			toolNames:role.tools, toolLoad:{declared:true,names:role.tools,...role.toolLoad},
+			mcpLoad:{declared:true,names:role.mcp,...role.mcpLoad},
+			extensions:[pi=>{pi.registerTool({name:"actor_status",label:"Actor Status",summary:"Inspect a known actor.",
+				description:"Longer detailed help for the status tool.",parameters:type({target:"string"}),
+				async execute(){ return {content:[{type:"text",text:"ok"}]}; }});}]});
+		try {
+			await session.refreshMCPTools([mcpTool("mail","search"),mcpTool("docs","get"),mcpTool("off","get")]);
+			expect(session.getActiveToolNames()).toContain("eval");
+			expect(session.getActiveToolNames()).toContain("grep");
+			expect(session.getActiveToolNames()).toContain("mcp__mail_search");
+			expect(session.getMountedToolCommandNames()).toContain("mcp__docs_get");
+			expect(session.getAllToolNames()).not.toContain("mcp__off_get");
+			expect(session.getMountedToolCommandNames()).not.toContain("eval");
+			expect(session.getMountedToolCommandNames()).toContain("actor_status");
+			const blocks=session.systemPrompt;
+			expect(blocks[0]).toContain("role instructions");
+			expect(blocks[0]).not.toContain("Inspect a known actor.");
+			expect(blocks.join("\n").split("Inspect a known actor.")).toHaveLength(2);
+			const result=await session.getToolByName("bash")?.execute("help",{command:"actor_status --help"});
+			expect(JSON.stringify(result?.content)).toContain("Longer detailed help");
+		} finally {await session.dispose();}
+	},30_000);
 
 	it("applies toolLoad maps on create and filters MCP tools on late refresh", async () => {
 		const tempDir = makeTempDir();

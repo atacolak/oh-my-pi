@@ -1303,6 +1303,8 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	defaultInactive?: boolean;
 	/** How this tool is presented when enabled. See {@link ToolLoadMode}. Extension tools default to `"discoverable"`; set `"essential"` to stay top-level. */
 	loadMode?: ToolLoadMode;
+	/** One-line discovery label. The full description remains available through --help. */
+	summary?: string;
 	/** If true, tool may stage deferred changes that require explicit resolve/discard. */
 	deferrable?: boolean;
 	/** Whether this tool can read `skill://` instruction content. */

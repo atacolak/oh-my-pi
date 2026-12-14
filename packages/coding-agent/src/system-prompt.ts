@@ -31,6 +31,7 @@ import { isSkillListed, loadSkills, type Skill } from "./extensibility/skills";
 import { InternalUrlRouter } from "./internal-urls/router";
 import type { SchemeHost } from "./internal-urls/types";
 import activeRepoContextTemplate from "./prompts/system/active-repo-context.md" with { type: "text" };
+import profileCommandTemplate from "./prompts/system/profile-tool-commands.md" with { type: "text" };
 import customSystemPromptTemplate from "./prompts/system/custom-system-prompt.md" with { type: "text" };
 import defaultPersonality from "./prompts/system/personalities/default.md" with { type: "text" };
 import friendlyPersonality from "./prompts/system/personalities/friendly.md" with { type: "text" };
@@ -1240,6 +1241,11 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	}
 	const systemPrompt = [rendered.text];
 	const sources = trackedSources(rendered, 0, sourceIdentities);
+	// An authored profile owns its instructions. The runtime owns the command roster.
+	const commandBlock = resolvedCustomPrompt && toolCommandDocs.trim()
+		? prompt.render(profileCommandTemplate, { toolCommandDocs, hasShell: toolNames.includes("bash") }).trim()
+		: "";
+	if (commandBlock) systemPrompt.push(commandBlock);
 	const emittedPreludes: Array<{ name: string; guidance: string; blockIndex: number }> = [];
 	for (const prelude of evalPreludes) {
 		const guidance = prelude.guidance?.trim();
@@ -1347,6 +1353,10 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 				text: skill.description,
 			});
 		}
+		if (commandBlock) {
+			add({ id: "prelude:tool-commands", kind: "prelude", mode: "generated",
+				scope: "emitted-block", text: commandBlock, blockIndex: 1 });
+		}
 		for (const prelude of emittedPreludes) {
 			add({
 				id: `prelude:${prelude.name}`,
@@ -1392,7 +1402,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	// catalog, so a template that references {{toolCommandDocs}} keeps mount-notice
 	// dedupe while one that omits it stays honest.
 	const toolCommandCatalogNames =
-		!resolvedCustomPrompt && toolCommandDocs.length > 0 && rendered.text.includes(toolCommandDocs)
+		toolCommandDocs.length > 0 && (commandBlock || (!resolvedCustomPrompt && rendered.text.includes(toolCommandDocs)))
 			? mountedCommands.map(mounted => mounted.name)
 			: undefined;
 	const toolCatalog =

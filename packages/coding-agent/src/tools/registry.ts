@@ -418,6 +418,7 @@ export interface ToolSession {
 	/** Tool command presentation state backed by {@link toolRegistry}: which tools run as bash commands. */
 	toolCommands?: ToolCommandState;
 	deviceWritesOnly?: boolean;
+	workspaceSkillOwner?: string;
 	/** Agent registry for IRC routing across live sessions. */
 	agentRegistry?: AgentRegistryApi;
 	/** Idle→parked→revive lifecycle owner; lets explicit cancellation stop a non-job-backed agent registration. Default: AgentLifecycleManager.global(). */
@@ -889,7 +890,7 @@ async function buildBuiltinToolPlan(
 		}
 		if (name === "memory_edit") return cfgMemoryBackend.get(session.settings) === "mnemopi";
 		if (name === "manage_skill")
-			return (
+			return Boolean(session.workspaceSkillOwner) || (
 				cfgAutolearnEnabled.get(session.settings) &&
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
 			);

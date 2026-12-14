@@ -158,6 +158,29 @@ function interactionsResponse(): Response {
 }
 
 describe("AutoLearnController", () => {
+	it("reviews successful opted-in episodes without enabling global learning", async () => {
+		const session = new FakeSession();
+		let enabled = true;
+		new AutoLearnController({
+			session: session as unknown as AgentSession,
+			settings: Settings.isolated({"autolearn.enabled":false}),
+			workspaceReview: () => enabled,
+			capture: content => session.capture(content),
+		});
+		session.turn(0,[storedAssistant("ok")]);
+		await settleCaptures();
+		expect(session.captures).toHaveLength(1);
+		session.turn(7,[{...storedAssistant("error"),stopReason:"error"}]);
+		session.turn(7,[{...storedAssistant("abort"),stopReason:"aborted"}]);
+		session.turn(7,[]);
+		session.planEnabled = true;
+		session.turn(7,[storedAssistant("plan")]);
+		session.planEnabled = false;
+		enabled = false;
+		session.turn(7,[storedAssistant("disabled")]);
+		await settleCaptures();
+		expect(session.captures).toHaveLength(1);
+	});
 	it("needs autoContinue and resets counts per turn", () => {
 		const passive = makeSession({ "autolearn.autoContinue": false });
 		passive.turn(5);

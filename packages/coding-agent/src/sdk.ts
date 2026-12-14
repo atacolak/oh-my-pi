@@ -176,6 +176,7 @@ import {
 	type Skill,
 	type SkillWarning,
 	setActiveSkills,
+	addWorkspaceSkills,
 	withExplicitSkills,
 } from "./extensibility/skills";
 import { type SkillLoadPolicy, selectSkills } from "./extensibility/skill-load-policy";
@@ -388,6 +389,8 @@ import { SPECIAL_TOOL_NAMES, specialToolApplies } from "./tools/special-tools";
 import { supportsExternalThinking } from "./tools/think";
 import {
 	isMountableAsToolCommand,
+	isToolCommandName,
+	TOOL_COMMAND_KEEP_TOP_LEVEL,
 	listToolCommands,
 	planToolCommandPromptDocs,
 	renderToolCommandPromptDocs,
@@ -1854,6 +1857,7 @@ export function captureToolList(primary: readonly AgentTool[], capture: readonly
 
 /** Dependencies used to construct an isolated auto-learn capture agent. */
 export interface AutoLearnCaptureRunnerOptions {
+	workspaceReview?: boolean;
 	sourceAgent: Agent;
 	/** Read live for `autolearn.maxTurns` and the `model.toolCallLoopGuard.*` bound on the capture loop. */
 	settings: Settings;
@@ -1999,7 +2003,8 @@ export function createAutoLearnCaptureRunner(
 		// Stop repeats early, but bound the detached loop even when calls keep changing
 		// or the repetition guard is disabled.
 		const loopGuard = new SettingsToolCallLoopGuard();
-		const maxTurns = cfgAutolearnMaxTurns.get(options.settings);
+		const configuredLimit = cfgAutolearnMaxTurns.get(options.settings);
+		const maxTurns = options.workspaceReview ? Math.min(3, configuredLimit) : configuredLimit;
 		let turns = 0;
 		captureAgent.setOnTurnEnd((_messages, turnSignal, context) => {
 			if (turnSignal?.aborted || !context?.willContinue) return;
@@ -2749,6 +2754,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		);
 	};
 
+	// An explicit named, top-level grant selects an actor-local store. Never infer
+	// permission from a generic tool list, a child session or a disabled skill loader.
+	const workspaceSkillOwner = options.agentName && !isSubagentSession && !options.restrictToolNames &&
+		options.skills === undefined && options.toolNames?.includes("manage_skill")
+		? ($env.HCOM_INSTANCE_NAME?.trim() || resolvedAgentName) : undefined;
 	let skills: Skill[];
 	let skillWarnings: SkillWarning[];
 	if (options.skills !== undefined) {
@@ -2756,8 +2766,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		skillWarnings = [];
 	} else {
 		const discovered = await (discoveredSkillsPromise ?? Promise.resolve({ skills: [], warnings: [] }));
-		skills = discovered.skills;
-		skillWarnings = discovered.warnings;
+		skills = [...discovered.skills];
+		skillWarnings = [...discovered.warnings];
+		if (workspaceSkillOwner) await addWorkspaceSkills({skills, warnings: skillWarnings}, sessionManager.getCwd(), workspaceSkillOwner);
 	}
 	const explicitLoads = await Promise.all((options.skillPaths ?? []).map(skillPath => loadSkillPath(skillPath, cwd)));
 	const explicitSkills = explicitLoads.flatMap(load => load.skills);
@@ -2765,10 +2776,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		skillWarnings = [...skillWarnings, ...explicitLoads.flatMap(load => load.warnings)];
 	}
 	const eagerSkills = [...new Set([...(options.autoloadSkills ?? []), ...(options.skillLoadPolicy?.eager ?? [])])];
-	const skillLoadPolicy: SkillLoadPolicy | undefined = options.skillLoadPolicy
+	const skillLoadPolicy: SkillLoadPolicy | undefined = options.skillLoadPolicy || workspaceSkillOwner
 		? {
 				eager: eagerSkills,
-				...(options.skillLoadPolicy.discoverable !== undefined
+				workspaceOwner: workspaceSkillOwner,
+				...(options.skillLoadPolicy?.discoverable !== undefined
 					? { discoverable: [...options.skillLoadPolicy.discoverable] }
 					: {}),
 			}
@@ -3001,6 +3013,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session?.getFindHintVisible();
 			},
 			restrictToolNames,
+			workspaceSkillOwner,
 			allowRestrictedExtensionTools,
 			get hasEditTool() {
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
@@ -4587,16 +4600,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const commandHostAvailable = (): boolean =>
 			toolCommandHostAvailable(builtInRegistryToolNames, name => extensionRunner.hasNativeTool(name));
 		const profileMounts = new Set((options.toolLoad?.discoverable ?? options.mountedToolNames ?? [])
-			.filter(name => !options.toolLoad?.eager.includes(name)));
+			.filter(name => !options.toolLoad?.eager.includes(name) && isToolCommandName(name)));
+		if (toolRegistry.has("bash")) {
+			for (const name of Object.keys(TOOL_COMMAND_KEEP_TOP_LEVEL)) profileMounts.delete(name);
+		}
 		toolSession.deviceWritesOnly = profileMounts.has("write");
 		for (const name of ["read", "write", "yield", "bash"]) profileMounts.delete(name);
+		const essentialMcpServers = new Set(options.mcpLoad?.eager ?? []);
 		const syncToolCommandState = (): void => {
 			const wanted =
 				!restrictToolNames && (profileMounts.size > 0 || (cfgToolsCommands.get(settings) && toolRegistry.has("bash") && commandHostAvailable()));
-			if (toolSession.toolCommands) toolSession.toolCommands.profileMounts = profileMounts;
+			if (toolSession.toolCommands) {
+				toolSession.toolCommands.profileMounts = profileMounts;
+				toolSession.toolCommands.essentialMcpServers = essentialMcpServers;
+			}
 			if (wanted === (toolSession.toolCommands !== undefined)) return;
 			if (wanted) {
 				toolSession.toolCommands = createToolCommandState(toolSession, toolRegistry, builtInRegistryToolNames);
+				toolSession.toolCommands.essentialMcpServers = essentialMcpServers;
 				toolSession.toolCommands.profileMounts = profileMounts;
 				return;
 			}
@@ -5263,8 +5284,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (const name of initialToolNames) {
 				const tool = toolRegistry.get(name);
 				const explicitlyRequested = presentationPinnedToolNames?.has(name) === true;
-				if (tool && ((profileMounts.has(name) && initialToolNames.includes("read") && initialToolNames.includes("write")) ||
-					(commandTransportActive && !explicitlyRequested && isMountableAsToolCommand(tool))))
+				if (tool && ((profileMounts.has(name) && (commandTransportActive || (initialToolNames.includes("read") && initialToolNames.includes("write")))) ||
+					(commandTransportActive && !explicitlyRequested && isMountableAsToolCommand(tool, toolSession.toolCommands))))
 					mountedNames.push(name);
 				else topLevelToolNames.push(name);
 			}
@@ -6426,12 +6447,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					// explicit setActiveTools() decision that disabled the previous definition.
 					if ((existingTool && !alreadyEnabled) || !activates) return;
 					const shouldMount =
-						(profileMounts.has(name) && enabled.includes("read") && enabled.includes("write")) ||
+						(profileMounts.has(name) && ((enabled.includes("bash") && commandHostAvailable()) || (enabled.includes("read") && enabled.includes("write")))) ||
 						!explicitlyRequested &&
 						toolSession.toolCommands !== undefined &&
 						commandHostAvailable() &&
 						enabled.includes("bash") &&
-						isMountableAsToolCommand(liveTool);
+						isMountableAsToolCommand(liveTool, toolSession.toolCommands);
 					const nextMounted = shouldMount
 						? mounted.includes(name)
 							? mounted
@@ -6965,12 +6986,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}, 200);
 		};
 
+		const workspaceReview = workspaceSkillOwner !== undefined && options.skillLoadPolicy?.review === true;
 		const runAutoLearnCapture = createAutoLearnCaptureRunner({
+			workspaceReview,
 			sourceAgent: agent,
 			settings,
 			primaryPromptCacheKey: model => session.getPromptCacheKeyForModel(model),
 			captureTools: () =>
-				(["manage_skill", "learn"] as const)
+				(workspaceSkillOwner ? ["manage_skill"] : ["manage_skill", "learn"])
 					.map(name => session.getToolByName(name))
 					.filter((tool): tool is AgentTool => tool !== undefined),
 			onPayload,
@@ -7064,6 +7087,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			if (taskDepth === 0) {
 				new AutoLearnController({
+					workspaceReview: workspaceSkillOwner ? () => workspaceReview && session.hasBuiltInTool("manage_skill") && session.getActiveToolNames().includes("manage_skill") : undefined,
 					session,
 					settings,
 					capture: content => session.runAutolearnCapture(signal => runAutoLearnCapture(content, signal)),
@@ -7164,39 +7188,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (owningSession.isDisposed) return;
 				await owningSession.refreshMCPTools(ownedMCPManager.getTools());
 			});
-		}
-
-		if (eagerSkills.length && skills.length > 0) {
-			for (const name of eagerSkills) {
-				if (
-					hasExistingSession &&
-					session.messages.some(
-						entry =>
-							entry.role === "custom" &&
-							entry.customType === SKILL_PROMPT_MESSAGE_TYPE &&
-							entry.details !== null &&
-							typeof entry.details === "object" &&
-							"name" in entry.details &&
-							entry.details.name === name,
-					)
-				)
-					continue;
-				const skill = skills.find(entry => entry.name === name);
-				if (!skill) {
-					logger.warn("Autoload skill not found", { name });
-					continue;
-				}
-				const { message } = await buildSkillPromptMessage(skill, { args: "" }, "autoload");
-				await session.sendCustomMessage(
-					{
-						customType: SKILL_PROMPT_MESSAGE_TYPE,
-						content: message,
-						display: false,
-						details: { name: skill.name, path: skill.filePath },
-					},
-					{ triggerTurn: false },
-				);
-			}
 		}
 
 		if (ownedMcpManager && !deferMCPDiscoveryForUI) {

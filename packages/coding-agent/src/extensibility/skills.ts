@@ -13,6 +13,8 @@ import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-
 import { richTextToPlainCopy } from "../atoms/format";
 import {
 	isValidManagedSkillName,
+	listManagedSkills,
+	workspaceSkillRoot,
 	MANAGED_SKILLS_PROVIDER_ID,
 	sanitizeManagedDescription,
 } from "../autolearn/managed-skills";
@@ -85,6 +87,27 @@ export function isSkillListed(skill: Skill, hidden: ReadonlySet<string> | undefi
 export function readonlySkillCopy(skill: Skill): Readonly<Skill> {
 	const source = skill._source && Object.freeze({ ...skill._source });
 	return Object.freeze({ ...skill, _source: source });
+}
+
+/** Merge this actor's generated skills before applying normal profile visibility. */
+export async function addWorkspaceSkills(result: LoadSkillsResult, cwd: string, owner: string): Promise<void> {
+	try {
+		const root = await workspaceSkillRoot(cwd, owner);
+		const existing = new Set(result.skills.map(skill => skill.name));
+		for (const entry of await listManagedSkills(root)) {
+			if (!entry.description || existing.has(entry.name)) continue;
+			result.skills.push({
+				name: entry.name,
+				description: entry.description,
+				filePath: entry.path,
+				baseDir: path.dirname(entry.path),
+				source: "omp-managed:project",
+				_source: {provider: MANAGED_SKILLS_PROVIDER_ID, providerName: "Workspace skills", level: "project", path: entry.path},
+			});
+		}
+	} catch (error) {
+		result.warnings.push({skillPath: cwd, message: String(error)});
+	}
 }
 
 export interface SkillWarning {

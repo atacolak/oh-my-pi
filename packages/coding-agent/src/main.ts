@@ -2078,7 +2078,7 @@ export async function buildSessionOptions(
 			// declare. Bundled bundles keep upstream inheritance, and a bare unnamed `omp`
 			// session still defaults to every user server.
 			const servers = agent.source === "bundled" ? agent.mcp : (agent.mcp ?? []);
-			if (servers) options.mcpLoad = { declared: true, names: [...servers], eager: [], discoverable: [] };
+			if (servers) options.mcpLoad = { declared: true, names: [...servers], eager: agent.mcpLoad?.eager ?? [], discoverable: agent.mcpLoad?.discoverable ?? [] };
 			if (agent.tools && parsed.tools === undefined && !parsed.noTools)
 				options.toolLoad = { declared: true, names: [...agent.tools], eager: agent.toolLoad?.eager ?? [], discoverable: agent.toolLoad?.discoverable ?? [] };
 			// An explicit `--tools` still owns the surface; otherwise the profile's declared

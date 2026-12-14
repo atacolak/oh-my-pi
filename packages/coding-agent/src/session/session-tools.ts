@@ -38,6 +38,7 @@ import {
 	type Skill,
 	type SkillWarning,
 	setActiveSkills,
+	addWorkspaceSkills,
 	withExplicitSkills,
 } from "../extensibility/skills";
 import { type SkillLoadPolicy, selectSkills } from "../extensibility/skill-load-policy";
@@ -819,6 +820,7 @@ export class SessionTools {
 		this.#skillLoadPolicy = options.skillLoadPolicy
 			? {
 					eager: [...options.skillLoadPolicy.eager],
+					workspaceOwner: options.skillLoadPolicy.workspaceOwner,
 					...(options.skillLoadPolicy.discoverable !== undefined
 						? { discoverable: [...options.skillLoadPolicy.discoverable] }
 						: {}),
@@ -1084,6 +1086,8 @@ export class SessionTools {
 			disabledExtensions: cfgDisabledExtensions.get(this.#host.settings),
 			extensionRoots: this.#host.effectiveExtensionRoots(),
 		});
+		const owner = this.#skillLoadPolicy?.workspaceOwner;
+		if (owner) await addWorkspaceSkills(discovered, this.#host.sessionManager.getCwd(), owner);
 		const selected = { ...discovered, skills: selectSkills(discovered.skills, this.#skillLoadPolicy) };
 		return {
 			discovered: { ...selected, skills: withExplicitSkills(selected.skills, this.#explicitSkills) },
@@ -2224,11 +2228,11 @@ export class SessionTools {
 				this.#toolCommands !== undefined &&
 				!evalBound.has(name) &&
 				!isPresentationPinned(name) &&
-				isMountableAsToolCommand(tool),
+				isMountableAsToolCommand(tool, this.#toolCommands),
 		);
 		const mountNames = new Set(commandTransportActive ? mountEligible.map(({ name }) => name) : []);
 		const transportDemotedNames = new Set(commandTransportActive ? [] : mountEligible.map(({ name }) => name));
-		if (toolNames.includes("read") && toolNames.includes("write")) {
+		if (commandTransportActive || (toolNames.includes("read") && toolNames.includes("write"))) {
 			for (const { name } of selectedTools) {
 				if (this.#toolCommands?.profileMounts?.has(name) && !evalBound.has(name)) {
 					mountNames.add(name);

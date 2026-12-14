@@ -2,10 +2,10 @@
  * Managed-skills primitives for the experimental auto-learn feature.
  *
  * Managed skills are auto-generated/enhanced `SKILL.md` files kept in an
- * isolated directory (`~/.omp/agent/managed-skills`) separate from
+ * isolated global or per-workspace directory separate from
  * user-authored skills (`~/.omp/agent/skills`). They are discovered and
  * surfaced like normal skills, but every write here is confined to
- * `getManagedSkillsDir()` — auto-management can never touch authored skills.
+ * the designated managed root — auto-management can never touch authored skills.
  */
 import { constants as fsConstants, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
@@ -24,6 +24,23 @@ const SKILL_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 /** Resolve the isolated managed-skills directory (`~/.omp/agent/managed-skills`). */
 export function getManagedSkillsDir(agentDir: string = getAgentDir()): string {
 	return path.join(agentDir, "managed-skills");
+}
+
+/** Explicit agent stores are scoped to the launch workspace and one actor.
+ * Do not follow links into another workspace or the shared user skill store.
+ */
+export async function workspaceSkillRoot(cwd: string, owner: string): Promise<string> {
+	if (!/^[a-z0-9][a-z0-9_-]{0,95}$/i.test(owner)) throw new Error("Invalid workspace skill owner");
+	let root = path.resolve(cwd);
+	for (const part of [".omp", "managed-skills", owner]) {
+		root = path.join(root, part);
+		const stat = await fs.lstat(root).catch(err => {
+			if (isEnoent(err)) return undefined;
+			throw err;
+		});
+		if (stat && !stat.isDirectory()) throw new Error(`Unsafe workspace skill directory: ${root}`);
+	}
+	return root;
 }
 
 /**
@@ -220,8 +237,7 @@ function serializeSkillMutation<T>(name: string, op: () => Promise<T>): Promise<
  * at the mutation itself. A broken link or a link to a non-directory has no
  * defined write target, so it is refused.
  */
-async function assertManagedRootSafe(): Promise<void> {
-	const root = getManagedSkillsDir();
+async function assertManagedRootSafe(root = getManagedSkillsDir()): Promise<void> {
 	const rootStat = await fs.lstat(root).catch(err => {
 		if (isEnoent(err)) return null;
 		throw err;
@@ -263,7 +279,7 @@ async function openManagedSkillFileForUpdate(name: string, file: string) {
 }
 
 /** Create or update a managed `SKILL.md`. Returns the resolved file path. */
-export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<{ path: string }> {
+export async function writeManagedSkill(input: WriteManagedSkillInput, root = getManagedSkillsDir()): Promise<{ path: string }> {
 	const name = sanitizeSkillName(input.name);
 	const description = sanitizeManagedDescription(input.description);
 	const body = input.body.trim();
@@ -292,8 +308,8 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 	// re-renders below once the stored provenance is known.
 	render(undefined);
 	return serializeSkillMutation(name, async () => {
-		await assertManagedRootSafe();
-		const dir = path.join(getManagedSkillsDir(), name);
+		await assertManagedRootSafe(root);
+		const dir = path.join(root, name);
 		const file = path.join(dir, "SKILL.md");
 		// Reject a symlinked skill directory: an intermediate symlink would let the
 		// write escape the isolated managed root. lstat does not follow the final
@@ -347,7 +363,10 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 				rawKeys: true,
 				level: "off",
 			});
-			const content = render(readManagedSkillProvenance(frontmatter));
+			const prior = readManagedSkillProvenance(frontmatter);
+			if (root !== getManagedSkillsDir() && (!prior || frontmatter.name !== name))
+				throw new Error("Refusing to overwrite a skill without matching managed provenance.");
+			const content = render(prior);
 			await handle.truncate(0);
 			// Positional writes: the read above advanced the handle's file position.
 			let offset = 0;
@@ -375,8 +394,7 @@ export interface ManagedSkillEntry {
  * most recently updated first. Symlinked or invalidly named entries are skipped
  * — the same entries the write/delete primitives refuse to touch.
  */
-export async function listManagedSkills(): Promise<ManagedSkillEntry[]> {
-	const root = getManagedSkillsDir();
+export async function listManagedSkills(root = getManagedSkillsDir()): Promise<ManagedSkillEntry[]> {
 	const dirents = await fs.readdir(root, { withFileTypes: true }).catch(err => {
 		if (isEnoent(err)) return [];
 		throw err;
@@ -386,6 +404,11 @@ export async function listManagedSkills(): Promise<ManagedSkillEntry[]> {
 			.filter(dirent => dirent.isDirectory() && isValidManagedSkillName(dirent.name))
 			.map(async (dirent): Promise<ManagedSkillEntry | null> => {
 				const file = path.join(root, dirent.name, "SKILL.md");
+				const stat = await fs.lstat(file).catch(err => {
+					if (isEnoent(err)) return null;
+					throw err;
+				});
+				if (!stat?.isFile() || stat.nlink !== 1 || stat.size > MAX_MANAGED_SKILL_BYTES) return null;
 				const content = await fs.readFile(file, "utf8").catch(err => {
 					if (isEnoent(err)) return null;
 					throw err;
@@ -393,6 +416,7 @@ export async function listManagedSkills(): Promise<ManagedSkillEntry[]> {
 				if (content === null) return null;
 				const { frontmatter } = parseFrontmatter(content, { source: file, rawKeys: true, level: "off" });
 				const provenance = readManagedSkillProvenance(frontmatter);
+				if (root !== getManagedSkillsDir() && (!provenance || frontmatter.name !== dirent.name)) return null;
 				return {
 					name: dirent.name,
 					description: sanitizeManagedDescription(provenanceString(frontmatter.description)),

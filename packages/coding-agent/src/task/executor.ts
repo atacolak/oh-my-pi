@@ -6099,6 +6099,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					cacheWarming: "streaming",
 					toolNames,
 					...(agent.toolLoad ? { mountedToolNames: agent.toolLoad.discoverable } : {}),
+					...(agent.mcpLoad && mcpServers ? { mcpLoad: { declared: true, names: [...mcpServers], ...agent.mcpLoad } } : {}),
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,

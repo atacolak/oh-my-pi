@@ -4,7 +4,9 @@
 
 ### Added
 
-- agent profiles narrow their skill catalog with `skills`: the list form is an allowlist of exact names or glob patterns, and the map form is `{ eager, discoverable }`, where `eager` autoloads and an empty `discoverable` closes the catalog while omitting it keeps legacy discovery; `autoloadSkills` load regardless and stay readable through `skill://`.
+- Named profiles can grant `manage_skill` for workspace-local procedures and enable bounded episode review with `skills.review`.
+- Tool, MCP and skill maps accept `essential`. Older profiles remain readable. Custom prompts include a separate catalog for commands the model can invoke.
+- agent profiles narrow their skill catalog with `skills`: the list form is an allowlist of exact names or glob patterns, and the map form is `{ essential, discoverable }`, where `essential` autoloads and an empty `discoverable` closes the catalog while omitting it keeps legacy discovery; `autoloadSkills` load regardless and stay readable through `skill://`.
 ### Breaking Changes
 
 - Native mail is pull-only and requires recipient consent. Use `agent_mail_post_consented` for authorized socket sends and `agent_mail_list` for reads; never fall back to an old prompt or waking command.

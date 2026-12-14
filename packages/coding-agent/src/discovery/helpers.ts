@@ -274,7 +274,7 @@ function parseDeclaredNames(raw: unknown): string[] | undefined {
 	if (raw && typeof raw === "object" && !Array.isArray(raw)) {
 		const bag = raw as Record<string, unknown>;
 		const names: string[] = [];
-		for (const entry of [...(parseArrayOrCSV(bag.eager) ?? []), ...(parseArrayOrCSV(bag.discoverable) ?? [])]) {
+		for (const entry of [...(parseArrayOrCSV(bag.essential ?? bag.eager) ?? []), ...(parseArrayOrCSV(bag.discoverable) ?? [])]) {
 			const trimmed = entry.trim();
 			if (trimmed && !names.includes(trimmed)) names.push(trimmed);
 		}
@@ -289,7 +289,7 @@ function parseDeclaredNames(raw: unknown): string[] | undefined {
 function isExplicitNameContainer(raw: unknown): boolean {
 	if (Array.isArray(raw)) return true;
 	if (!raw || typeof raw !== "object") return false;
-	return "eager" in raw || "discoverable" in raw;
+	return "essential" in raw || "eager" in raw || "discoverable" in raw;
 }
 
 /**
@@ -314,6 +314,7 @@ export interface ParsedAgentFields {
 	tools?: string[];
 	/** Legacy `{ eager, discoverable }` form of `tools`; `tools` carries the union. */
 	toolLoad?: ToolLoadMap;
+	mcpLoad?: ToolLoadMap;
 	spawns?: string[] | "*";
 	/** MCP servers the agent's sessions see: absent = every server, empty = none. */
 	mcp?: string[];
@@ -387,7 +388,7 @@ export function parseAgentFields(rawFrontmatter: Record<string, unknown>): Parse
 				normalizeToolNames(
 					(parseArrayOrCSV(value) ?? []).map(entry => entry.trim()).filter(entry => entry.length > 0),
 				);
-			const eager = names(bag.eager);
+			const eager = names(bag.essential ?? bag.eager);
 			const discoverable = names(bag.discoverable).filter(toolName => !eager.includes(toolName));
 			toolLoad = { eager, discoverable };
 		}
@@ -441,7 +442,10 @@ export function parseAgentFields(rawFrontmatter: Record<string, unknown>): Parse
 		if (trimmed) advisor = trimmed;
 	}
 	// Legacy mcps is used only when the canonical mcp key is absent.
-	const mcp = parseAgentMcp(frontmatter.mcp !== undefined ? frontmatter.mcp : frontmatter.mcps);
+	const rawMcp = frontmatter.mcp !== undefined ? frontmatter.mcp : frontmatter.mcps;
+	const mcp = parseAgentMcp(rawMcp);
+	const mcpFields = rawMcp && typeof rawMcp === "object" && !Array.isArray(rawMcp)
+		? rawMcp as Record<string, unknown> : undefined;
 	const rawSkills = frontmatter.skills;
 	const skillFields =
 		rawSkills !== null && typeof rawSkills === "object" && !Array.isArray(rawSkills)
@@ -452,10 +456,11 @@ export function parseAgentFields(rawFrontmatter: Record<string, unknown>): Parse
 	];
 	const autoloadNames = names(frontmatter.autoloadSkills);
 	const autoloadSkills = autoloadNames.length > 0 ? autoloadNames : undefined;
-	const eager = [...new Set([...autoloadNames, ...names(skillFields?.eager)])];
+	const eager = [...new Set([...autoloadNames, ...names(skillFields?.essential ?? skillFields?.eager)])];
 	const skills: SkillLoadPolicy | undefined = skillFields
 		? {
 				eager,
+				...(skillFields.review === true ? { review: true } : {}),
 				...(Object.hasOwn(skillFields, "discoverable") ? { discoverable: names(skillFields.discoverable) } : {}),
 			}
 		: rawSkills == null
@@ -474,6 +479,10 @@ export function parseAgentFields(rawFrontmatter: Record<string, unknown>): Parse
 		...(toolLoad ? { toolLoad } : {}),
 		spawns,
 		mcp,
+		...(mcpFields && mcp ? { mcpLoad: {
+			eager: names(mcpFields.essential ?? mcpFields.eager),
+			discoverable: names(mcpFields.discoverable),
+		} } : {}),
 		model,
 		modelFallback,
 		output,

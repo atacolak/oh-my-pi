@@ -90,7 +90,11 @@ export function isToolCommandName(name: string): boolean {
  * a name the shell cannot run as a session command; essential tools never do.
  * The caller gates this on the transport being active.
  */
-export function isMountableAsToolCommand(tool: { name: string; loadMode?: ToolLoadMode }): boolean {
+export function isMountableAsToolCommand(
+	tool: { name: string; loadMode?: ToolLoadMode; mcpServerName?: unknown },
+	state?: ToolCommandState,
+): boolean {
+	if (typeof tool.mcpServerName === "string" && state?.essentialMcpServers?.has(tool.mcpServerName)) return false;
 	if (Object.hasOwn(TOOL_COMMAND_TRANSPORT_TOOLS, tool.name) || Object.hasOwn(TOOL_COMMAND_KEEP_TOP_LEVEL, tool.name))
 		return false;
 	return tool.loadMode === "discoverable" && isToolCommandName(tool.name);
@@ -125,6 +129,7 @@ export interface ToolCommandDispatch {
 export interface ToolCommandState {
 	/** Legacy profile mounts also work via read/write in a session without a shell. */
 	profileMounts?: ReadonlySet<string>;
+	essentialMcpServers?: ReadonlySet<string>;
 	/** Canonical session tool map; direct and command dispatch read the same instances. */
 	readonly tools: Map<string, Tool>;
 	/** Ordered names currently presented as mounted commands. */

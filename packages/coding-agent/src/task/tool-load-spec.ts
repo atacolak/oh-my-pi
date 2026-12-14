@@ -2,7 +2,7 @@
  * Agent frontmatter `tools:` / `mcps:` as a flat list or `{ eager, discoverable }`.
  *
  * Flat lists keep each name's default loadMode. Maps override presentation:
- * eager → essential (top-level schema), discoverable → xd://.
+ * essential → top-level schema, discoverable → command when available. Legacy eager is an alias.
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { normalizeToolNames } from "../tools/builtin-names";
@@ -47,7 +47,7 @@ export function parseNamedLoadSet(
 
 	if (typeof value === "object" && !Array.isArray(value)) {
 		const bag = value as Record<string, unknown>;
-		const eager = fold(asStringList(bag.eager));
+		const eager = fold(asStringList(bag.essential ?? bag.eager));
 		const discoverable = fold(asStringList(bag.discoverable));
 		const names = unique([...eager, ...discoverable]);
 		if (names.length === 0 && eager.length === 0 && discoverable.length === 0) {

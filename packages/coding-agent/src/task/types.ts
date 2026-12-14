@@ -327,6 +327,7 @@ export interface AgentDefinition {
 	tools?: string[];
 	/** Legacy `{ eager, discoverable }` form of `tools`; `tools` carries the union. */
 	toolLoad?: ToolLoadMap;
+	mcpLoad?: ToolLoadMap;
 	spawns?: string[] | "*";
 	/**
 	 * MCP servers (names as configured) whose tools, instructions and resources spawned sessions see,

@@ -1571,6 +1571,7 @@ export function customToolToDefinition(tool: CustomTool, sourcePath?: string): T
 		name: tool.name,
 		label: tool.label,
 		description: tool.description,
+		summary: tool.summary,
 		parameters: tool.parameters,
 		hidden: tool.hidden,
 		defaultInactive: tool.hidden === true,

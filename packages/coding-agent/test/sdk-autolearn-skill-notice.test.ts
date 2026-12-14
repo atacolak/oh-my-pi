@@ -57,6 +57,22 @@ describe("auto-learn skill notice", () => {
 			...(toolNames ? { toolNames } : {}),
 		});
 
+	it("starts one private review after a successful workspace turn with global learning off", async () => {
+		const session = await kit.start({
+			cwd, agentDir: getAgentDir(), sessionManager: SessionManager.inMemory(cwd),
+			settings: Settings.isolated({"compaction.enabled":false,"autolearn.enabled":false}),
+			model: getBundledModel("venice","deepseek-v4-1-flash"),
+			agentName:"workspace-test",skills:undefined,toolNames:["read","manage_skill"],
+			skillLoadPolicy:{eager:[],review:true},
+		});
+		await session.sendUserMessage("Check the fixture");
+		for (let i = 0; i < 100 && turns().length < 2; i++) await Bun.sleep(10);
+		expect(turns()).toHaveLength(2);
+		expect(turns()[1]).toContain("Automated capture turn");
+		expect(JSON.stringify(session.messages)).not.toContain("Automated capture turn");
+		expect(fs.existsSync(kit.dir.join("work",".omp","managed-skills"))).toBe(false);
+	});
+
 	async function writeSkill(session: AgentSession, action = "create", description = "Poll Apple store pickup") {
 		await session.getToolByName("manage_skill")!.execute(`call-${action}`, {
 			action,

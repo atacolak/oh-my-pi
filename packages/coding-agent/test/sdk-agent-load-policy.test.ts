@@ -109,6 +109,13 @@ describe("createAgentSession agent load policy", () => {
 				}
 			} finally {await session.dispose();}
 		}
+		const promoted = (await createAgentSession({
+			...baseOptions(cwd),agentName:"builder",sessionManager:SessionManager.inMemory(cwd),
+			skills:undefined,toolNames:["read","manage_skill"],skillLoadPolicy:{eager:["fix-cache"],discoverable:[]},
+		})).session;
+		try {
+			expect(promoted.messages.filter(m => JSON.stringify(m).includes("Revised procedure"))).toHaveLength(1);
+		} finally {await promoted.dispose();}
 		const outside = makeTempDir();
 		fs.symlinkSync(outside,path.join(cwd,".omp/managed-skills/other"));
 		const {session} = await open("other");
@@ -129,6 +136,7 @@ describe("createAgentSession agent load policy", () => {
 		const {session} = await createAgentSession({...baseOptions(makeTempDir()),customSystemPrompt:"role instructions",
 			toolNames:role.tools, toolLoad:{declared:true,names:role.tools,...role.toolLoad},
 			mcpLoad:{declared:true,names:role.mcp,...role.mcpLoad},
+			customTools:[{...mcpTool("docs","query"), summary:"Search project documents.",loadMode:"discoverable"}],
 			extensions:[pi=>{pi.registerTool({name:"actor_status",label:"Actor Status",summary:"Inspect a known actor.",
 				description:"Longer detailed help for the status tool.",parameters:type({target:"string"}),
 				async execute(){ return {content:[{type:"text",text:"ok"}]}; }});}]});
@@ -143,6 +151,7 @@ describe("createAgentSession agent load policy", () => {
 			expect(session.getMountedToolCommandNames()).toContain("actor_status");
 			const blocks=session.systemPrompt;
 			expect(blocks[0]).toContain("role instructions");
+			expect(blocks.join("\n")).toContain("Search project documents.");
 			expect(blocks[0]).not.toContain("Inspect a known actor.");
 			expect(blocks.join("\n").split("Inspect a known actor.")).toHaveLength(2);
 			const result=await session.getToolByName("bash")?.execute("help",{command:"actor_status --help"});

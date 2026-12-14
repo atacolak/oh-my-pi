@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Clearing a project model preset now notifies running sessions when their model roles or thinking level fall back to inherited settings.
 - Interactive sessions keep mid-turn `out://` replies through write, bash redirects and eval on the 19.6.1 fork. Headless sessions still require explicit opt-in.
 - Interactive RPC owners can name sessions again. The episode that requested a generated title receives it even when the response arrives after the turn ends.
 

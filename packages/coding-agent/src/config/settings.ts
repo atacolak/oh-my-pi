@@ -1479,11 +1479,12 @@ export class Settings {
 		const segments = setting.segments;
 		if (getByPath(this.#projectFileSettings, segments) === undefined) return false;
 		const prev = setting.get(this);
+		const presetPrev = this.#sessionPresetValuesBefore(setting);
 		this.#stageProject(segments, undefined);
 		this.#releaseSoftPin(setting);
 		this.#rebuildMerged();
 		this.#queueProjectSave();
-		this.#fireIfChanged(setting, prev);
+		this.#fireIfChanged(setting, prev, presetPrev);
 		return true;
 	}
 

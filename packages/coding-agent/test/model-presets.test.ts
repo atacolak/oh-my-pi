@@ -301,6 +301,23 @@ describe("model presets", () => {
 		expect({ ...preview.getModelRoles() }).toEqual({ ...overlay.getModelRoles() });
 	});
 
+	it("notifies role listeners when removing a project preset reveals the global preset", async () => {
+		const settings = await projectSettings({ project: teamPreset(OPUS) });
+		cfgModelPresets.setEntry(settings, "team", { modelRoles: { default: SONNET } });
+		settings.setSessionModelPreset({ preset: "team" });
+		expect(settings.getModelRole("default")).toBe(OPUS);
+		const seen: (string | undefined)[] = [];
+		const stop = cfgModelRoles.listen(settings, roles => seen.push(roles.default));
+		try {
+			expect(cfgModelPresets.unsetProject(settings)).toBe(true);
+			await Promise.resolve();
+			expect(settings.getModelRole("default")).toBe(SONNET);
+			expect(seen).toEqual([SONNET]);
+		} finally {
+			stop();
+		}
+	});
+
 	it("editing or deleting the session's preset reaches role listeners", async () => {
 		const settings = isolated();
 		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: OPUS } });

@@ -33,7 +33,7 @@ describe("Mnemopi startup and a session's first prompt", () => {
 		using dir = TempDir.createSync("mnemopi-first-prompt-");
 		const auth = createInMemoryAuthStorage();
 		auth.keys.setRuntime("muse-code", "test-key");
-		const systemPrompts: string[] = [];
+		const requestMessages: string[] = [];
 		const mock = createMockModel({ handler: { content: [{ type: "text", text: "ok" }] } });
 		const realStreamFactory = settingsStream.createSettingsAwareStreamFn;
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
@@ -41,7 +41,7 @@ describe("Mnemopi startup and a session's first prompt", () => {
 			realStreamFactory(
 				settings,
 				(streamModel, context, options) => {
-					systemPrompts.push((context.systemPrompt ?? []).join("\n"));
+					requestMessages.push(JSON.stringify(context.messages));
 					return mock.stream(streamModel, context, options);
 				},
 				slow,
@@ -95,8 +95,8 @@ describe("Mnemopi startup and a session's first prompt", () => {
 			} finally {
 				await session.dispose();
 			}
-			expect(systemPrompts).toHaveLength(1);
-			expect(systemPrompts[0]).toContain("release captain");
+			expect(requestMessages).toHaveLength(1);
+			expect(requestMessages[0]).toContain("release captain");
 		} finally {
 			auth.close();
 		}

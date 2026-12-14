@@ -507,7 +507,7 @@ describe("AgentSession Hindsight leave-path retain", () => {
 		vi.spyOn(HindsightApi.prototype, "createBank").mockResolvedValue({} as never);
 		vi.spyOn(HindsightApi.prototype, "retain").mockResolvedValue({} as never);
 		const ctx = await createTestSession({
-			inMemory: true,
+			inMemory: false,
 			settingsOverrides: {
 				"memory.backend": "hindsight",
 				"hindsight.apiUrl": "http://localhost:8888",
@@ -526,12 +526,15 @@ describe("AgentSession Hindsight leave-path retain", () => {
 
 			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!model) throw new Error("expected bundled model");
+			const file = sessionManager.getSessionFile()!;
+			await session.dispose();
+			const reopened = await SessionManager.open(file, undefined, undefined, { throwIfMissing: true });
 			reconstructed = new AgentSession({
 				agent: new Agent({
 					getApiKey: () => "test-key",
 					initialState: { model, systemPrompt: ["test"], tools: [] },
 				}),
-				sessionManager,
+				sessionManager: reopened,
 				settings: session.settings,
 				modelRegistry: session.modelRegistry,
 			});

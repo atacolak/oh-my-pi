@@ -144,11 +144,16 @@ async function createHarness(
 		authStorage.close();
 		tempDir.removeSync();
 	});
-	const sessionManager = SessionManager.inMemory(tempDir.path());
+	const sessionManager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
 	let registries = 0;
 
 	/** Session on `sessionManager`; a second call resumes the persisted branch the way a reload does. */
-	async function open(sessionTools: AgentTool[], source: MockResponseSource, messages: AgentMessage[] = []) {
+	async function open(
+		sessionManager: SessionManager,
+		sessionTools: AgentTool[],
+		source: MockResponseSource,
+		messages: AgentMessage[] = [],
+	) {
 		const mock = createMockModel({ responses: source });
 		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), `models-${registries++}.yml`));
 		const settings = Settings.isolated({
@@ -188,8 +193,13 @@ async function createHarness(
 		return { session, mock };
 	}
 
-	const harness = await open(tools, responses);
-	const reload = async () => (await open(tools, [], sessionManager.buildSessionContext().messages)).session;
+	const harness = await open(sessionManager, tools, responses);
+	const reload = async () => {
+		const file = sessionManager.getSessionFile()!;
+		await harness.session.dispose();
+		const reopened = await SessionManager.open(file, undefined, undefined, { throwIfMissing: true });
+		return (await open(reopened, tools, [], reopened.buildSessionContext().messages)).session;
+	};
 	return { ...harness, reload };
 }
 

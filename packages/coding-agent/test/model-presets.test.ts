@@ -307,7 +307,9 @@ describe("model presets", () => {
 		settings.setSessionModelPreset({ preset: "team" });
 		expect(settings.getModelRole("default")).toBe(OPUS);
 		const seen: (string | undefined)[] = [];
-		const stop = cfgModelRoles.listen(settings, roles => seen.push(roles.default));
+		const stop = cfgModelRoles.listen(settings, roles => {
+			seen.push(roles.default);
+		});
 		try {
 			expect(cfgModelPresets.unsetProject(settings)).toBe(true);
 			await Promise.resolve();

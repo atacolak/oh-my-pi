@@ -17,6 +17,9 @@
 - Computer use can read an already-connected remote viewer window (such as Screen Sharing) after you confirm it, without sending it input.
 - `computer.systemAudio.record()` records machine-wide audio output in real time (quiet stretches stay as silence) after you confirm each recording, and saves it only to a new `.wav` you named.
 - `computer.features()` reports which of these the current platform supports; `tools.approval` keys such as `computer.paste: deny` refuse an operation without asking.
+- `/btw` notes in Tern have Follow up and Steer with this, and right-click copies the whole conversation
+- Typing `@` completes file paths, with ghost text, in ask form answers, `n` notes and other dialog editors, as in the main composer
+- In kitty and Ghostty, inline images are sent as paths of their files in the blob store instead of their data once the terminal confirms it can read them, so resizes and redraws with images stay fast. Not used over SSH or inside tmux, screen or zellij; `PI_NO_KITTY_FILES=1` turns it off
 
 ### Changed
 
@@ -24,6 +27,8 @@
 - MCP resource mentions and the Integrations scope of the `@` palette show a link icon instead of a plug
 - Computer use and Browser use mention chips read "Computer use" and "Browser use" with their palette icons, instead of `computer` and `browser` with a plug
 - Mid-conversation changes to the system prompt or tool definitions (settings edits, new skills, MCP servers, tool toggles) no longer rewrite the cached request prefix while the model's prompt cache is warm: the model is told what changed, and the change reaches its context at the next refresh — when the cache has gone cold, at compaction, on plan/vibe mode changes, or right away with `/refresh`, which costs one cache break; `context.applyToolChangesImmediately` applies tool and MCP changes at once, breaking the cache each time. `/reload-plugins` no longer forces a refresh. A settings edit that waits says so. Security and privacy settings (`security.enabled`, Hide Secrets, `images.blockImages`) still apply immediately. A resumed session keeps the prompt and tool definitions it was cached with
+- Bash commands in Tern's omp chats color their flags, paths, quoted strings and numbers, not just command names
+- After you switch an agent's model, the Agent Hub and Tern's agent tray name the new model right away, with "(was …)" until it answers
 
 ### Removed
 
@@ -67,6 +72,9 @@
 - `/mcp add <name>` no longer freezes the terminal after you choose a transport or move between its options; dialogs in the editor area keep keyboard focus when their step changes.
 - An image first sent inline (its upload had failed) switches to its uploaded reference once keeping it inline would push the request over the provider's inline-image size limit, instead of an older image being dropped
 - Tern no longer repeats a `/shake` or `/compact shake|spotlight` result as a chat line under its token divider
+- An active plan, goal (with its budget) or loop stays in Tern's composer bar when it narrows, as on a phone, instead of dropping before the git branch
+- Hovering a background job under the working row shows its whole command
+- omp no longer mistakes package names such as `nvidia-580xx-dkms-580.196.07-2` for secrets
 
 ## [19.6.1] - 2026-12-14
 

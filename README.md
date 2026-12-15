@@ -4,6 +4,8 @@ One maintainer carries the installed fork forward from [upstream 19.7.0](https:/
 
 In 19.7.0, routine prompt and tool changes can wait while the model's prompt cache is warm; `/refresh` applies them now. An operator-confirmed change to one actor's tools must still reach its next model request, without widening a restricted profile. See the [cache tests](packages/coding-agent/test/warm-cache-tool-roster.test.ts) and [actor tool tests](packages/coding-agent/test/actor-tool-override.test.ts).
 
+Restricted and named profiles rebuild their declarations on resume: a narrower profile must not send a tool schema from the previous boot. [Provider request test](packages/coding-agent/test/agent-session-resume-profile.test.ts). Context receipts contain no prompt bodies; the separate [session journal](docs/session.md) now stores the full sent base prompt and tool definitions in `committed-head` entries.
+
 ## What to preserve
 
 Tests below are relative to `packages/coding-agent/test/` unless specified. For a release compare the installed delta, subsequent admitted changes and actual clients as well.

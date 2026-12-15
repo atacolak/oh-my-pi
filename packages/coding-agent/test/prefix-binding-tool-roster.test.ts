@@ -159,6 +159,8 @@ describe("prefix-bound tool roster resume ownership", () => {
 			});
 
 			expect(resumed.session.sessionManager).not.toBe(transcript.sessionManager);
+			// Restore the same executable roster, as an unchanged owner would at startup.
+			await resumed.session.setActiveToolPresentation(BOTH, []);
 			await resumed.session.prompt("second");
 
 			expect(resumed.systemPrompts[0]).toEqual(transcript.systemPrompt);
@@ -168,6 +170,31 @@ describe("prefix-bound tool roster resume ownership", () => {
 			expect(transcript.sessionManager.getEntries()).toHaveLength(sourceEntries);
 		},
 	);
+
+	it.each(["gate", "credentials"] as const)("does not restore a head whose dispatch stopped at %s", async cause => {
+		const manager = SessionManager.inMemory();
+		const live = fixture({ sessionManager: manager });
+		await live.session.setActiveToolPresentation(["read"], []);
+		await live.session.prompt("first");
+		await live.session.setActiveToolPresentation(BOTH, []);
+		await live.session.forceHeadFold();
+		if (cause === "gate") live.session.agent.addBeforeModelCall(() => ({ stop: true, reason: "gated" }));
+		else
+			live.session.agent.getApiKey = () => {
+				throw new Error("fixture credential unavailable");
+			};
+		await live.session.prompt("not dispatched").catch(() => undefined);
+		expect(live.wireTools).toEqual([["read"]]);
+
+		const resumed = fixture({ sessionManager: manager.cloneCurrentSession() });
+		await resumed.session.setActiveToolPresentation(BOTH, []);
+		await resumed.session.prompt("third");
+		expect(resumed.systemPrompts[0]).toEqual(live.systemPrompts[0]);
+		expect(resumed.wireTools[0]).toEqual(["read"]);
+		expect(providerText(resumed.contexts[0]!)).toContain(
+			"Enabled, callable once the next context refresh declares them: bash.",
+		);
+	});
 
 	it("keeps two resumed clones of one transcript independent", async () => {
 		const transcript = await liveTranscript();

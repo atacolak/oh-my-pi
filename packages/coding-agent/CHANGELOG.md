@@ -4,6 +4,7 @@
 
 ### Added
 
+- Commit hashes written as code spans in replies (`` `f474651040` ``) draw as commit chips, a commit icon before the hash, like file:line chips
 - `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
 - `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
 - `context.applyToolChangesImmediately` applies tool and MCP changes the moment they happen; each one breaks the prompt cache
@@ -30,6 +31,7 @@
 
 - Files a bash run or eval cell changes read as one card instead of a card per file: its head counts them and the lines added and removed, the files show as chips (columns in the terminal) with their own counts, and unfolding it shows each file's diff
 - In Tern, queued and steering messages show above the working row and its background jobs instead of between them and the composer
+- In Tern, an ask form's Other answer is typed right in its row instead of in a field under the options that showed it a second time
 - In Tern, queued messages drop the "2 queued" count and show Edit once, on the first message
 - Back-to-back `wait` calls read as one card that counts the waits and keeps one clock, instead of a row per wait
 - In Tern, a wait that ran out with nothing new shows a struck-through stopwatch and no longer unfolds to its idle note

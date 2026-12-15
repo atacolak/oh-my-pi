@@ -364,14 +364,28 @@ export class AppFrame {
 			return;
 		}
 		const shown = (this.#barLine = signal(statusLine));
-		const view: StatusLineView = { settings: () => shown().settings(), facts: () => shown().facts() };
+		const view: StatusLineView = {
+			settings: () => shown().settings(),
+			// The context line marks the compaction the composer queued for the next send; the terminal
+			// bar names the draft's mode.
+			facts: computed(() => {
+				const facts = shown().facts();
+				const pendingCompaction = this.composer.pendingCompaction();
+				const draft = this.composer.draftMode();
+				if (!pendingCompaction && !draft) return facts;
+				return { ...facts, ...(pendingCompaction ? { pendingCompaction } : {}), ...(draft ? { draft } : {}) };
+			}),
+		};
 		const placement = computed(() => shapePlacement(composerShape(this.#shape()), this.composer.completing()));
 		const line = createStatusLine({ settings: view.settings, facts: view.facts, placement });
 		this.composer.setStatus(line.chrome.composerStatus);
 		this.#statusPreview = line.preview;
 		this.#statusPanel.set(line.panel);
-		const facts = composerFacts({ settings: view.settings, facts: view.facts });
+		const facts = composerFacts({
+			settings: view.settings,
+			facts: view.facts,
 			items: () => this.#barLive()?.bar?.(),
+		});
 		const effortLevels = computed(() => this.#barLive()?.effortLevels?.());
 		// Facts change every token; the chip rebuilds only when the mark itself does.
 		const providerIcon = computed(
@@ -647,7 +661,7 @@ export class AppFrame {
 			.set(() => (
 				<EditorGap
 					widgets={hud.widgets}
-					statusOccupied={() => hud.status.occupied() || hud.jobs.visible().length > 0}
+					statusOccupied={() => hud.status.occupied() || hud.jobs.occupied()}
 					band={() => composerShape(this.#shape()).id === "band"}
 				/>
 			));

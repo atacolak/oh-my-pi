@@ -50,7 +50,7 @@ export interface SessionMemoryHost {
 	setHindsightSessionState(state: HindsightSessionState | undefined): void;
 	getMnemopiSessionState(): MnemopiSessionState | undefined;
 	takeMnemopiSessionState(): MnemopiSessionState | undefined;
-	refreshBaseSystemPrompt(): Promise<void>;
+	proposeHeadRefresh(): Promise<void>;
 	replaceMemoryTools(tools: AgentTool[]): Promise<void>;
 	rebaseHindsightCloseRetainBaseline(closeRetainBaselineTurns?: number): void;
 }
@@ -251,7 +251,7 @@ export class SessionMemory {
 		const resetHindsight = this.#resetHindsightConversationTrackingIfHindsight(options?.closeRetainBaselineTurns);
 		const resetMnemopi = this.#resetMnemopiConversationTrackingIfMnemopi();
 		if (resetHindsight || resetMnemopi) {
-			await this.#host.refreshBaseSystemPrompt();
+			await this.#host.proposeHeadRefresh();
 		}
 	}
 
@@ -366,7 +366,7 @@ export class SessionMemory {
 			if (this.#host.isDisposed()) return;
 			await this.#refreshMemoryTools();
 			if (this.#host.isDisposed()) return;
-			await this.#host.refreshBaseSystemPrompt();
+			await this.#host.proposeHeadRefresh();
 		} catch (error) {
 			await this.#disposeMemoryBackendState(false);
 			if (!this.#host.isDisposed()) {

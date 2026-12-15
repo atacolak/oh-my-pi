@@ -132,7 +132,8 @@ function makeFakeSession(deps: FakeSessionDeps) {
 		},
 		getAgentProfileName: () => deps.agentProfile,
 		getAgentMemoryPolicy: () => deps.agentMemory,
-		refreshBaseSystemPrompt: vi.fn().mockResolvedValue(undefined),
+		proposeHeadRefresh: vi.fn().mockResolvedValue(undefined),
+		forceHeadFold: vi.fn().mockResolvedValue(undefined),
 		emitNotice: () => {},
 		settleMemoryBackend: async () => {},
 		getHindsightSessionState: () => hindsightState,
@@ -500,10 +501,10 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(prompt).not.toContain("<memories>\n");
 	});
 
-	it("reloadMentalModelsForSession refreshes the cached snippet and base prompt", async () => {
-		// Defends the TTL/manual reload contract: a fresh `listMentalModels`
+	it("reloadMentalModelsForSession refreshes the cached snippet and forces a head fold", async () => {
+		// Defends the manual reload contract: a fresh `listMentalModels`
 		// must update both `mentalModelsSnippet` and `mentalModelsLoadedAt`,
-		// and call `refreshBaseSystemPrompt` so the next turn picks up the
+		// propose a head refresh, and force a fold so the next request picks up the
 		// new content.
 		const settings = Settings.isolated({
 			"memory.backend": "hindsight",
@@ -528,8 +529,10 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(state!.mentalModelsSnippet).toBeUndefined();
 		expect(state!.mentalModelsLoadedAt).toBeDefined();
 		const initialLoadedAt = state!.mentalModelsLoadedAt!;
-		const refreshSpy = session.refreshBaseSystemPrompt;
+		const refreshSpy = session.proposeHeadRefresh;
 		const callsBefore = refreshSpy.mock.calls.length;
+		const foldSpy = session.forceHeadFold;
+		const foldsBefore = foldSpy.mock.calls.length;
 
 		// Now publish content and trigger a reload.
 		listSpy.mockResolvedValue({
@@ -551,6 +554,7 @@ describe("hindsightBackend first-turn injection", () => {
 		expect(state!.mentalModelsSnippet).toContain("prefers concise prose");
 		expect(state!.mentalModelsLoadedAt).toBeGreaterThan(initialLoadedAt - 1000);
 		expect(refreshSpy.mock.calls.length).toBeGreaterThan(callsBefore);
+		expect(foldSpy.mock.calls.length).toBeGreaterThan(foldsBefore);
 	});
 
 	it("reloadMentalModelsForSession returns false on subagent aliases", async () => {
@@ -582,6 +586,7 @@ describe("hindsightBackend first-turn injection", () => {
 		});
 		const ok = await reloadMentalModelsForSession(child as never);
 		expect(ok).toBe(false);
+		expect(child.forceHeadFold).not.toHaveBeenCalled();
 	});
 });
 

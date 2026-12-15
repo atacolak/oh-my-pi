@@ -93,7 +93,10 @@ export class LeanSessionKit {
  * (every request without it), so a stray request from other work cannot take a slot; undo with
  * `vi.restoreAllMocks()`.
  */
-export function captureFetchBodies(onRequest?: (bodies: string[]) => void, options?: { url?: string }): string[] {
+export function captureFetchBodies(
+	onRequest?: (bodies: string[]) => void,
+	options?: { url?: string; cachedTokens?: number },
+): string[] {
 	const bodies: string[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch((input, init) => {
@@ -102,17 +105,22 @@ export function captureFetchBodies(onRequest?: (bodies: string[]) => void, optio
 				bodies.push(String(init?.body ?? ""));
 				onRequest?.(bodies);
 			}
-			return sseOk();
+			return sseOk(options?.cachedTokens);
 		}),
 	);
 	return bodies;
 }
 
 /** One OpenAI-style SSE completion that says "ok". */
-function sseOk(): Response {
+function sseOk(cachedTokens = 0): Response {
 	const chunk = {
 		choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
-		usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+		usage: {
+			prompt_tokens: 1 + cachedTokens,
+			completion_tokens: 1,
+			total_tokens: 2 + cachedTokens,
+			...(cachedTokens > 0 && { prompt_tokens_details: { cached_tokens: cachedTokens } }),
+		},
 	};
 	return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
 		headers: { "content-type": "text/event-stream" },

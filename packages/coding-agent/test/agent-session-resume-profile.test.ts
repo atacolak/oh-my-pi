@@ -7,6 +7,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { readSessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -81,3 +82,43 @@ for (const row of [
 		}
 	}, 20_000);
 }
+
+it("sends the current restricted profile instead of replaying a wider warm-cache declaration on resume", async () => {
+	await using kit = new LeanSessionKit("resume-wire-", { keys: ["venice"] });
+	const bodies = captureFetchBodies(undefined, { cachedTokens: 990 });
+	const profile = {
+		agentName: "desk",
+		restrictToolNames: true,
+		model: getBundledModel("venice", "deepseek-v4-1-flash"),
+	};
+	const manager = SessionManager.create(kit.dir.path(), kit.dir.join("sessions"));
+	const first = await kit.start({
+		...profile,
+		sessionManager: manager,
+		toolNames: ["read", "glob"],
+		customSystemPrompt: "Original desk instructions",
+	});
+	await first.sendUserMessage("First turn");
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const file = manager.getSessionFile();
+	if (!file) throw new Error("Missing saved profile journal");
+	await first.dispose();
+
+	const resumed = await kit.start({
+		...profile,
+		sessionManager: await SessionManager.open(file),
+		toolNames: ["read"],
+		customSystemPrompt: "Revised desk instructions",
+	});
+	await resumed.sendUserMessage("Second turn");
+	const requests: { messages: { role: string; content: unknown }[]; tools: { function: { name: string } }[] }[] =
+		bodies.filter(body => body.includes('"messages"')).map(body => JSON.parse(body));
+	expect(requests.map(request => request.tools.map(t => t.function.name).sort())).toEqual([
+		["glob", "read"],
+		["read"],
+	]);
+	const system = JSON.stringify(requests[1]!.messages.filter(m => m.role === "system"));
+	expect(system).toContain("Revised desk instructions");
+	expect(system).not.toContain("Original desk instructions");
+});

@@ -806,7 +806,7 @@ describe("queued user delivery policy", () => {
 				async beforeAgentStartPrompt(_session, _prompt, signal) {
 					if (phase === "memory lookup") await held.pause();
 					if (phase === "prompt rebuild" || phase === "extension hook after rebuild") {
-						await session.refreshBaseSystemPrompt(() => !signal?.aborted);
+						await session.proposeHeadRefresh(() => !signal?.aborted);
 					}
 					return {
 						contextEntry: {

@@ -501,7 +501,7 @@ function fakeAgentSession(options: {
 		getAgentProfileName: () => options.profile,
 		subscribe: () => () => {},
 		emitNotice: () => {},
-		refreshBaseSystemPrompt: async () => {},
+		proposeHeadRefresh: async () => {},
 	} as object as AgentSession;
 	return { session, installed: () => state };
 }

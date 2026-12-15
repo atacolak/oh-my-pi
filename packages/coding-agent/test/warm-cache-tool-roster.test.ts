@@ -277,7 +277,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 		}
 
 		async function resume(sessionManager: SessionManager, options: SessionOptions = {}) {
-			const harness = fixture({ ...options, sessionManager });
+			const harness = fixture({ ...options, sessionManager: sessionManager.cloneCurrentSession() });
 			await roster(harness, READ);
 			return harness;
 		}
@@ -419,7 +419,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 		it("releases the restored reply when disposed before its first request", async () => {
 			const transcript = await liveTranscript();
-			const resumed = newSession({ sessionManager: transcript.sessionManager });
+			const resumed = newSession({ sessionManager: transcript.sessionManager.cloneCurrentSession() });
 			const reply = weakRefToRestoredReply(resumed.session);
 			for (const session of sessions.splice(0)) await session.dispose();
 
@@ -894,7 +894,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 			live.session.agent.setModel(SECOND_MODEL);
 			await live.session.prompt("on the second model");
 
-			const resumed = fixture({ sessionManager, model: SECOND_MODEL });
+			const resumed = fixture({ sessionManager: sessionManager.cloneCurrentSession(), model: SECOND_MODEL });
 			await roster(resumed, READ);
 			resumed.changePromptInputs();
 			resumed.session.agent.setModel(FIRST_MODEL);
@@ -910,7 +910,10 @@ describe("tool roster changes against a warm prompt cache", () => {
 			await roster(live, READ);
 			await live.session.prompt("first");
 
-			const resumed = fixture({ sessionManager, readParameters: type({ path: "string" }) });
+			const resumed = fixture({
+				sessionManager: sessionManager.cloneCurrentSession(),
+				readParameters: type({ path: "string" }),
+			});
 			await roster(resumed, READ);
 			await resumed.session.prompt("second");
 

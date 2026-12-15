@@ -178,7 +178,7 @@ function makeHarness(
 		settings,
 		sessionManager,
 		emitNotice: () => {},
-		refreshBaseSystemPrompt: async () => {},
+		proposeHeadRefresh: async () => {},
 		subscribe(listener: (event: AgentSessionEvent) => void) {
 			listeners.add(listener);
 			return () => listeners.delete(listener);
@@ -339,7 +339,7 @@ describe("episode resolver wire-up", () => {
 			settings,
 			sessionManager,
 			emitNotice: () => {},
-			refreshBaseSystemPrompt: async () => {},
+			proposeHeadRefresh: async () => {},
 			subscribe: () => () => {},
 			getAgentProfileName: () => "builder",
 			getXdevToolEntries: () => [],

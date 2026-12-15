@@ -17,12 +17,12 @@ describe("/remove-dir dispatch (ACP)", () => {
 			await Bun.write(path.join(extra, ".keep"), "");
 			const sessionManager = SessionManager.inMemory(tempDir.path());
 			await sessionManager.addWorkspaceDirectory(extra);
-			const refreshBaseSystemPrompt = vi.fn(async () => {});
+			const proposeHeadRefresh = vi.fn(async () => {});
 			const output = vi.fn();
 			const runtime = {
 				session: {
 					isStreaming: false,
-					refreshBaseSystemPrompt,
+					proposeHeadRefresh,
 				},
 				sessionManager,
 				cwd: tempDir.path(),
@@ -32,7 +32,7 @@ describe("/remove-dir dispatch (ACP)", () => {
 
 			expect(result).toEqual({ consumed: true });
 			expect(sessionManager.getAdditionalDirectories()).toEqual([]);
-			expect(refreshBaseSystemPrompt).toHaveBeenCalledTimes(1);
+			expect(proposeHeadRefresh).toHaveBeenCalledTimes(1);
 			const confirmation = String(output.mock.calls[0]?.[0] ?? "");
 			expect(confirmation).toContain(`Removed ${extra}.`);
 			expect(confirmation).toContain(`${tempDir.path()} (working directory)`);

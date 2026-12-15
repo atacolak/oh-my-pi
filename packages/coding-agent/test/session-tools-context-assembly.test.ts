@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -49,25 +49,12 @@ interface HarnessOptions {
 }
 
 function createHarness(options: HarnessOptions = {}) {
-	const agent = {
-		state: {
-			systemPrompt: [...BASE_BLOCKS],
-			tools: [] as AgentTool[],
-			messages: [] as unknown[],
-		},
-		setSystemPrompt(prompt: string[]) {
-			agent.state.systemPrompt = prompt;
-		},
-		setTools(tools: AgentTool[]) {
-			agent.state.tools = tools;
-		},
-		abort() {},
-	};
+	const agent = new Agent({ initialState: { model: MODEL, systemPrompt: [...BASE_BLOCKS], tools: [] } });
 	const sessionManager = SessionManager.inMemory();
 	const receipts: ContextAssemblyReceipt[] = [];
 	const tools = new SessionTools(
 		{
-			agent: agent as never,
+			agent,
 			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: {} as never,
@@ -79,13 +66,15 @@ function createHarness(options: HarnessOptions = {}) {
 			isDisposed: () => false,
 			isStreaming: () => false,
 			steeringArrivalSignal: () => new AbortController().signal,
-			steeringArrivalSeq: () => 0,
-			steeringArrivalAdmitted: () => undefined,
-			steeringArrivalRelease: () => {},
+			steeringArrivalPromote: () => false,
 			queuedMessageCount: () => 0,
 			planModeEnabled: () => false,
 			model: () => MODEL,
 			memoryBackendSession: () => undefined as never,
+			forcedSeq: () => 0,
+			headFoldAllowed: () => true,
+			onHeadFolded: () => {},
+			persistedHead: () => undefined,
 			clearInheritedProviderPromptCacheKey: () => {},
 			emitNotice: () => {},
 			notifyCommandMetadataChanged: () => {},
@@ -129,7 +118,7 @@ describe("SessionTools context assembly receipt", () => {
 	it("captures the accepted base rebuild and publishes it once", async () => {
 		const harness = createHarness({ composition: composition() });
 
-		await harness.tools.refreshBaseSystemPrompt();
+		await harness.tools.proposeHeadRefresh();
 
 		const receipt = harness.tools.contextAssemblyReceipt;
 		expect(receipt).not.toBeNull();
@@ -150,14 +139,14 @@ describe("SessionTools context assembly receipt", () => {
 		const harness = createHarness({ composition: composition() });
 		const before = harness.receipts.length;
 
-		await harness.tools.refreshBaseSystemPrompt(() => false);
+		await harness.tools.proposeHeadRefresh(() => false);
 
 		expect(harness.receipts).toHaveLength(before);
 	});
 
 	it("goes null when the effective prompt changes outside SessionTools", async () => {
 		const harness = createHarness({ composition: composition() });
-		await harness.tools.refreshBaseSystemPrompt();
+		await harness.tools.proposeHeadRefresh();
 		expect(harness.tools.contextAssemblyReceipt).not.toBeNull();
 
 		harness.agent.setSystemPrompt(["EXTERNALLY REPLACED"]);
@@ -168,7 +157,7 @@ describe("SessionTools context assembly receipt", () => {
 
 	it("reports a per-turn override as the effective prompt over the same base", async () => {
 		const harness = createHarness({ composition: composition() });
-		await harness.tools.refreshBaseSystemPrompt();
+		await harness.tools.proposeHeadRefresh();
 
 		harness.tools.setTurnSystemPromptOverride(["OVERRIDE-BLOCK"], [...BASE_BLOCKS]);
 
@@ -190,7 +179,7 @@ describe("SessionTools context assembly receipt", () => {
 		const harness = createHarness({ composition: composition() });
 		harness.tools.setTurnSystemPromptOverride(["active override"], [...BASE_BLOCKS]);
 		const override = harness.tools.contextAssemblyReceipt;
-		await harness.tools.refreshBaseSystemPrompt();
+		await harness.tools.proposeHeadRefresh();
 		expect(harness.tools.contextAssemblyReceipt?.assemblyId).toBe(override!.assemblyId);
 		expect(harness.receipts.at(-1)?.assemblyId).toBe(override!.assemblyId);
 	});
@@ -208,7 +197,7 @@ describe("SessionTools context assembly receipt", () => {
 				model: "mock",
 			}),
 		});
-		await harness.tools.refreshBaseSystemPrompt();
+		await harness.tools.proposeHeadRefresh();
 		expect(harness.tools.contextAssemblyReceipt).not.toBeNull();
 
 		sessionId = "session-b";
@@ -218,7 +207,7 @@ describe("SessionTools context assembly receipt", () => {
 
 	it("goes null when the accepted tool surface changes", async () => {
 		const harness = createHarness({ composition: composition() });
-		await harness.tools.refreshBaseSystemPrompt();
+		await harness.tools.proposeHeadRefresh();
 		expect(harness.tools.contextAssemblyReceipt).not.toBeNull();
 
 		harness.agent.state.tools.push({ name: "late" } as AgentTool);
@@ -228,7 +217,7 @@ describe("SessionTools context assembly receipt", () => {
 
 	it("drops the per-turn receipt when the override clears", async () => {
 		const harness = createHarness({ composition: composition() });
-		await harness.tools.refreshBaseSystemPrompt();
+		await harness.tools.proposeHeadRefresh();
 		harness.tools.setTurnSystemPromptOverride(["OVERRIDE-BLOCK"], [...BASE_BLOCKS]);
 		const overrideReceipt = harness.tools.contextAssemblyReceipt;
 		expect(overrideReceipt?.effective.overridden).toBe(true);
@@ -245,7 +234,7 @@ describe("SessionTools context assembly receipt", () => {
 
 	it("keeps one receipt for an unchanged override re-applied every turn", async () => {
 		const harness = createHarness({ composition: composition() });
-		await harness.tools.refreshBaseSystemPrompt();
+		await harness.tools.proposeHeadRefresh();
 
 		harness.tools.setTurnSystemPromptOverride(["OVERRIDE-BLOCK"], [...BASE_BLOCKS]);
 		harness.tools.setTurnSystemPromptOverride(["OVERRIDE-BLOCK"], [...BASE_BLOCKS]);
@@ -255,7 +244,7 @@ describe("SessionTools context assembly receipt", () => {
 
 	it("keeps a rebuild without composition but reports attribution unavailable", async () => {
 		const harness = createHarness();
-		await harness.tools.refreshBaseSystemPrompt();
+		await harness.tools.proposeHeadRefresh();
 
 		const receipt = harness.tools.contextAssemblyReceipt;
 		expect(receipt?.base.attribution).toBe("unavailable");
@@ -277,7 +266,7 @@ describe("SessionTools context assembly receipt", () => {
 			}),
 		});
 
-		await harness.tools.refreshBaseSystemPrompt();
+		await harness.tools.proposeHeadRefresh();
 
 		const receipt = harness.tools.contextAssemblyReceipt;
 		expect(receipt?.sessionId).toBe("host-session");

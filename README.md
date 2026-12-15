@@ -1,6 +1,8 @@
-# OMP runtime · 19.6.1
+# OMP runtime · 19.7.0
 
-One maintainer carries the installed fork forward from [upstream 19.6.1](https://github.com/can1357/oh-my-pi/tree/5ab17fa19e9128932c8cf8a923704e82870fd913). The first parent records the previous daily runtime. Use `git log --first-parent -- README.md` for changes in intent. The older capability branches retain their own history. Add new behavior, its tests and a short entry here together.
+One maintainer carries the installed fork forward from [upstream 19.7.0](https://github.com/can1357/oh-my-pi/tree/3f8bb10314a384db288cd724e52bcb93b590217c). The first parent records the previous daily runtime. Use `git log --first-parent -- README.md` for changes in intent. The older capability branches retain their own history. Add new behavior, its tests and a short entry here together.
+
+In 19.7.0, routine prompt and tool changes can wait while the model's prompt cache is warm; `/refresh` applies them now. An operator-confirmed change to one actor's tools must still reach its next model request, without widening a restricted profile. See the [cache tests](packages/coding-agent/test/warm-cache-tool-roster.test.ts) and [actor tool tests](packages/coding-agent/test/actor-tool-override.test.ts).
 
 ## What to preserve
 

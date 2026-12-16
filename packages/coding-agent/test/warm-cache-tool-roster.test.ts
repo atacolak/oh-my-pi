@@ -74,6 +74,8 @@ interface SessionOptions {
 	model?: Model;
 	/** The live `read` tool's schema (a tool reshaped since an earlier run). */
 	readParameters?: AgentTool["parameters"];
+	/** Opt into persisting the committed head so a resumed session can replay it. */
+	persistCommittedHead?: boolean;
 }
 
 const FIRST_MODEL = createModel();
@@ -138,7 +140,10 @@ function newSession(options: SessionOptions = {}): TestSession {
 	const session = new AgentSession({
 		agent,
 		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
-		settings: Settings.isolated({ "compaction.enabled": false }),
+		settings: Settings.isolated({
+			"compaction.enabled": false,
+			...(options.persistCommittedHead ? { "session.persistCommittedHead": true } : {}),
+		}),
 		agentKind: options.agentKind,
 		modelRegistry: {
 			getApiKey: async () => "test-key",
@@ -266,7 +271,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 			systemPrompt: string[];
 		}> {
 			const sessionManager = SessionManager.inMemory();
-			const live = fixture({ sessionManager });
+			const live = fixture({ sessionManager, persistCommittedHead: true });
 			await roster(live, toolNames);
 			await live.session.prompt("first");
 			const reply = sessionManager
@@ -277,7 +282,11 @@ describe("tool roster changes against a warm prompt cache", () => {
 		}
 
 		async function resume(sessionManager: SessionManager, options: SessionOptions = {}) {
-			const harness = fixture({ ...options, sessionManager: sessionManager.cloneCurrentSession() });
+			const harness = fixture({
+				persistCommittedHead: true,
+				...options,
+				sessionManager: sessionManager.cloneCurrentSession(),
+			});
 			await roster(harness, READ);
 			return harness;
 		}
@@ -376,7 +385,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 		it("keeps the transcript's head when a late tool was held out mid-conversation", async () => {
 			const sessionManager = SessionManager.inMemory();
-			const live = fixture({ sessionManager });
+			const live = fixture({ sessionManager, persistCommittedHead: true });
 			await roster(live, READ);
 			await live.session.prompt("first");
 			await roster(live);
@@ -888,13 +897,17 @@ describe("tool roster changes against a warm prompt cache", () => {
 	describe("after a resume, switching models", () => {
 		it("reuses the persisted head of a model whose cache is still warm", async () => {
 			const sessionManager = SessionManager.inMemory();
-			const live = fixture({ sessionManager });
+			const live = fixture({ sessionManager, persistCommittedHead: true });
 			await roster(live, READ);
 			await live.session.prompt("on the first model");
 			live.session.agent.setModel(SECOND_MODEL);
 			await live.session.prompt("on the second model");
 
-			const resumed = fixture({ sessionManager: sessionManager.cloneCurrentSession(), model: SECOND_MODEL });
+			const resumed = fixture({
+				sessionManager: sessionManager.cloneCurrentSession(),
+				model: SECOND_MODEL,
+				persistCommittedHead: true,
+			});
 			await roster(resumed, READ);
 			resumed.changePromptInputs();
 			resumed.session.agent.setModel(FIRST_MODEL);
@@ -906,13 +919,14 @@ describe("tool roster changes against a warm prompt cache", () => {
 
 		it("tells the model about a declared tool reshaped since the transcript's run", async () => {
 			const sessionManager = SessionManager.inMemory();
-			const live = fixture({ sessionManager });
+			const live = fixture({ sessionManager, persistCommittedHead: true });
 			await roster(live, READ);
 			await live.session.prompt("first");
 
 			const resumed = fixture({
 				sessionManager: sessionManager.cloneCurrentSession(),
 				readParameters: type({ path: "string" }),
+				persistCommittedHead: true,
 			});
 			await roster(resumed, READ);
 			await resumed.session.prompt("second");

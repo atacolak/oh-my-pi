@@ -739,6 +739,7 @@ import {
 	cfgCodexResets,
 	cfgDefaultThinkingLevel,
 	cfgExternalThinking,
+	cfgOperatorSessionPersistCommittedHead,
 	cfgPowerSleepPrevention,
 	cfgPrewalkAutoTarget,
 	cfgPrewalkEnabled,
@@ -7989,7 +7990,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** The newest head persisted on this branch for `model`, kept so a resumed transcript keeps its bytes. */
 	#persistedHeadFor(model: Model | undefined): PersistedHead | undefined {
-		if (!model) return undefined;
+		if (!model || !cfgOperatorSessionPersistCommittedHead.get(this.settings)) return undefined;
 		const key = wireModelKey(model);
 		const branch = this.sessionManager.getBranchView();
 		const memo = this.#persistedHeadMemo;
@@ -8139,6 +8140,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!fold) return;
 		this.#inFlightFold = undefined;
 		if (this.#unpersistedHead === fold) this.#unpersistedHead = undefined;
+		if (!cfgOperatorSessionPersistCommittedHead.get(this.settings)) return;
 		const data: PersistedHeadData = {
 			version: VERSION,
 			modelKey: fold.modelKey,

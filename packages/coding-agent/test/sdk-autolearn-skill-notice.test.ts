@@ -73,12 +73,20 @@ describe("auto-learn skill notice", () => {
 		setAgentDir(originalAgentDir);
 	});
 
-	const startSession = (sessionManager = SessionManager.inMemory(cwd), toolNames?: string[]) =>
+	const startSession = (
+		sessionManager = SessionManager.inMemory(cwd),
+		toolNames?: string[],
+		settingsOverrides: Record<string, unknown> = {},
+	) =>
 		kit.start({
 			cwd,
 			agentDir: getAgentDir(),
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "autolearn.enabled": true }),
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"autolearn.enabled": true,
+				...settingsOverrides,
+			}),
 			model: getBundledModel("venice", "deepseek-v4-1-flash"),
 			skills: undefined,
 			...(toolNames ? { toolNames } : {}),
@@ -176,12 +184,17 @@ describe("auto-learn skill notice", () => {
 	});
 
 	it("does not announce the skill again after a resume", async () => {
+		const persistHead = { "session.persistCommittedHead": true };
 		const sessionManager = SessionManager.create(cwd, kit.dir.join("sessions"));
-		const session = await startSession(sessionManager);
+		const session = await startSession(sessionManager, undefined, persistHead);
 		await learnBetweenTurns(session);
 		await session.dispose();
 
-		const resumed = await startSession(await SessionManager.open(sessionManager.getSessionFile()!));
+		const resumed = await startSession(
+			await SessionManager.open(sessionManager.getSessionFile()!),
+			undefined,
+			persistHead,
+		);
 		await resumed.sendUserMessage("third");
 
 		const [first, , third] = turns() as [string, string, string];

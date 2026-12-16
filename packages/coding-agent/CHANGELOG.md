@@ -10,6 +10,7 @@
 
 ### Added
 
+- Set `session.persistCommittedHead` to save full prompt and tool snapshots in the local journal for cache reuse. By default, resume rebuilds them from current inputs and leaves older records untouched.
 - Named profiles can grant `manage_skill` for workspace-local procedures and enable bounded episode review with `skills.review`.
 - Tool, MCP and skill maps accept `essential`. Older profiles remain readable. Custom prompts include a separate catalog for commands the model can invoke.
 - agent profiles narrow their skill catalog with `skills`: the list form is an allowlist of exact names or glob patterns, and the map form is `{ essential, discoverable }`, where `essential` autoloads and an empty `discoverable` closes the catalog while omitting it keeps legacy discovery; `autoloadSkills` load regardless and stay readable through `skill://`.

@@ -49,6 +49,8 @@ interface TestSession {
 interface SessionOptions {
 	sessionManager?: SessionManager;
 	forkPromptCacheKey?: string;
+	/** Opt into persisting the committed head so a resumed session can replay it. */
+	persistCommittedHead?: boolean;
 }
 
 const MODEL = createModel();
@@ -96,7 +98,10 @@ function newSession(options: SessionOptions = {}): TestSession {
 	const session = new AgentSession({
 		agent,
 		sessionManager: options.sessionManager ?? SessionManager.inMemory(),
-		settings: Settings.isolated({ "compaction.enabled": false }),
+		settings: Settings.isolated({
+			"compaction.enabled": false,
+			...(options.persistCommittedHead ? { "session.persistCommittedHead": true } : {}),
+		}),
 		modelRegistry: {
 			getApiKey: async () => "test-key",
 			find: (provider: string, id: string) => (provider === MODEL.provider && id === MODEL.id ? MODEL : undefined),
@@ -142,7 +147,7 @@ describe("prefix-bound tool roster resume ownership", () => {
 		systemPrompt: string[];
 	}> {
 		const sessionManager = SessionManager.inMemory();
-		const live = fixture({ sessionManager });
+		const live = fixture({ sessionManager, persistCommittedHead: true });
 		await live.session.setActiveToolPresentation(toolNames, []);
 		await live.session.prompt("first");
 		return { sessionManager, systemPrompt: live.systemPrompts[0]! };
@@ -156,6 +161,7 @@ describe("prefix-bound tool roster resume ownership", () => {
 			const resumed = fixture({
 				sessionManager: transcript.sessionManager.cloneCurrentSession(),
 				forkPromptCacheKey,
+				persistCommittedHead: true,
 			});
 
 			expect(resumed.session.sessionManager).not.toBe(transcript.sessionManager);
@@ -173,7 +179,7 @@ describe("prefix-bound tool roster resume ownership", () => {
 
 	it.each(["gate", "credentials"] as const)("does not restore a head whose dispatch stopped at %s", async cause => {
 		const manager = SessionManager.inMemory();
-		const live = fixture({ sessionManager: manager });
+		const live = fixture({ sessionManager: manager, persistCommittedHead: true });
 		await live.session.setActiveToolPresentation(["read"], []);
 		await live.session.prompt("first");
 		await live.session.setActiveToolPresentation(BOTH, []);
@@ -186,7 +192,7 @@ describe("prefix-bound tool roster resume ownership", () => {
 		await live.session.prompt("not dispatched").catch(() => undefined);
 		expect(live.wireTools).toEqual([["read"]]);
 
-		const resumed = fixture({ sessionManager: manager.cloneCurrentSession() });
+		const resumed = fixture({ sessionManager: manager.cloneCurrentSession(), persistCommittedHead: true });
 		await resumed.session.setActiveToolPresentation(BOTH, []);
 		await resumed.session.prompt("third");
 		expect(resumed.systemPrompts[0]).toEqual(live.systemPrompts[0]);
@@ -198,8 +204,14 @@ describe("prefix-bound tool roster resume ownership", () => {
 
 	it("keeps two resumed clones of one transcript independent", async () => {
 		const transcript = await liveTranscript();
-		const first = fixture({ sessionManager: transcript.sessionManager.cloneCurrentSession() });
-		const second = fixture({ sessionManager: transcript.sessionManager.cloneCurrentSession() });
+		const first = fixture({
+			sessionManager: transcript.sessionManager.cloneCurrentSession(),
+			persistCommittedHead: true,
+		});
+		const second = fixture({
+			sessionManager: transcript.sessionManager.cloneCurrentSession(),
+			persistCommittedHead: true,
+		});
 
 		await first.session.prompt("second-a");
 		await second.session.prompt("second-b");

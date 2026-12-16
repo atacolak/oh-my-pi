@@ -454,6 +454,12 @@ auth:
 
 Edits apply to a running session at once: stored credentials come back on the next lookup and a newly unpaused provider's model list refreshes, as after a login. With an auth broker, set it on the broker host too (`omp auth-broker serve` reads it at startup): the broker drops a paused provider's credentials before clients see them.
 
+## Session prompt snapshots
+
+Run `omp config set session.persistCommittedHead true` to keep a full copy of each changed base system prompt and its tool definitions in the local [session journal](./session.md). This can preserve a model's prompt cache across restarts, but the prompt may contain private instructions or injected memory. Only operator settings count; project configuration alone cannot opt you in.
+
+The default is `false`. To stop recording and resume from current inputs again, run `omp config set session.persistCommittedHead false`. This does not erase snapshots already on disk.
+
 ## Resume picker scope
 
 By default, `omp --resume` and `/resume` include sessions from other worktrees of

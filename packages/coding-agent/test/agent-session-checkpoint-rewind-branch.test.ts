@@ -163,6 +163,7 @@ async function createHarness(
 			"todo.enabled": false,
 			"todo.eager": "default",
 			"todo.reminders": false,
+			"session.persistCommittedHead": true,
 		});
 		settings.setModelRole("default", `${mock.provider}/${mock.id}`);
 		let extensionRunner: ExtensionRunner | undefined;

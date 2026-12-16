@@ -3,7 +3,9 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { COMMITTED_HEAD_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { persistedHeadOf } from "@oh-my-pi/pi-coding-agent/session/session-tools";
 import { readSessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -83,42 +85,70 @@ for (const row of [
 	}, 20_000);
 }
 
-it("sends the current restricted profile instead of replaying a wider warm-cache declaration on resume", async () => {
-	await using kit = new LeanSessionKit("resume-wire-", { keys: ["venice"] });
-	const bodies = captureFetchBodies(undefined, { cachedTokens: 990 });
-	const profile = {
-		agentName: "desk",
-		restrictToolNames: true,
-		model: getBundledModel("venice", "deepseek-v4-1-flash"),
-	};
-	const manager = SessionManager.create(kit.dir.path(), kit.dir.join("sessions"));
-	const first = await kit.start({
-		...profile,
-		sessionManager: manager,
-		toolNames: ["read", "glob"],
-		customSystemPrompt: "Original desk instructions",
-	});
-	await first.sendUserMessage("First turn");
-	await manager.ensureOnDisk();
-	await manager.flush();
-	const file = manager.getSessionFile();
-	if (!file) throw new Error("Missing saved profile journal");
-	await first.dispose();
+for (const row of [
+	{
+		label: "named restricted profile",
+		profile: { agentName: "desk", restrictToolNames: true },
+		exact: true,
+	},
+	{ label: "restricted profile", profile: { restrictToolNames: true }, exact: true },
+	{ label: "named profile", profile: { agentName: "desk" }, exact: false },
+	{ label: "root-agent profile", profile: { rootAgentName: "desk" }, exact: false },
+] as const) {
+	it(`sends the current ${row.label} instead of replaying a wider warm-cache declaration on resume`, async () => {
+		await using kit = new LeanSessionKit("resume-wire-", { keys: ["venice"] });
+		const bodies = captureFetchBodies(undefined, { cachedTokens: 990 });
+		const profile = {
+			...row.profile,
+			model: getBundledModel("venice", "deepseek-v4-1-flash"),
+		};
+		const manager = SessionManager.create(kit.dir.path(), kit.dir.join("sessions"));
+		const first = await kit.start({
+			...profile,
+			settings: Settings.isolated({ "compaction.enabled": false, "session.persistCommittedHead": true }),
+			sessionManager: manager,
+			toolNames: ["read", "glob"],
+			customSystemPrompt: "Original desk instructions",
+		});
+		await first.sendUserMessage("First turn");
+		const savedHeads = manager.getEntries().flatMap(entry => {
+			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) return [];
+			const head = persistedHeadOf(entry.data);
+			return head ? [head] : [];
+		});
+		expect(savedHeads.length).toBeGreaterThan(0);
+		expect(savedHeads.at(-1)?.systemPrompt.join("\n")).toContain("Original desk instructions");
+		expect(savedHeads.at(-1)?.wire?.tools?.map(tool => tool.name)).toEqual(expect.arrayContaining(["glob", "read"]));
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Missing saved profile journal");
+		await first.dispose();
 
-	const resumed = await kit.start({
-		...profile,
-		sessionManager: await SessionManager.open(file),
-		toolNames: ["read"],
-		customSystemPrompt: "Revised desk instructions",
-	});
-	await resumed.sendUserMessage("Second turn");
-	const requests: { messages: { role: string; content: unknown }[]; tools: { function: { name: string } }[] }[] =
-		bodies.filter(body => body.includes('"messages"')).map(body => JSON.parse(body));
-	expect(requests.map(request => request.tools.map(t => t.function.name).sort())).toEqual([
-		["glob", "read"],
-		["read"],
-	]);
-	const system = JSON.stringify(requests[1]!.messages.filter(m => m.role === "system"));
-	expect(system).toContain("Revised desk instructions");
-	expect(system).not.toContain("Original desk instructions");
-});
+		const resumed = await kit.start({
+			...profile,
+			settings: Settings.isolated({ "compaction.enabled": false, "session.persistCommittedHead": true }),
+			sessionManager: await SessionManager.open(file),
+			toolNames: ["read"],
+			customSystemPrompt: "Revised desk instructions",
+		});
+		await resumed.sendUserMessage("Second turn");
+		const requests: { messages: { role: string; content: unknown }[]; tools: { function: { name: string } }[] }[] =
+			bodies.filter(body => body.includes('"messages"')).map(body => JSON.parse(body));
+		expect(requests).toHaveLength(2);
+		if (row.exact) {
+			expect(requests.map(request => request.tools.map(t => t.function.name).sort())).toEqual([
+				["glob", "read"],
+				["read"],
+			]);
+		} else {
+			expect(requests[0]!.tools.map(t => t.function.name)).toEqual(expect.arrayContaining(["glob", "read"]));
+			const resumedTools = requests[1]!.tools.map(t => t.function.name);
+			expect(resumedTools).toContain("read");
+			expect(resumedTools).not.toContain("glob");
+		}
+		const system = JSON.stringify(requests[1]!.messages.filter(m => m.role === "system"));
+		expect(system).toContain("Revised desk instructions");
+		expect(system).not.toContain("Original desk instructions");
+	}, 20_000);
+}

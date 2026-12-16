@@ -48,13 +48,13 @@ describe("AgentSession prompt-cache status", () => {
 	/** Holds a sent warm refresh's response back. */
 	let responseGate: Promise<void> | undefined;
 
-	function createSession(sessionModel: Model): void {
+	function createSession(sessionModel: Model, overrides: Record<string, unknown> = {}): void {
 		warmer?.cancel();
 		model = sessionModel;
 		refreshUsage = usage({ cacheRead: 100_000 });
 		refreshStopReason = "stop";
 		refreshGate = responseGate = undefined;
-		settings = Settings.isolated();
+		settings = Settings.isolated(overrides);
 		warmer = new CacheWarmer({
 			getMode: () => cfgProvidersCacheWarming.get(settings),
 			getPromptTokens: () => 100_000,
@@ -359,6 +359,7 @@ describe("AgentSession prompt-cache status", () => {
 		});
 
 		it("judges the system prompt by the head persisted before the cached reply, unless the entry lapsed", () => {
+			createSession(sonnet(), { "session.persistCommittedHead": true });
 			const persistHead = (systemPrompt: string[]) =>
 				session.sessionManager.appendCustomEntry(COMMITTED_HEAD_CUSTOM_TYPE, {
 					modelKey: wireModelKey(model),

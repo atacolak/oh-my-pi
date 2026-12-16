@@ -1,7 +1,15 @@
 import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CACHE_RETENTION_SETTING_VALUES } from "../config/cache-retention";
-import { combine, effect, register, type ScopeLike, type Setting, type SettingValueOf } from "../config/registry";
+import {
+	combine,
+	effect,
+	operatorValue,
+	register,
+	type ScopeLike,
+	type Setting,
+	type SettingValueOf,
+} from "../config/registry";
 import {
 	buildServiceTierByFamily,
 	SERVICE_TIER_ANTHROPIC_OPTIONS,
@@ -59,6 +67,20 @@ export const cfgSessionWorktreeScope = register({
 		],
 	},
 });
+
+/**
+ * Whether full committed request heads (system prompt and tool specs) are written to and restored
+ * from the session journal. Read through {@link cfgOperatorSessionPersistCommittedHead}: a project
+ * config cannot opt a session into keeping full prompt text in its journal.
+ */
+export const cfgSessionPersistCommittedHead = register({
+	id: "session.persistCommittedHead",
+	type: "boolean",
+	default: false,
+});
+
+/** `session.persistCommittedHead` from operator layers only; the value the process applies. */
+export const cfgOperatorSessionPersistCommittedHead = operatorValue(cfgSessionPersistCommittedHead);
 
 // Power assertions: macOS IOKit, Linux login1/ScreenSaver, Windows execution state.
 export const cfgPowerSleepPrevention = register({

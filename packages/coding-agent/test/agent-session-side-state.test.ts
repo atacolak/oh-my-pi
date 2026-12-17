@@ -5,6 +5,7 @@ import type { FetchImpl, Message, Model, ProviderInputTransformation, ProviderSe
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { renderComposerPredictionPrompt } from "@oh-my-pi/pi-coding-agent/session/composer-prediction";
 import { logger } from "@oh-my-pi/pi-utils";
 import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -84,7 +85,7 @@ it.each([
 		});
 		await session.agent.prompt("What is the first step?");
 		await session.agent.prompt("What is next?");
-		const promptText = "Predict the user's next message.";
+		const promptText = renderComposerPredictionPrompt();
 		await session.runEphemeralTurn({ promptText, minimizeEffort: true });
 		await session.agent.prompt("What is the last step?");
 

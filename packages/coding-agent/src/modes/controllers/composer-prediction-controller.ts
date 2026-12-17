@@ -53,6 +53,7 @@ interface PredictionSource {
 interface Prediction {
 	/** Alternatives, most likely first; one unless `composer.predictionAlternatives` is on. */
 	choices: readonly string[];
+	alternatives: boolean;
 	source: PredictionSource;
 	/** `performance.now()` when the composer first displayed the prediction; unset while never displayed. */
 	shownAt: number | undefined;
@@ -90,10 +91,11 @@ export class ComposerPredictionController {
 		this.#meterProvider = options.meterProvider;
 	}
 
-	/** The prediction's alternatives for the conversation as it stands now, most likely first, if one is ready. */
+	/** Choices available to the editor: retain a single prediction behind any nonempty draft. */
 	get choices(): readonly string[] | undefined {
 		const prediction = this.#prediction();
 		if (!prediction || !this.#isCurrent(prediction.source)) return undefined;
+		if (!prediction.alternatives && this.#ctx.composer.text() !== "") return undefined;
 		return prediction.choices;
 	}
 
@@ -102,7 +104,7 @@ export class ComposerPredictionController {
 		this.cancel();
 		if (!cfgComposerPredictions.get(this.#ctx.settings) || this.#ctx.focusedAgentId !== undefined) return;
 		const session = this.#ctx.viewSession;
-		if (session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		if (session.isStreaming || session.isCompacting) return;
 		const branch = session.sessionManager.getBranch();
 		for (let index = branch.length - 1; index >= 0; index--) {
 			const entry = branch[index]!;
@@ -149,6 +151,7 @@ export class ComposerPredictionController {
 				};
 				this.#prediction.set({
 					choices,
+					alternatives,
 					source: {
 						session,
 						lastMessage: predictionAnchor(session),
@@ -172,11 +175,8 @@ export class ComposerPredictionController {
 		// A focused subagent's "user" is the parent agent, not the person at the composer.
 		if (this.#ctx.focusedAgentId !== undefined) return;
 		const session = this.#ctx.viewSession;
-		// Any draft, even whitespace, keeps the ghost hidden (it shows only over a prefix of the
-		// prediction), and a compaction would rewrite the history the prediction reads: skip the
-		// billed request either way.
 		const model = session.model;
-		if (!model || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		if (!model || session.isStreaming || session.isCompacting) return;
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {
@@ -282,10 +282,11 @@ export class ComposerPredictionController {
 					outputTokens: assistantMessage.usage.output,
 				});
 			}
-			outcome = this.#offer(source, abort, choices);
+			outcome = this.#offer(source, abort, choices, alternatives);
 			if (outcome === "offered") {
 				offered = choices?.length;
-				offeredReply = replyText;
+				// Persist the single normalized message, not soft line breaks that restore could mistake for alternatives.
+				offeredReply = alternatives ? replyText : choices?.[0];
 			}
 		} catch (error) {
 			outcome = abort.signal.aborted ? "cancelled" : deadline.aborted ? "timeout" : "error";
@@ -298,12 +299,24 @@ export class ComposerPredictionController {
 	}
 
 	/** Offer settled alternatives as the composer prediction when it is still wanted; returns how it settled. */
-	#offer(source: PredictionSource, abort: AbortController, choices: string[] | undefined): PredictionOutcome {
+	#offer(
+		source: PredictionSource,
+		abort: AbortController,
+		choices: string[] | undefined,
+		alternatives: boolean,
+	): PredictionOutcome {
 		if (this.#abort !== abort) return "cancelled";
 		if (!this.#isCurrent(source)) return "stale";
 		if (!choices) return "skipped";
 		// Counted as shown by the composer's first frame that paints it (`shown()`), not here.
-		this.#prediction.set({ choices, source, shownAt: undefined, acceptDelayMs: undefined, rank: undefined });
+		this.#prediction.set({
+			choices,
+			alternatives,
+			source,
+			shownAt: undefined,
+			acceptDelayMs: undefined,
+			rank: undefined,
+		});
 		return "offered";
 	}
 

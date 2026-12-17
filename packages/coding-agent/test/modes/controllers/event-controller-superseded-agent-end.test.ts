@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
@@ -38,6 +39,29 @@ function createContext(options: { viewSessionIsMain?: boolean } = {}) {
 const DONE_END = agentEnd([assistantMessage([{ type: "text", text: "result" }])]);
 
 describe("EventController agent_end teardown", () => {
+	it("requests one prediction on completed main turns even when the editor holds a draft", async () => {
+		const runEphemeralTurn = vi.fn(async () => ({
+			replyText: "what changed?",
+			assistantMessage: assistantMessage(),
+		}));
+		const ctx = createInteractiveModeContext({
+			session: {
+				model: getBundledModel("openai-codex", "gpt-6.3-astra"),
+				ephemeralMaxTokensPreservesRequest: () => false,
+				runEphemeralTurn,
+			},
+		});
+		const controller = new EventController(ctx);
+		ctx.composer.setText("working on my reply");
+		for (const completed of [1, 2]) {
+			await controller.handleEvent(AGENT_START);
+			expect(runEphemeralTurn).toHaveBeenCalledTimes(completed - 1);
+			await controller.handleEvent(DONE_END);
+			expect(runEphemeralTurn).toHaveBeenCalledTimes(completed);
+			expect(ctx.composer.text()).toBe("working on my reply");
+		}
+	});
+
 	it("takes the working row down on the live turn's own final agent_end", async () => {
 		const { ctx, controller } = createContext();
 		await controller.handleEvent(AGENT_START);

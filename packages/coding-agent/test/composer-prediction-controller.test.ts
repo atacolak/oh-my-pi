@@ -20,10 +20,14 @@ import {
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
+import { corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import { plainRows } from "@oh-my-pi/pi-tui/testing/cells";
+import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
 import { getHistoryDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { useTempAgentDir } from "./helpers/session-dirs-3";
+import { key } from "./ui/composer/harness";
 
 describe("parseComposerPrediction", () => {
 	it("normalizes a reply to the single line the composer shows", () => {
@@ -41,6 +45,25 @@ describe("parseComposerPrediction", () => {
 		expect(parseComposerPrediction("check $$SEC1$$")).toBeUndefined();
 		expect(parseComposerPrediction("compare $$IMG1$$ with $$IMG2$$")).toBeUndefined();
 		expect(parseComposerPrediction("echo $$APIKEY_ABCD1234:U$$")).toBeUndefined();
+	});
+});
+
+describe("composer prediction request prompt", () => {
+	it.each([undefined, true])("requests alternatives only with explicit opt-in (%s)", alternatives => {
+		const h = harness({ alternatives });
+		h.controller.request();
+		const prompt = h.turns[0]!.options.promptText;
+		expect(prompt).toMatch(/question or objection/i);
+		expect(prompt).toMatch(/never invent approval or consent/i);
+		expect(prompt).toMatch(/reply exactly NO_PREDICTION\b/);
+		expect(prompt).not.toMatch(/under 20 words/);
+		if (alternatives) expect(prompt).toMatch(/up to 4 different messages/);
+		else {
+			expect(prompt).toMatch(/one natural message/i);
+			expect(prompt).toMatch(/paragraph/i);
+			expect(prompt).not.toMatch(/one per line/);
+		}
+		h.controller.cancel();
 	});
 });
 
@@ -93,6 +116,8 @@ interface HarnessOptions {
 	predictionTimeoutMs?: number;
 	meterProvider?: MeterProvider;
 	sessionManager?: SessionManager;
+	/** Wire the composer's prediction callbacks like interactive mode, for real Tab and ghost rendering. */
+	attachPredictions?: boolean;
 }
 
 const MODEL = { id: "claude-sonnet-4-5", provider: "anthropic", api: "anthropic-messages" } as Model;
@@ -126,11 +151,12 @@ function harness(options: HarnessOptions = {}) {
 			return promise;
 		},
 	};
-	const editor = new Composer({ text: options.draft ?? "" });
+	const sent: string[] = [];
+	const editor = new Composer({ text: options.draft ?? "", onSubmit: text => sent.push(text) });
 	const ctx = {
 		settings: Settings.isolated({
 			"composer.predictions": options.enabled ?? true,
-			"composer.predictionAlternatives": options.alternatives ?? false,
+			...(options.alternatives === undefined ? {} : { "composer.predictionAlternatives": options.alternatives }),
 			...(options.predictionTimeoutMs === undefined
 				? {}
 				: { "composer.predictionTimeoutMs": options.predictionTimeoutMs }),
@@ -143,6 +169,13 @@ function harness(options: HarnessOptions = {}) {
 		deadlineMs: options.deadlineMs,
 		meterProvider: options.meterProvider,
 	});
+	if (options.attachPredictions) {
+		editor.setPredictions({
+			choices: () => controller.choices,
+			shown: () => controller.shown(),
+			accepted: rank => controller.accepted(rank),
+		});
+	}
 	// The composer's ghost reads `choices` reactively: count the changes it would repaint on.
 	let renders = -1;
 	createRoot(() =>
@@ -177,10 +210,13 @@ function harness(options: HarnessOptions = {}) {
 		turns,
 		messages,
 		firstLeafId,
+		sent,
 		reply,
 		fail,
 		/** The user replaces the composer draft. */
 		type: (text: string) => editor.setText(text),
+		/** The user presses Tab in the composer. */
+		tab: () => editor.handleDraftKey(key("\t")),
 		/** The composer painted the ghost (its first painted frame counts the prediction as shown). */
 		paint: () => controller.shown(),
 		/** The user inserted the alternative at `rank` (Tab or Right). */
@@ -228,17 +264,100 @@ describe("ComposerPredictionController", () => {
 		}
 	});
 
-	it("does not request while disabled, drafted, compacting, or viewing a subagent", () => {
+	it("does not request while disabled, compacting, streaming, or viewing a subagent", () => {
 		const blocked = [
 			harness({ enabled: false }),
-			harness({ draft: "my own message" }),
-			harness({ draft: "  " }),
 			harness({ compacting: true }),
+			harness({ streaming: true }),
 			harness({ focusedAgentId: "0-Explore" }),
 		];
 		for (const { controller } of blocked) controller.request();
 
-		expect(blocked.map(h => h.turns.length)).toEqual([0, 0, 0, 0, 0]);
+		expect(blocked.map(h => h.turns.length)).toEqual([0, 0, 0, 0]);
+	});
+
+	it("requests one prediction behind whitespace or a draft, preserves edits and the cursor, and becomes visible reactively when cleared", async () => {
+		for (const draft of ["half-written note", "  "]) {
+			const prediction = harness({ draft });
+			const cursor = Math.min(4, draft.length);
+			prediction.editor.setCursor(cursor);
+			prediction.controller.request();
+			expect(prediction.turns).toHaveLength(1);
+
+			await prediction.reply(0, "now run the tests");
+
+			expect(prediction.controller.choices).toBeUndefined();
+			expect(prediction.editor.text()).toBe(draft);
+			expect(prediction.editor.cursor()).toBe(cursor);
+			prediction.type("edited after the reply");
+			prediction.editor.setCursor(6);
+			expect(prediction.controller.choices).toBeUndefined();
+			expect(prediction.editor.text()).toBe("edited after the reply");
+			expect(prediction.editor.cursor()).toBe(6);
+			expect(prediction.turns).toHaveLength(1);
+
+			const rendersBeforeClear = prediction.renders();
+			prediction.type("");
+			expect(prediction.renders()).toBe(rendersBeforeClear + 1);
+			expect(prediction.controller.choices).toEqual(["now run the tests"]);
+		}
+	});
+
+	it("shows the draft-held prediction as ghost only when empty, inserts it with Tab without sending, and shows it again after re-clearing", async () => {
+		const prediction = harness({ draft: "half-written note", attachPredictions: true });
+		prediction.controller.request();
+		await prediction.reply(0, "now run the tests");
+
+		prediction.type("");
+		expect(prediction.controller.choices).toEqual(["now run the tests"]);
+		expect(
+			plainRows([...paintNode(corpusEnvironment("dark"), prediction.editor.node, 80).rows]).join("\n"),
+		).toContain("now run the tests");
+		expect(prediction.tab()).toBe(true);
+		expect(prediction.editor.text()).toBe("now run the tests");
+		expect(prediction.editor.cursor()).toBe("now run the tests".length);
+		expect(prediction.sent).toEqual([]);
+		expect(prediction.controller.choices).toBeUndefined();
+
+		prediction.type("now");
+		expect(prediction.controller.choices).toBeUndefined();
+		expect(
+			plainRows([...paintNode(corpusEnvironment("dark"), prediction.editor.node, 80).rows]).join("\n"),
+		).not.toContain("run the tests");
+
+		prediction.type("");
+		expect(prediction.controller.choices).toEqual(["now run the tests"]);
+		expect(prediction.tab()).toBe(true);
+		expect(prediction.editor.text()).toBe("now run the tests");
+		expect(prediction.sent).toEqual([]);
+		prediction.type("");
+		expect(prediction.controller.choices).toEqual(["now run the tests"]);
+	});
+
+	it("keeps the draft and offers nothing when the prediction abstains", async () => {
+		const prediction = harness({ draft: "keep typing" });
+		prediction.editor.setCursor(4);
+		prediction.controller.request();
+		expect(prediction.turns).toHaveLength(1);
+
+		await prediction.reply(0, "NO_PREDICTION");
+
+		expect(prediction.controller.choices).toBeUndefined();
+		expect(prediction.editor.text()).toBe("keep typing");
+		expect(prediction.editor.cursor()).toBe(4);
+		prediction.type("");
+		expect(prediction.controller.choices).toBeUndefined();
+		expect(prediction.turns).toHaveLength(1);
+	});
+
+	it("keeps opted-in alternatives available over a matching draft for prefix completion", async () => {
+		const alternatives = await offer(
+			{ alternatives: true, attachPredictions: true, draft: "run" },
+			"run the tests\nship it",
+		);
+		expect(alternatives.controller.choices).toEqual(["run the tests", "ship it"]);
+		expect(alternatives.tab()).toBe(true);
+		expect(alternatives.editor.text()).toBe("run the tests");
 	});
 
 	const REASONING_MODEL = { ...MODEL, reasoning: true } as Model;
@@ -623,15 +742,72 @@ describe("ComposerPredictionController resume", () => {
 		expect(resumed.turns).toEqual([]);
 	});
 
-	it.each([{ enabled: false }, { focusedAgentId: "worker" }, { streaming: true }, { draft: "my own unsent text" }])(
+	it.each([{ enabled: false }, { focusedAgentId: "worker" }, { streaming: true }])(
 		"leaves the composer alone on resume with %j",
 		options => {
 			const resumed = harness({ ...options, alternatives: true, sessionManager: savedPrediction() });
 			resumed.controller.restore();
 			expect(resumed.controller.choices).toBeUndefined();
-			expect(resumed.editor.text()).toBe(options.draft ?? "");
+			expect(resumed.editor.text()).toBe("");
 		},
 	);
+
+	it("restores a single prediction behind a draft without touching the draft or cursor and shows it when cleared", () => {
+		const resumed = harness({ sessionManager: savedPrediction("run the tests"), draft: "my own unsent text" });
+		resumed.editor.setCursor(5);
+		resumed.controller.restore();
+
+		expect(resumed.controller.choices).toBeUndefined();
+		expect(resumed.editor.text()).toBe("my own unsent text");
+		expect(resumed.editor.cursor()).toBe(5);
+		expect(resumed.turns).toEqual([]);
+		resumed.type("");
+		expect(resumed.controller.choices).toEqual(["run the tests"]);
+	});
+
+	it("keeps restored alternatives available over a draft for prefix completion without replacing the draft", () => {
+		const resumed = harness({
+			alternatives: true,
+			attachPredictions: true,
+			sessionManager: savedPrediction(),
+			draft: "run",
+		});
+		resumed.controller.restore();
+
+		expect(resumed.controller.choices).toEqual(ALTERNATIVES);
+		expect(resumed.editor.text()).toBe("run");
+		expect(resumed.turns).toEqual([]);
+		expect(resumed.tab()).toBe(true);
+		expect(resumed.editor.text()).toBe("run the tests");
+	});
+
+	it("round-trips a soft-wrapped single prediction through request, journal, and restore", async () => {
+		using dir = TempDir.createSync("pi-prediction-wrapped-");
+		const manager = SessionManager.create(dir.path(), dir.path());
+		manager.appendMessage(createAssistantMessage("The change is ready."));
+		const wrapped = "Why is the parser failing?\nCould you check the header parsing first?";
+		const normalized = "Why is the parser failing? Could you check the header parsing first?";
+		const original = harness({ sessionManager: manager });
+		original.controller.request();
+		await original.reply(0, wrapped);
+		expect(original.controller.choices).toEqual([normalized]);
+		expect(original.usageEntries().at(-1)?.completion).toEqual({ reply: normalized, offered: true });
+		original.controller.cancel();
+		const file = manager.getSessionFile()!;
+		await manager.close();
+
+		const reopened = await SessionManager.open(file);
+		try {
+			const resumed = harness({ sessionManager: reopened, draft: "half-written note" });
+			resumed.controller.restore();
+			expect(resumed.controller.choices).toBeUndefined();
+			resumed.type("");
+			expect(resumed.controller.choices).toEqual([normalized]);
+			expect(resumed.turns).toEqual([]);
+		} finally {
+			await reopened.close();
+		}
+	});
 });
 
 describe("ComposerPredictionController metrics", () => {

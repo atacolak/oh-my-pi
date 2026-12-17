@@ -6,6 +6,8 @@ In 19.7.0, routine prompt and tool changes can wait while the model's prompt cac
 
 By default, OMP resumes with the current system prompt and tool definitions. It does not write or replay full `committed-head` snapshots in the [session journal](docs/session.md). For cache reuse across restarts, [opt in](docs/settings.md#session-prompt-snapshots) with `omp config set session.persistCommittedHead true`. Turning it off leaves existing records intact. Restricted and named profiles still rebuild their declarations on resume. [Provider request test](packages/coding-agent/test/agent-session-resume-profile.test.ts).
 
+With composer predictions enabled, each eligible interactive main turn makes one extra model request, even if you are typing. By default it asks for one likely follow-up in your own style, or no suggestion. A suggestion waits behind your draft without moving the cursor. Clear the editor to see it; Tab inserts it without sending, and clearing it again brings it back until the conversation advances. To enable the upstream list and prefix matching, opt into `composer.predictionAlternatives`. [Composer tests](packages/coding-agent/test/composer-prediction-controller.test.ts).
+
 ## What to preserve
 
 Tests below are relative to `packages/coding-agent/test/` unless specified. For a release compare the installed delta, subsequent admitted changes and actual clients as well.

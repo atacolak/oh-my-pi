@@ -3986,10 +3986,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const composerPrediction = this.#eventController.composerPrediction;
 		if (
 			(any("composer.predictions") && !next["composer.predictions"]) ||
-			// Alternatives already offered would keep their list until the next turn.
-			(any("composer.predictionAlternatives") &&
-				!next["composer.predictionAlternatives"] &&
-				(composerPrediction.choices?.length ?? 0) > 1)
+			// Retire even a pending alternatives request or a list with just one matching choice.
+			(any("composer.predictionAlternatives") && !next["composer.predictionAlternatives"])
 		) {
 			composerPrediction.cancel();
 		}

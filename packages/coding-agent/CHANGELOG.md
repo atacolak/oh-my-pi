@@ -9,9 +9,11 @@
 ### Changed
 
 - `@oh-my-pi/pi-coding-agent/tiny/text` and `@oh-my-pi/pi-coding-agent/tools/html-form/data` no longer reach the `pi-utils` root through their imports, so RPC hosts can bundle them for Node without `bun:sqlite` or `bun:ffi`. `tiny/text` still calls `Bun.stripANSI`, so a Node bundle must replace it (for example, define it as `stripVTControlCharacters` from `node:util`) or its first title check throws `ReferenceError: Bun is not defined` ([#23299](https://github.com/can1357/oh-my-pi/pull/23299) by [@pasquale95](https://github.com/pasquale95))
+- RPC side questions (`btw`) follow the `btw.inject` setting when the command leaves `inject` out ([#23067](https://github.com/can1357/oh-my-pi/pull/23067) by [@pasquale95](https://github.com/pasquale95))
 
 ### Fixed
 
+- Edit headers (`@@:open`, `@@:find`, `@@:rep` …) that the model copies from a file, page or message into an edit are written as text instead of opening another file or starting another operation, with every model (reported by [@radkawar](https://github.com/radkawar)).
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
 - Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.
 - Read previews no longer pass a file's terminal escape sequences (clipboard writes, hyperlinks, cursor moves) to the terminal.

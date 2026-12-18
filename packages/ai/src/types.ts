@@ -1097,6 +1097,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	textVerbosity?: "low" | "medium" | "high";
 	/** Custom token budgets for thinking levels (token-based providers only) */
 	thinkingBudgets?: ThinkingBudgets;
+	/** Use the wire API's minimum output cap for a cache replay, including adaptive thinking. */
+	cacheReplay?: boolean;
 	/** Cursor exec handlers for local tool execution */
 	cursorExecHandlers?: CursorExecHandlers;
 	/**
@@ -1138,7 +1140,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	/**
 	 * Send the request through the provider's WebSocket delta tunnel, which uploads only what changed
 	 * since the session's previous request. Applies to providers whose catalog rule sets
-	 * `supports-delta-tunnel`; default off.
+	 * `supports-delta-tunnel` and to `transport: "pi-native"` providers (their gateway's
+	 * `/v1/tunnel`); default off.
 	 */
 	deltaTunnel?: boolean;
 	/**

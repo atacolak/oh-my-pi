@@ -400,13 +400,14 @@ fn compact_dependency_output(input: &str) -> String {
 }
 
 fn is_dependency_heading(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("dependencies")
-		|| lower.contains("packages")
-		|| lower.ends_with("package.json:")
-		|| lower.ends_with("cargo.toml:")
-		|| lower.ends_with("go.mod:")
-		|| lower.ends_with("requirements.txt:")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("dependencies")
+			|| lower.contains("packages")
+			|| lower.ends_with("package.json:")
+			|| lower.ends_with("cargo.toml:")
+			|| lower.ends_with("go.mod:")
+			|| lower.ends_with("requirements.txt:")
+	})
 }
 
 fn compact_summary_output(input: &str, exit_code: i32) -> String {
@@ -502,65 +503,67 @@ fn compact_failure_output(
 }
 
 fn is_err_signal_line(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
-	lower.starts_with("error:")
-		|| lower.starts_with("fatal:")
-		|| lower.starts_with("failed:")
-		|| lower.starts_with("panic:")
-		|| lower.starts_with("exception:")
-		|| lower.starts_with("traceback ")
-		|| lower.starts_with("assertionerror")
-		|| lower.starts_with("timeouterror")
-		|| lower.starts_with("caused by:")
-		|| lower.starts_with("warning:")
-		|| lower.starts_with("warn:")
-		|| lower.contains(": error:")
-		|| lower.contains(": warning:")
-		|| lower.contains(" fatal error")
-		|| lower.contains(" failed")
-		|| lower.contains(" panic")
-		|| lower.contains(" exception")
+	primitives::with_ascii_lowercase(trimmed, |lower| {
+		lower.starts_with("error:")
+			|| lower.starts_with("fatal:")
+			|| lower.starts_with("failed:")
+			|| lower.starts_with("panic:")
+			|| lower.starts_with("exception:")
+			|| lower.starts_with("traceback ")
+			|| lower.starts_with("assertionerror")
+			|| lower.starts_with("timeouterror")
+			|| lower.starts_with("caused by:")
+			|| lower.starts_with("warning:")
+			|| lower.starts_with("warn:")
+			|| lower.contains(": error:")
+			|| lower.contains(": warning:")
+			|| lower.contains(" fatal error")
+			|| lower.contains(" failed")
+			|| lower.contains(" panic")
+			|| lower.contains(" exception")
+	})
 }
 
 fn is_err_summary_line(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
-	lower.starts_with("build failed")
-		|| lower.starts_with("failures!")
-		|| lower.starts_with("failed")
-		|| lower.starts_with("errors:")
-		|| lower.starts_with("warnings:")
-		|| lower.starts_with("play recap")
-		|| lower.starts_with("summary")
-		|| lower.starts_with("test result")
-		|| lower.starts_with("test files")
-		|| lower.starts_with("tests:")
+	use primitives::starts_with_ignore_ascii_case as starts_with;
+	starts_with(trimmed, "build failed")
+		|| starts_with(trimmed, "failures!")
+		|| starts_with(trimmed, "failed")
+		|| starts_with(trimmed, "errors:")
+		|| starts_with(trimmed, "warnings:")
+		|| starts_with(trimmed, "play recap")
+		|| starts_with(trimmed, "summary")
+		|| starts_with(trimmed, "test result")
+		|| starts_with(trimmed, "test files")
+		|| starts_with(trimmed, "tests:")
 		|| is_count_summary(trimmed)
 }
 
 fn is_err_noise(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
-	lower.starts_with("compiling ")
-		|| lower.starts_with("building ")
-		|| lower.starts_with("checking ")
-		|| lower.starts_with("running ")
-		|| lower.starts_with("executing ")
-		|| lower.starts_with("fetching ")
-		|| lower.starts_with("resolving ")
-		|| lower.starts_with("downloading ")
-		|| lower.starts_with("installing ")
-		|| lower.starts_with("finished ")
-		|| lower.starts_with("done ")
-		|| lower.starts_with("pass ")
-		|| lower.starts_with("✓")
-		|| lower.starts_with("✔")
-		|| lower.starts_with("√")
-		|| lower.starts_with("○")
-		|| lower.starts_with("ok ")
-		|| lower.contains(" ... ok")
+	primitives::with_ascii_lowercase(trimmed, |lower| {
+		lower.starts_with("compiling ")
+			|| lower.starts_with("building ")
+			|| lower.starts_with("checking ")
+			|| lower.starts_with("running ")
+			|| lower.starts_with("executing ")
+			|| lower.starts_with("fetching ")
+			|| lower.starts_with("resolving ")
+			|| lower.starts_with("downloading ")
+			|| lower.starts_with("installing ")
+			|| lower.starts_with("finished ")
+			|| lower.starts_with("done ")
+			|| lower.starts_with("pass ")
+			|| lower.starts_with("✓")
+			|| lower.starts_with("✔")
+			|| lower.starts_with("√")
+			|| lower.starts_with("○")
+			|| lower.starts_with("ok ")
+			|| lower.contains(" ... ok")
+	})
 }
 
 fn is_test_signal_line(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
+	use primitives::starts_with_ignore_ascii_case as starts_with;
 	trimmed.starts_with("FAIL ")
 		|| trimmed.starts_with("FAILURES")
 		|| trimmed.starts_with("Failed Tests")
@@ -569,15 +572,15 @@ fn is_test_signal_line(trimmed: &str) -> bool {
 		|| trimmed.starts_with("×")
 		|| trimmed.starts_with("✗")
 		|| trimmed.starts_with("❯")
-		|| lower.starts_with("error:")
-		|| lower.starts_with("assertionerror")
-		|| lower.starts_with("timeouterror")
-		|| lower.starts_with("panic:")
-		|| lower.starts_with("failed ")
+		|| starts_with(trimmed, "error:")
+		|| starts_with(trimmed, "assertionerror")
+		|| starts_with(trimmed, "timeouterror")
+		|| starts_with(trimmed, "panic:")
+		|| starts_with(trimmed, "failed ")
 }
 
 fn is_test_summary_line(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
+	use primitives::starts_with_ignore_ascii_case as starts_with;
 	trimmed.starts_with("Test Suites:")
 		|| trimmed.starts_with("Test Suites")
 		|| trimmed.starts_with("Tests:")
@@ -593,24 +596,25 @@ fn is_test_summary_line(trimmed: &str) -> bool {
 		|| trimmed.starts_with("Failed Tests")
 		|| trimmed.starts_with("FAILURES")
 		|| trimmed.starts_with("Summary")
-		|| lower.starts_with("build failed")
-		|| lower.starts_with("test run failed")
-		|| lower.starts_with("test result")
+		|| starts_with(trimmed, "build failed")
+		|| starts_with(trimmed, "test run failed")
+		|| starts_with(trimmed, "test result")
 		|| is_count_summary(trimmed)
 }
 
 fn is_test_noise(trimmed: &str) -> bool {
-	let lower = trimmed.to_ascii_lowercase();
-	lower.starts_with("pass ")
-		|| trimmed.starts_with("✓")
-		|| trimmed.starts_with("✔")
-		|| trimmed.starts_with("√")
-		|| trimmed.starts_with("○")
-		|| lower.starts_with("running ")
-		|| lower.starts_with("run ")
-		|| lower.starts_with("dev ")
-		|| lower.starts_with("ok ")
-		|| lower.contains(" ... ok")
+	primitives::with_ascii_lowercase(trimmed, |lower| {
+		lower.starts_with("pass ")
+			|| trimmed.starts_with("✓")
+			|| trimmed.starts_with("✔")
+			|| trimmed.starts_with("√")
+			|| trimmed.starts_with("○")
+			|| lower.starts_with("running ")
+			|| lower.starts_with("run ")
+			|| lower.starts_with("dev ")
+			|| lower.starts_with("ok ")
+			|| lower.contains(" ... ok")
+	})
 }
 
 fn is_err_relevant_line(trimmed: &str) -> bool {
@@ -701,16 +705,17 @@ fn push_important_lines(out: &mut String, input: &str, max: usize) {
 }
 
 fn is_important_line(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("error")
-		|| lower.contains("failed")
-		|| lower.contains("failure")
-		|| lower.contains("fatal")
-		|| lower.contains("panic")
-		|| lower.contains("warning")
-		|| lower.contains("warn")
-		|| lower.contains("passed")
-		|| lower.contains("summary")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("error")
+			|| lower.contains("failed")
+			|| lower.contains("failure")
+			|| lower.contains("fatal")
+			|| lower.contains("panic")
+			|| lower.contains("warning")
+			|| lower.contains("warn")
+			|| lower.contains("passed")
+			|| lower.contains("summary")
+	})
 }
 
 fn compact_format_output(input: &str) -> String {
@@ -722,8 +727,11 @@ fn compact_format_output(input: &str) -> String {
 	let mut errors = Vec::new();
 	let mut files = Vec::new();
 	let mut summary = Vec::new();
+	let mut lower = String::new();
 	for line in &lines {
-		let lower = line.to_ascii_lowercase();
+		lower.clear();
+		lower.push_str(line);
+		lower.make_ascii_lowercase();
 		if lower.contains("error") || lower.contains("failed") || lower.contains("oh no") {
 			errors.push(*line);
 		} else if is_format_file_line(line) {
@@ -770,7 +778,6 @@ fn compact_format_output(input: &str) -> String {
 
 fn is_format_file_line(line: &str) -> bool {
 	let trimmed = line.trim();
-	let lower = trimmed.to_ascii_lowercase();
 	let source_extensions = ["rs", "py", "js", "jsx", "ts", "tsx", "json", "css", "md"];
 	let has_source_extension = std::path::Path::new(trimmed)
 		.extension()
@@ -780,7 +787,10 @@ fn is_format_file_line(line: &str) -> bool {
 				.iter()
 				.any(|candidate| ext.eq_ignore_ascii_case(candidate))
 		});
-	has_source_extension || lower.contains("would reformat") || lower.contains("reformatted")
+	has_source_extension
+		|| primitives::with_ascii_lowercase(trimmed, |lower| {
+			lower.contains("would reformat") || lower.contains("reformatted")
+		})
 }
 
 fn compact_pipe_like_output(input: &str, exit_code: i32) -> String {

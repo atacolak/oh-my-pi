@@ -44,17 +44,19 @@ fn filter_build_like(label: &str, input: &str, exit_code: i32) -> String {
 			// Only short-circuit if no warnings or errors appear after this pair.
 			let has_later_issues = lines[i + 2..].iter().any(|line| {
 				let trimmed = line.trim();
-				let lower = trimmed.to_ascii_lowercase();
-				let is_count_summary = (lower.ends_with("warning(s)") || lower.ends_with("error(s)"))
-					&& trimmed
-						.split_whitespace()
-						.next()
-						.is_some_and(|first| first.chars().all(|c| c.is_ascii_digit()));
-				let is_later_failure = lower.starts_with("failed! ")
-					|| lower.starts_with("failed ")
-					|| lower.starts_with("error ")
-					|| lower.starts_with("warning ");
-				is_count_summary || is_msbuild_diagnostic(trimmed) || is_later_failure
+				primitives::with_ascii_lowercase(trimmed, |lower| {
+					let is_count_summary = (lower.ends_with("warning(s)")
+						|| lower.ends_with("error(s)"))
+						&& trimmed
+							.split_whitespace()
+							.next()
+							.is_some_and(|first| first.chars().all(|c| c.is_ascii_digit()));
+					let is_later_failure = lower.starts_with("failed! ")
+						|| lower.starts_with("failed ")
+						|| lower.starts_with("error ")
+						|| lower.starts_with("warning ");
+					is_count_summary || is_msbuild_diagnostic(trimmed) || is_later_failure
+				})
 			});
 			if !has_later_issues {
 				let noun = if label == "dotnet restore" {
@@ -268,27 +270,32 @@ fn compact_general(input: &str) -> String {
 }
 
 fn is_dotnet_boilerplate(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("determining projects to restore")
-		|| lower.starts_with("all projects are up-to-date for restore")
-		|| lower.starts_with("restored ") && !contains_diagnostic_signal(&lower)
-		|| lower.starts_with("build started")
-		|| lower.starts_with("test run for ")
-		|| lower.starts_with("starting test execution")
-		|| lower.starts_with("a total of ") && lower.contains("test files matched")
+	use primitives::starts_with_ignore_ascii_case as starts_with;
+	starts_with(line, "determining projects to restore")
+		|| starts_with(line, "all projects are up-to-date for restore")
+		|| starts_with(line, "restored ")
+			&& !primitives::with_ascii_lowercase(line, contains_diagnostic_signal)
+		|| starts_with(line, "build started")
+		|| starts_with(line, "test run for ")
+		|| starts_with(line, "starting test execution")
+		|| starts_with(line, "a total of ")
+			&& primitives::with_ascii_lowercase(line, |lower| lower.contains("test files matched"))
 }
 
 fn is_dotnet_format_noise(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
+	use primitives::starts_with_ignore_ascii_case as starts_with;
 	is_dotnet_boilerplate(line)
-		|| lower.starts_with("formatting code files")
-		|| lower.starts_with("running formatters")
-		|| lower.starts_with("  formatted ") && !contains_diagnostic_signal(&lower)
+		|| starts_with(line, "formatting code files")
+		|| starts_with(line, "running formatters")
+		|| starts_with(line, "  formatted ")
+			&& !primitives::with_ascii_lowercase(line, contains_diagnostic_signal)
 }
 
 fn is_msbuild_diagnostic(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	looks_like_msbuild_location(line) && (lower.contains("error") || lower.contains("warning"))
+	looks_like_msbuild_location(line)
+		&& primitives::with_ascii_lowercase(line, |lower| {
+			lower.contains("error") || lower.contains("warning")
+		})
 }
 
 fn looks_like_msbuild_location(line: &str) -> bool {
@@ -320,15 +327,16 @@ fn is_failure_line(line: &str) -> bool {
 }
 
 fn is_dotnet_summary(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("build failed")
-		|| lower.starts_with("restore failed")
-		|| lower.starts_with("build succeeded")
-		|| lower.starts_with("restore succeeded")
-		|| lower.starts_with("time elapsed")
-		|| lower.contains(" error(s)")
-		|| lower.contains(" warning(s)")
-		|| lower.contains(" -> ")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.starts_with("build failed")
+			|| lower.starts_with("restore failed")
+			|| lower.starts_with("build succeeded")
+			|| lower.starts_with("restore succeeded")
+			|| lower.starts_with("time elapsed")
+			|| lower.contains(" error(s)")
+			|| lower.contains(" warning(s)")
+			|| lower.contains(" -> ")
+	})
 }
 
 fn is_test_summary(line: &str) -> bool {
@@ -343,8 +351,9 @@ fn is_test_summary(line: &str) -> bool {
 }
 
 fn is_failed_test_start(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.starts_with("failed ") || lower.starts_with("[fail]") || lower.contains(" failed [")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.starts_with("failed ") || lower.starts_with("[fail]") || lower.contains(" failed [")
+	})
 }
 
 fn is_test_section_boundary(line: &str) -> bool {

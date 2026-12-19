@@ -952,24 +952,27 @@ impl<'a> Invocation<'a> {
 					at += 1;
 				},
 				"-c" => {
-					let setting = args.get(at)?.to_ascii_lowercase();
-					if let Some(value) = setting.strip_prefix("submodule.recurse") {
-						recurse = Some(!matches!(value, "=false" | "=no" | "=off" | "=0"));
+					if let Some(value) =
+						strip_prefix_ignore_ascii_case(args.get(at)?, "submodule.recurse")
+					{
+						recurse = Some(
+							!["=false", "=no", "=off", "=0"]
+								.iter()
+								.any(|off| value.eq_ignore_ascii_case(off)),
+						);
 					}
 					at += 1;
 				},
 				"--config-env" => {
 					// Its value comes from the environment; assume it turns
 					// recursion on.
-					let setting = args.get(at)?.to_ascii_lowercase();
-					if setting.starts_with("submodule.recurse=") {
+					if strip_prefix_ignore_ascii_case(args.get(at)?, "submodule.recurse=").is_some() {
 						recurse = Some(true);
 					}
 					at += 1;
 				},
-				arg if arg
-					.to_ascii_lowercase()
-					.starts_with("--config-env=submodule.recurse=") =>
+				arg if strip_prefix_ignore_ascii_case(arg, "--config-env=submodule.recurse=")
+					.is_some() =>
 				{
 					recurse = Some(true);
 				},
@@ -991,6 +994,13 @@ impl<'a> Invocation<'a> {
 		}
 		None
 	}
+}
+
+/// `s` without `prefix`, matched ignoring ASCII case (git config keys are
+/// case-insensitive).
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+	let (head, tail) = s.split_at_checked(prefix.len())?;
+	head.eq_ignore_ascii_case(prefix).then_some(tail)
 }
 
 /// One subcommand argument, read the way git's parse-options reads it.

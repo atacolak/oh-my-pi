@@ -204,10 +204,13 @@ fn strip_rspec_noise(input: &str) -> String {
 	// Gate the strip to OUTSIDE the `Failures:` section so failure diagnostics
 	// survive.
 	let mut in_failures = false;
+	let mut lower = String::new();
 
 	for line in input.lines() {
 		let trimmed = line.trim();
-		let lower = trimmed.to_ascii_lowercase();
+		lower.clear();
+		lower.push_str(trimmed);
+		lower.make_ascii_lowercase();
 
 		if trimmed == "Failures:" {
 			in_failures = true;
@@ -582,24 +585,24 @@ fn is_rake_keep_line(trimmed: &str) -> bool {
 		return true;
 	}
 	// warning: lines from asset compilation, migrations, etc. are signal
-	if trimmed.to_ascii_lowercase().starts_with("warning:") {
+	if primitives::starts_with_ignore_ascii_case(trimmed, "warning:") {
 		return true;
 	}
-	let lower = trimmed.to_ascii_lowercase();
-	let words: Vec<&str> = lower.split_whitespace().collect();
-	words.iter().any(|w| {
-		matches!(
-			*w,
-			"passed"
-				| "failed"
-				| "error"
-				| "fail"
-				| "ok"
-				| "finished"
-				| "assertion"
-				| "test"
-				| "failure"
-		)
+	primitives::with_ascii_lowercase(trimmed, |lower| {
+		lower.split_whitespace().any(|w| {
+			matches!(
+				w,
+				"passed"
+					| "failed"
+					| "error"
+					| "fail"
+					| "ok"
+					| "finished"
+					| "assertion"
+					| "test"
+					| "failure"
+			)
+		})
 	})
 }
 

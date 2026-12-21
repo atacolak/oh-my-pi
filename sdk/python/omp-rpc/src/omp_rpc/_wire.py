@@ -1402,6 +1402,13 @@ class TodoAutoClearEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class TodoUpdatedEvent:
+    """The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."""
+    type: Literal["todo_updated"] = "todo_updated"
+    phases: tuple[TodoPhase, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class IrcMessageEvent:
     type: Literal["irc_message"] = "irc_message"
     message: CustomMessage
@@ -1602,6 +1609,14 @@ class DictationTranscriptEvent:
     type: Literal["dictation_transcript"] = "dictation_transcript"
     capture_id: str
     text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class DictationLevelsEvent:
+    """Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends."""
+    type: Literal["dictation_levels"] = "dictation_levels"
+    capture_id: str
+    level: float
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1947,11 +1962,11 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
-RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
+RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
 """Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."""
 
 
@@ -3042,6 +3057,14 @@ def parse_todo_auto_clear_event(value: object, path: str = "TodoAutoClearEvent")
     )
 
 
+def parse_todo_updated_event(value: object, path: str = "TodoUpdatedEvent") -> TodoUpdatedEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["todo_updated"]]', literal(frozenset({"todo_updated"}))), path)
+    return TodoUpdatedEvent(
+        phases=required(payload, "phases", array(parse_todo_phase), path),
+    )
+
+
 def parse_irc_message_event(value: object, path: str = "IrcMessageEvent") -> IrcMessageEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["irc_message"]]', literal(frozenset({"irc_message"}))), path)
@@ -3263,6 +3286,15 @@ def parse_dictation_transcript_event(value: object, path: str = "DictationTransc
     return DictationTranscriptEvent(
         capture_id=required(payload, "captureId", decode_str, path),
         text=required(payload, "text", decode_str, path),
+    )
+
+
+def parse_dictation_levels_event(value: object, path: str = "DictationLevelsEvent") -> DictationLevelsEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["dictation_levels"]]', literal(frozenset({"dictation_levels"}))), path)
+    return DictationLevelsEvent(
+        capture_id=required(payload, "captureId", decode_str, path),
+        level=required(payload, "level", decode_float, path),
     )
 
 
@@ -3676,6 +3708,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "ttsr_triggered": parse_ttsr_triggered_event,
         "todo_reminder": parse_todo_reminder_event,
         "todo_auto_clear": parse_todo_auto_clear_event,
+        "todo_updated": parse_todo_updated_event,
         "irc_message": parse_irc_message_event,
         "notice": parse_notice_event,
         "thinking_level_changed": parse_thinking_level_changed_event,
@@ -3700,6 +3733,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "live_end": parse_live_end_event,
         "dictation_state": parse_dictation_state_event,
         "dictation_transcript": parse_dictation_transcript_event,
+        "dictation_levels": parse_dictation_levels_event,
         "dictation_end": parse_dictation_end_event,
         "btw_delta": parse_btw_delta_event,
         "btw_record": parse_btw_record_event,
@@ -3737,6 +3771,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "ttsr_triggered": parse_rpc_agent_event,
         "todo_reminder": parse_rpc_agent_event,
         "todo_auto_clear": parse_rpc_agent_event,
+        "todo_updated": parse_rpc_agent_event,
         "irc_message": parse_rpc_agent_event,
         "notice": parse_rpc_agent_event,
         "thinking_level_changed": parse_rpc_agent_event,
@@ -4298,6 +4333,10 @@ class WireClient:
         """Subscribe to `dictation_transcript`: Full accumulated draft preview; replaces the previous preview for this capture."""
         return self._listen("dictation_transcript", listener)
 
+    def on_dictation_levels(self, listener: Callable[[DictationLevelsEvent], None]) -> Callable[[], None]:
+        """Subscribe to `dictation_levels`: Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends."""
+        return self._listen("dictation_levels", listener)
+
     def on_dictation_end(self, listener: Callable[[DictationEndEvent], None]) -> Callable[[], None]:
         """Subscribe to `dictation_end`: Exactly one terminal frame per capture; text is the accumulated result."""
         return self._listen("dictation_end", listener)
@@ -4446,6 +4485,10 @@ class WireClient:
         """Subscribe to `todo_auto_clear` frames."""
         return self._listen("todo_auto_clear", listener)
 
+    def on_todo_updated(self, listener: Callable[[TodoUpdatedEvent], None]) -> Callable[[], None]:
+        """Subscribe to `todo_updated`: The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."""
+        return self._listen("todo_updated", listener)
+
     def on_irc_message(self, listener: Callable[[IrcMessageEvent], None]) -> Callable[[], None]:
         """Subscribe to `irc_message` frames."""
         return self._listen("irc_message", listener)
@@ -4542,6 +4585,7 @@ __all__ = [
     "CustomMessage",
     "DeveloperMessage",
     "DictationEndEvent",
+    "DictationLevelsEvent",
     "DictationStateEvent",
     "DictationTranscriptEvent",
     "EditorUiRequest",
@@ -4668,6 +4712,7 @@ __all__ = [
     "TodoPhase",
     "TodoReminderEvent",
     "TodoStatus",
+    "TodoUpdatedEvent",
     "TokenUsage",
     "ToolCall",
     "ToolDescriptor",
@@ -4751,6 +4796,7 @@ __all__ = [
     "parse_custom_message",
     "parse_developer_message",
     "parse_dictation_end_event",
+    "parse_dictation_levels_event",
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
     "parse_editor_ui_request",
@@ -4855,6 +4901,7 @@ __all__ = [
     "parse_todo_item",
     "parse_todo_phase",
     "parse_todo_reminder_event",
+    "parse_todo_updated_event",
     "parse_token_usage",
     "parse_tool_call",
     "parse_tool_descriptor",

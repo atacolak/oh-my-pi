@@ -4917,6 +4917,32 @@ func (v TodoAutoClearEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"todo_auto_clear"`, nil)
 }
 
+// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
+type TodoUpdatedEvent struct {
+	Phases []TodoPhase `json:"phases"`
+}
+
+func (v *TodoUpdatedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "TodoUpdatedEvent", v.decodeFrom)
+}
+
+func (v *TodoUpdatedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out TodoUpdatedEvent
+	d := fieldDecoder{raw: raw, owner: "TodoUpdatedEvent"}
+	d.constant("type", "todo_updated")
+	d.required("phases", &out.Phases)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v TodoUpdatedEvent) MarshalJSON() ([]byte, error) {
+	type plain TodoUpdatedEvent
+	return encodeObject(plain(v), `"type":"todo_updated"`, nil)
+}
+
 type IrcMessageEvent struct {
 	Message CustomMessage `json:"message"`
 }
@@ -5104,6 +5130,7 @@ func (AdvisorCatchupEndEvent) isRpcAgentEvent()      {}
 func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
+func (TodoUpdatedEvent) isRpcAgentEvent()            {}
 func (IrcMessageEvent) isRpcAgentEvent()             {}
 func (NoticeEvent) isRpcAgentEvent()                 {}
 func (ThinkingLevelChangedEvent) isRpcAgentEvent()   {}
@@ -5190,6 +5217,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -5853,6 +5882,34 @@ func (v *DictationTranscriptEvent) decodeFrom(raw map[string]json.RawMessage) er
 func (v DictationTranscriptEvent) MarshalJSON() ([]byte, error) {
 	type plain DictationTranscriptEvent
 	return encodeObject(plain(v), `"type":"dictation_transcript"`, nil)
+}
+
+// Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.
+type DictationLevelsEvent struct {
+	CaptureID string  `json:"captureId"`
+	Level     float64 `json:"level"`
+}
+
+func (v *DictationLevelsEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DictationLevelsEvent", v.decodeFrom)
+}
+
+func (v *DictationLevelsEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DictationLevelsEvent
+	d := fieldDecoder{raw: raw, owner: "DictationLevelsEvent"}
+	d.constant("type", "dictation_levels")
+	d.required("captureId", &out.CaptureID)
+	d.required("level", &out.Level)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v DictationLevelsEvent) MarshalJSON() ([]byte, error) {
+	type plain DictationLevelsEvent
+	return encodeObject(plain(v), `"type":"dictation_levels"`, nil)
 }
 
 // Exactly one terminal frame per capture; text is the accumulated result.
@@ -7366,6 +7423,7 @@ func (LiveTranscriptEvent) isRpcNotification()          {}
 func (LiveEndEvent) isRpcNotification()                 {}
 func (DictationStateEvent) isRpcNotification()          {}
 func (DictationTranscriptEvent) isRpcNotification()     {}
+func (DictationLevelsEvent) isRpcNotification()         {}
 func (DictationEndEvent) isRpcNotification()            {}
 func (BtwDeltaEvent) isRpcNotification()                {}
 func (BtwRecordEvent) isRpcNotification()               {}
@@ -7403,6 +7461,7 @@ func (AdvisorCatchupEndEvent) isRpcNotification()       {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
+func (TodoUpdatedEvent) isRpcNotification()             {}
 func (IrcMessageEvent) isRpcNotification()              {}
 func (NoticeEvent) isRpcNotification()                  {}
 func (ThinkingLevelChangedEvent) isRpcNotification()    {}
@@ -7452,6 +7511,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[DictationStateEvent](raw)
 	case "dictation_transcript":
 		value, err = decodeVariant[DictationTranscriptEvent](raw)
+	case "dictation_levels":
+		value, err = decodeVariant[DictationLevelsEvent](raw)
 	case "dictation_end":
 		value, err = decodeVariant[DictationEndEvent](raw)
 	case "btw_delta":
@@ -7526,6 +7587,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7577,6 +7640,7 @@ func (LiveTranscriptEvent) isRpcServerFrame()          {}
 func (LiveEndEvent) isRpcServerFrame()                 {}
 func (DictationStateEvent) isRpcServerFrame()          {}
 func (DictationTranscriptEvent) isRpcServerFrame()     {}
+func (DictationLevelsEvent) isRpcServerFrame()         {}
 func (DictationEndEvent) isRpcServerFrame()            {}
 func (BtwDeltaEvent) isRpcServerFrame()                {}
 func (BtwRecordEvent) isRpcServerFrame()               {}
@@ -7614,6 +7678,7 @@ func (AdvisorCatchupEndEvent) isRpcServerFrame()       {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
+func (TodoUpdatedEvent) isRpcServerFrame()             {}
 func (IrcMessageEvent) isRpcServerFrame()              {}
 func (NoticeEvent) isRpcServerFrame()                  {}
 func (ThinkingLevelChangedEvent) isRpcServerFrame()    {}
@@ -7673,6 +7738,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[DictationStateEvent](raw)
 	case "dictation_transcript":
 		value, err = decodeVariant[DictationTranscriptEvent](raw)
+	case "dictation_levels":
+		value, err = decodeVariant[DictationLevelsEvent](raw)
 	case "dictation_end":
 		value, err = decodeVariant[DictationEndEvent](raw)
 	case "btw_delta":
@@ -7747,6 +7814,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":

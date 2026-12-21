@@ -187,6 +187,7 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	ttsr_triggered: true,
 	todo_reminder: true,
 	todo_auto_clear: true,
+	todo_updated: true,
 	irc_message: true,
 	notice: true,
 	thinking_level_changed: true,
@@ -268,6 +269,7 @@ function isRpcLiveFrame(value: unknown): value is RpcLiveFrame {
 const DICTATION_FRAME_TYPES: Record<string, true> = {
 	dictation_state: true,
 	dictation_transcript: true,
+	dictation_levels: true,
 	dictation_end: true,
 };
 
@@ -718,7 +720,7 @@ export class RpcClient {
 		};
 	}
 
-	/** Subscribe to draft-only dictation state, full preview, and terminal frames. */
+	/** Subscribe to draft-only dictation state, full preview, microphone level, and terminal frames. */
 	onDictation(listener: RpcDictationListener): () => void {
 		this.#dictationListeners.add(listener);
 		return () => {

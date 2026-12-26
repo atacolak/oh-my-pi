@@ -28,6 +28,10 @@
 - Cursor's StrReplace edits no longer write Spotlight's continuation markers into the file ([#24232](https://github.com/can1357/oh-my-pi/pull/24232) by [@eggpeat](https://github.com/eggpeat))
 - Images published through `images.urls.backends` destinations that store files by name (shared folder, S3, R2, FTP, cloud drives) no longer overwrite each other, so the model no longer gets a newer image in place of an older one ([#24326](https://github.com/can1357/oh-my-pi/issues/24326))
 - In Tern, the arrow, Page Up/Down, Home and End keys now scroll the answer in the `/btw` history, opening or sending a follow-up jumps to its end, and picking another question starts at its top ([#24211](https://github.com/can1357/oh-my-pi/issues/24211)).
+- Fixed eval's `sh()` returning cut output as if complete when the shell stopped delivering it early; it now starts with the same notice as `bash` ([#24397](https://github.com/can1357/oh-my-pi/pull/24397) by [@will-bogusz](https://github.com/will-bogusz))
+- `task` now reports an error instead of success when the background job limit let none of its agents start ([#24383](https://github.com/can1357/oh-my-pi/pull/24383) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Spotlight treating `tsc` errors and Bun's pass, fail, skip and todo counts as ordinary output when it shortened a long test log ([#24425](https://github.com/can1357/oh-my-pi/pull/24425) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `wait` saying a working subagent or `judge_batch` job had produced "no output since launch" under its progress line ([#24430](https://github.com/can1357/oh-my-pi/pull/24430) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - A prompt that fails because a stored login cannot be decrypted, as with a locked macOS keychain, now says so and how to unlock it instead of reporting a missing API key ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
@@ -42,6 +46,11 @@
 - A `magic` edit that touches several files at once no longer fails on the Antigravity CLI provider, and its session ends when the edit does ([#24285](https://github.com/can1357/oh-my-pi/pull/24285) by [@eggpeat](https://github.com/eggpeat))
 - On Windows, `omp bash script.sh` and `omp sh script.sh` now find a script that is in a `PATH` directory instead of failing with `No such file or directory` ([#24331](https://github.com/can1357/oh-my-pi/issues/24331)).
 - In the bash tool, `bash script.sh`, `sh script.sh` and `zsh -o pathscript script.sh` now find a script that is only on `PATH` ([#24514](https://github.com/can1357/oh-my-pi/issues/24514)).
+- Fixed `read()` of a web URL in an eval cell returning only the first 300 lines or 50 KiB with no sign that the rest was cut, and line ranges ending in a note on how to continue ([#24385](https://github.com/can1357/oh-my-pi/pull/24385) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed a `bash` service that exits with an error before passing its `ready` check showing as a successful call ([#24384](https://github.com/can1357/oh-my-pi/pull/24384) by [@will-bogusz](https://github.com/will-bogusz))
+- On Chromium and cmux tabs, `tab.waitForText` now takes a `RegExp` instead of throwing, and finds a string in any case ([#24405](https://github.com/can1357/oh-my-pi/pull/24405) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `history://` and `session://` views with a `budget` returning no messages when one message at full detail was larger than the budget; only that message is dropped now ([#24421](https://github.com/can1357/oh-my-pi/pull/24421) by [@will-bogusz](https://github.com/will-bogusz))
+- Closing the terminal while a browser sign-in window is open no longer leaves that browser's temporary profile folder behind, nor does an SDK program that exits with a headless tab open ([#24506](https://github.com/can1357/oh-my-pi/pull/24506) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it

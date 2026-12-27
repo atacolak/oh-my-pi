@@ -5,6 +5,7 @@
 ### Added
 
 - `--untrusted-project` ignores all configuration, prompts and code a project supplies to omp and turns off LSP, for working on code you do not trust; start omp outside the project and pass `--cwd`
+- `web_search` results whose source excerpts were cut at 240 characters end with a `local://` read path per shortened source, which returns the provider's full excerpt without fetching the page ([#23426](https://github.com/can1357/oh-my-pi/pull/23426) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ### Removed
 
@@ -42,6 +43,7 @@
 - `task` now reports an error instead of success when the background job limit let none of its agents start ([#24383](https://github.com/can1357/oh-my-pi/pull/24383) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed Spotlight treating `tsc` errors and Bun's pass, fail, skip and todo counts as ordinary output when it shortened a long test log ([#24425](https://github.com/can1357/oh-my-pi/pull/24425) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed `wait` saying a working subagent or `judge_batch` job had produced "no output since launch" under its progress line ([#24430](https://github.com/can1357/oh-my-pi/pull/24430) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `edit` accepting changes to lines the agent was never shown when a long `read` of several files or ranges, `grep` or `ast_grep` result was shortened to its start and end ([#24401](https://github.com/can1357/oh-my-pi/pull/24401) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed image omission notices changing on a later request, which rewrote the cached prompt ([#23687](https://github.com/can1357/oh-my-pi/pull/23687) by [@koeria](https://github.com/koeria))
 - A prompt that fails because a stored login cannot be decrypted, as with a locked macOS keychain, now says so and how to unlock it instead of reporting a missing API key ([#24328](https://github.com/can1357/oh-my-pi/issues/24328))
 - `apply_patch` leaves unchanged context lines exactly as the file has them, even when the patch writes them with other indentation, dashes or quotes ([#24585](https://github.com/can1357/oh-my-pi/pull/24585) by [@alphastorm](https://github.com/alphastorm)).
@@ -90,6 +92,9 @@
 - Fixed failed `lsp` lookups, file diagnostics, server reloads and code-action applies counting as successes. As shell commands they now exit 1 with the message on stderr ([#24393](https://github.com/can1357/oh-my-pi/pull/24393) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed the browser tool's `tab.frame()` rejecting part of a frame's URL on Chromium, WebKit and Tern tabs: it matches a URL the way `waitForUrl` does, and refuses a part that fits several frames, listing them ([#21661](https://github.com/can1357/oh-my-pi/pull/21661) by [@will-bogusz](https://github.com/will-bogusz))
 - Fixed the first browser call failing for models that look at a page with `tab.snapshot()`, as GPT-6.3 Astra does: it now returns the page's accessibility snapshot ([#24450](https://github.com/can1357/oh-my-pi/pull/24450) by [@will-bogusz](https://github.com/will-bogusz))
+- On Chromium tabs, `text/` now finds a button by the label omp lists for it, such as `NOT NOW` for a "Not now" that CSS uppercases, or a label with no-break spaces ([#24497](https://github.com/can1357/oh-my-pi/pull/24497) by [@will-bogusz](https://github.com/will-bogusz))
+- On Chromium and cmux tabs, `tab.waitForText` without `exact` now also finds a string that a single element inside an open shadow root shows whole, with no slot or other component in that element ([#24625](https://github.com/can1357/oh-my-pi/pull/24625) by [@will-bogusz](https://github.com/will-bogusz))
+- Browser `fill` and `type` no longer report a failure when a card, phone, date or amount field adds its own formatting to the value; the cell says that it did ([#24495](https://github.com/can1357/oh-my-pi/pull/24495) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added
 
 - omp warns once a day during the last 3 days before a Claude login expires, and names the `/login` command that renews it
